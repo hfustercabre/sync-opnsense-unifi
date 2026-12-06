@@ -1,0 +1,6 @@
+# Real settings and secrets stay out of git
+config.toml
+*.env
+.env
+__pycache__/
+*.pyc

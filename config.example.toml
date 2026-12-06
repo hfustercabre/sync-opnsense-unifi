@@ -1,0 +1,37 @@
+# unifi-opnsense-sync config. Copy to config.toml and adjust.
+# Values written as "env:NAME" are read from environment variables, so secrets
+# can live in an .env file / Unraid template instead of here.
+
+max_deletes = 10          # safety brake: abort if a run would delete more than this
+
+[opnsense]
+url = "https://192.168.1.1"          # OPNsense web UI
+key = "env:OPN_KEY"                  # System > Access > Users > (user) > API keys
+secret = "env:OPN_SECRET"
+verify_tls = false                   # true, false, or a path to a CA file
+
+[unifi]
+url = "https://192.168.1.5:8443"     # self-hosted Network Application (Docker/LXC); a console is https://<ip>
+site = "default"                     # the short site id, "default" unless you made more sites
+username = "env:UNIFI_USER"          # a local (not ui.com) admin without 2FA
+password = "env:UNIFI_PASS"
+unifi_os = "auto"                    # auto | true (console / UniFi OS Server) | false (self-hosted app)
+verify_tls = false
+
+[vlans]                              # OPNsense -> UniFi
+enabled = true
+parents = ["vtnet1"]                 # LAN trunk NIC(s) in OPNsense. Keeps Mobistar WAN VLANs out.
+exclude_tags = []                    # e.g. [99] for a VLAN UniFi should never see
+rename = true                        # keep UniFi network names equal to the OPNsense VLAN description
+
+[names]                              # UniFi client names -> OPNsense Dnsmasq hosts
+enabled = true
+domain = "home.arpa"
+reserve_ip = true                    # also pin the current IP as a DHCP reservation (false = DNS only)
+require_tag = ""                     # e.g. "#dns" to only sync clients whose UniFi note has #dns
+prune = true                         # remove entries for clients that lost their name/tag
+
+[aliases]                            # UniFi client note #tags -> OPNsense MAC aliases
+enabled = true
+prefix = "unifi_"                    # #cam -> alias unifi_cam
+ignore_tag = "#dns"                  # tags that are switches, not groups
