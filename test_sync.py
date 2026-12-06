@@ -1,15 +1,18 @@
-"""Tests: pure planning logic, plus an end-to-end run against fake OPNsense and UniFi servers.
+"""Tests: pure planning logic, plus end-to-end runs against fake OPNsense, UniFi and alert servers.
 
 Run with:  python3 -m unittest -v test_sync.py
 """
 import base64
 import io
 import json
+import os
+import tempfile
 import threading
 import unittest
 import uuid as uuidlib
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
 
 import unifi_opnsense_sync as s
 
@@ -25,22 +28,40 @@ class Helpers(unittest.TestCase):
         self.assertEqual(s.norm_mac("nope"), "")
         self.assertEqual(s.tags_of("front door #Cam #iot, #cam"), ["cam", "iot"])
 
+    def test_split_multi(self):
+        self.assertEqual(s.split_multi("a, b\nc"), ["a", "b", "c"])
+        self.assertEqual(s.split_multi(["a", " ", "b"]), ["a", "b"])
+        self.assertEqual(s.split_multi({"x": {"selected": 1}, "y": {"selected": 0}}), ["x"])
+
+    def test_dhcp_guard_template(self):
+        self.assertIsNone(s.dhcp_guard_for("", 40))
+        self.assertEqual(s.dhcp_guard_for("10.20.{vlan}.1", 40), ["10.20.40.1"])
+        self.assertEqual(s.dhcp_guard_for(["10.20.{vlan}.2", "10.20.{vlan}.1"], 5), ["10.20.5.1", "10.20.5.2"])
+
+
+def classic(nets):
+    return [s.normalize_classic_network(n) for n in nets]
+
+
+def official(nets):
+    return [s.normalize_official_network(n) for n in nets]
+
 
 class PlanVlans(unittest.TestCase):
     opn = [
         {"if": "vtnet1", "tag": "10", "descr": "IoT"},
         {"if": "vtnet1", "tag": "20", "descr": "Guests"},
-        {"if": "vtnet0", "tag": "20", "descr": "Mobistar Internet"},   # WAN VLAN, must be ignored
+        {"if": "vtnet0", "tag": "20", "descr": "Movistar Internet"},   # WAN VLAN, must be ignored
         {"if": "vtnet1", "tag": "30", "descr": "Cameras"},
     ]
 
-    def test_creates_missing_and_renames_and_ignores_wan(self):
-        unifi = [
+    def test_classic_creates_missing_and_renames_and_ignores_wan(self):
+        unifi = classic([
             {"_id": "n1", "name": "Default", "purpose": "corporate"},
             {"_id": "n2", "name": "iot-old", "purpose": "vlan-only", "vlan_enabled": True, "vlan": 10},
             {"_id": "n3", "name": "Stale", "purpose": "vlan-only", "vlan_enabled": True, "vlan": "99"},
-        ]
-        p = s.plan_vlans(self.opn, unifi, {"parents": ["vtnet1"]})
+        ])
+        p = s.plan_vlans(self.opn, unifi, {"parents": ["vtnet1"]}, supports_guard=False)
         ops = [(a.op, a.payload.get("name"), a.payload.get("vlan")) for a in p.actions]
         self.assertIn(("update", "IoT", 10), ops)
         self.assertIn(("create", "Guests", 20), ops)
@@ -49,15 +70,103 @@ class PlanVlans(unittest.TestCase):
         self.assertTrue(any("Stale" in n for n in p.notes))
         upd = next(a for a in p.actions if a.op == "update")
         self.assertEqual(upd.ref, "n2")
-        self.assertEqual(upd.payload["_id"], "n2")      # full object sent back
+        self.assertEqual(upd.payload["net"]["raw"]["_id"], "n2")      # full object kept for the PUT
 
     def test_in_sync_is_noop(self):
-        unifi = [{"_id": "x", "name": "IoT", "purpose": "vlan-only", "vlan_enabled": True, "vlan": 10}]
+        unifi = classic([{"_id": "x", "name": "IoT", "purpose": "vlan-only", "vlan_enabled": True, "vlan": 10}])
         p = s.plan_vlans([self.opn[0]], unifi, {"parents": ["vtnet1"]})
         self.assertEqual(p.actions, [])
 
+    def test_official_networks_and_dhcp_guard(self):
+        unifi = official([
+            {"id": "d", "name": "Default", "management": "GATEWAY", "vlanId": 1, "enabled": True},
+            {"id": "a", "name": "IoT", "management": "UNMANAGED", "vlanId": 10, "enabled": True},
+            {"id": "b", "name": "Guests", "management": "UNMANAGED", "vlanId": 20, "enabled": True,
+             "dhcpGuarding": {"trustedDhcpServerIpAddresses": ["10.20.20.1"]}},
+        ])
+        p = s.plan_vlans(self.opn, unifi, {"parents": ["vtnet1"], "dhcp_guard": "10.20.{vlan}.1"})
+        got = {(a.op, a.payload["vlan"], tuple(a.payload["dhcp_guard"] or ())) for a in p.actions}
+        self.assertEqual(got, {("update", 10, ("10.20.10.1",)),       # guard added
+                               ("create", 30, ("10.20.30.1",))})      # Guests already right
+        self.assertEqual(p.notes, [])
 
-class PlanNames(unittest.TestCase):
+    def test_guard_needs_official_api(self):
+        p = s.plan_vlans([self.opn[0]], [], {"parents": ["vtnet1"], "dhcp_guard": "10.20.{vlan}.1"},
+                         supports_guard=False)
+        self.assertIsNone(p.actions[0].payload["dhcp_guard"])
+        self.assertTrue(any("official API" in n for n in p.notes))
+
+    def test_leaves_non_third_party_network_alone(self):
+        unifi = official([{"id": "g", "name": "Home", "management": "GATEWAY", "vlanId": 10, "enabled": True}])
+        p = s.plan_vlans([self.opn[0]], unifi, {"parents": ["vtnet1"]})
+        self.assertEqual(p.actions, [])
+        self.assertTrue(any("not a Third-party Gateway" in n for n in p.notes))
+
+    def test_name_collision(self):
+        unifi = official([{"id": "x", "name": "Cameras", "management": "GATEWAY", "vlanId": 5, "enabled": True}])
+        p = s.plan_vlans([self.opn[3]], unifi, {"parents": ["vtnet1"]})
+        self.assertEqual(p.actions[0].payload["name"], "Cameras (VLAN 30)")
+
+    def test_empty_parents_warns(self):
+        p = s.plan_vlans(self.opn, [], {})
+        self.assertTrue(any("parents is empty" in n for n in p.notes))
+
+
+class PlanNamesToUnifi(unittest.TestCase):
+    groups = [{"_id": "g-other", "name": "Kids"}, {"_id": "g-def", "name": "Default", "attr_hidden_id": "Default"}]
+
+    def test_update_create_skip(self):
+        hosts = [
+            {"uuid": "1", "host": "hacab", "ip": "10.20.20.10", "hwaddr": "AA:AA:AA:AA:AA:01", "descr": ""},
+            {"uuid": "2", "host": "kvmcab", "ip": "10.20.1.24", "hwaddr": "aa:aa:aa:aa:aa:02", "descr": ""},
+            {"uuid": "3", "host": "router", "ip": "10.20.1.1", "hwaddr": "", "descr": "DNS only"},
+            {"uuid": "4", "host": "secret", "ip": "10.20.10.9", "hwaddr": "aa:aa:aa:aa:aa:04",
+             "descr": "keep out #nounifi"},
+            {"uuid": "5", "host": "same", "ip": "10.20.10.5", "hwaddr": "aa:aa:aa:aa:aa:05", "descr": ""},
+        ]
+        clients = [
+            {"_id": "c1", "mac": "aa:aa:aa:aa:aa:01", "name": "Cam Entrada"},
+            {"_id": "c5", "mac": "aa:aa:aa:aa:aa:05", "name": "same"},
+            {"_id": "c9", "mac": "aa:aa:aa:aa:aa:09", "name": "Hand named in UniFi"},   # untouched
+        ]
+        p = s.plan_names_to_unifi(hosts, clients, self.groups, {})
+        got = {(a.op, a.ref, json.dumps(a.payload, sort_keys=True)) for a in p.actions}
+        self.assertEqual(got, {
+            ("update", "c1", json.dumps({"name": "hacab"})),
+            ("create", None, json.dumps({"mac": "aa:aa:aa:aa:aa:02", "name": "kvmcab",
+                                         "usergroup_id": "g-def"}, sort_keys=True)),
+        })
+
+    def test_no_create_and_description_names(self):
+        hosts = [{"host": "tv", "hwaddr": "aa:aa:aa:aa:aa:01", "descr": "Living room TV"},
+                 {"host": "nas", "hwaddr": "aa:aa:aa:aa:aa:02", "descr": "unifi-sync:aa:aa:aa:aa:aa:02"}]
+        clients = [{"_id": "c1", "mac": "aa:aa:aa:aa:aa:01", "name": ""},
+                   {"_id": "c2", "mac": "aa:aa:aa:aa:aa:02", "name": "x"}]
+        p = s.plan_names_to_unifi(hosts, clients, [], {"name_from": "description", "create_missing": False})
+        self.assertEqual({(a.ref, a.payload["name"]) for a in p.actions}, {("c1", "Living room TV"), ("c2", "nas")})
+
+    def test_multi_mac_and_conflicts(self):
+        hosts = [{"host": "phone", "hwaddr": "aa:aa:aa:aa:aa:01,aa:aa:aa:aa:aa:02"},
+                 {"host": "phone", "hwaddr": "aa:aa:aa:aa:aa:02"},          # same name twice: fine
+                 {"host": "laptop", "hwaddr": "aa:aa:aa:aa:aa:03"},
+                 {"host": "laptop-2", "hwaddr": "aa:aa:aa:aa:aa:03"}]       # two names: conflict
+        clients = [{"_id": f"c{i}", "mac": f"aa:aa:aa:aa:aa:0{i}"} for i in (1, 2, 3)]
+        p = s.plan_names_to_unifi(hosts, clients, [], {})
+        self.assertEqual(sorted(a.ref for a in p.actions), ["c1", "c2"])
+        self.assertTrue(any("aa:aa:aa:aa:aa:03" in n and "different names" in n for n in p.notes))
+
+    def test_missing_client_without_group_is_a_note(self):
+        p = s.plan_names_to_unifi([{"host": "new", "hwaddr": "aa:aa:aa:aa:aa:07"}], [], [], {})
+        self.assertEqual(p.actions, [])
+        self.assertTrue(any("no client group" in n for n in p.notes))
+
+    def test_bad_name_from(self):
+        with self.assertRaises(s.ConfigError):
+            s.plan_names_to_unifi([], [], [], {"name_from": "mac"})
+
+
+class PlanNamesToOpnsense(unittest.TestCase):
+    """The old direction, kept for a future two-way mode."""
     cfg = {"domain": "home.arpa", "reserve_ip": True}
     leases = [{"hwaddr": "AA:AA:AA:AA:AA:01", "address": "192.168.10.50"},
               {"hwaddr": "aa:aa:aa:aa:aa:02", "address": "192.168.10.51"}]
@@ -76,7 +185,7 @@ class PlanNames(unittest.TestCase):
             {"uuid": "h9", "host": "gone", "domain": "home.arpa", "ip": "192.168.10.99",
              "hwaddr": "aa:aa:aa:aa:aa:09", "descr": "unifi-sync:aa:aa:aa:aa:aa:09"},
         ]
-        p = s.plan_names(clients, self.leases, hosts, self.cfg)
+        p = s.plan_names_to_opnsense(clients, self.leases, hosts, self.cfg)
         by_op = {a.op: a for a in p.actions}
         self.assertEqual(by_op["create"].payload["host"], "cam-entrada")
         self.assertEqual(by_op["create"].payload["ip"], "192.168.10.50")
@@ -91,7 +200,7 @@ class PlanNames(unittest.TestCase):
         clients = [{"mac": "aa:aa:aa:aa:aa:01", "name": "printer"},
                    {"mac": "aa:aa:aa:aa:aa:02", "name": "Printer"}]
         hosts = [{"uuid": "m1", "host": "printer", "hwaddr": "aa:aa:aa:aa:aa:01", "descr": "my printer"}]
-        p = s.plan_names(clients, self.leases, hosts, self.cfg)
+        p = s.plan_names_to_opnsense(clients, self.leases, hosts, self.cfg)
         self.assertEqual(len(p.actions), 1)
         self.assertEqual(p.actions[0].payload["host"], "printer-aa02")
         self.assertTrue(any("hand-made" in n for n in p.notes))
@@ -99,7 +208,7 @@ class PlanNames(unittest.TestCase):
     def test_require_tag_and_dns_only(self):
         clients = [{"mac": "aa:aa:aa:aa:aa:01", "name": "a", "note": "#dns"},
                    {"mac": "aa:aa:aa:aa:aa:02", "name": "b"}]
-        p = s.plan_names(clients, self.leases, [], dict(self.cfg, require_tag="#dns", reserve_ip=False))
+        p = s.plan_names_to_opnsense(clients, self.leases, [], dict(self.cfg, require_tag="#dns", reserve_ip=False))
         self.assertEqual([a.payload["host"] for a in p.actions], ["a"])
         self.assertEqual(p.actions[0].payload["hwaddr"], "")
 
@@ -107,7 +216,7 @@ class PlanNames(unittest.TestCase):
         clients = [{"mac": "aa:aa:aa:aa:aa:07", "name": "Sleepy"}]
         hosts = [{"uuid": "h7", "host": "sleepy", "domain": "home.arpa", "ip": "192.168.10.7",
                   "hwaddr": "aa:aa:aa:aa:aa:07", "descr": "unifi-sync:aa:aa:aa:aa:aa:07"}]
-        p = s.plan_names(clients, self.leases, hosts, self.cfg)
+        p = s.plan_names_to_opnsense(clients, self.leases, hosts, self.cfg)
         self.assertEqual(p.actions, [])
 
 
@@ -133,27 +242,35 @@ class PlanAliases(unittest.TestCase):
 
 # ------------------------------------------------------------------ fake servers
 
-class FakeOPNsense(BaseHTTPRequestHandler):
-    state: dict = {}
-    calls: list = []
-
+class Quiet(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
-    def _send(self, obj, code=200):
+    def _send(self, obj, code=200, headers=()):
         body = json.dumps(obj).encode()
         self.send_response(code)
+        for k, v in headers:
+            self.send_header(k, v)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
+    def _body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        return self.rfile.read(n) if n else b""
+
+
+class FakeOPNsense(Quiet):
+    state: dict = {}
+    calls: list = []
+
     def _handle(self, method):
         expected = "Basic " + base64.b64encode(b"k:s").decode()
         if self.headers.get("Authorization") != expected:
             return self._send({"status": 401}, 401)
-        n = int(self.headers.get("Content-Length") or 0)
-        body = json.loads(self.rfile.read(n)) if n else None
+        raw = self._body()
+        body = json.loads(raw) if raw else None
         path = self.path.split("?")[0].removeprefix("/api/")
         FakeOPNsense.calls.append((method, path))
         st = self.state
@@ -200,74 +317,128 @@ class FakeOPNsense(BaseHTTPRequestHandler):
         self._handle("POST")
 
 
-class FakeUniFi(BaseHTTPRequestHandler):
-    """Self-hosted Network Application (/api/login, cookie + csrf_token cookie), or with
-    os_mode=True a UniFi OS console (/api/auth/login, x-csrf-token header, /proxy/network)."""
+class FakeUniFi(Quiet):
+    """mode 'os': UniFi OS Server (API key on the official API; on the classic API only when
+    key_on_classic; local login /api/auth/login with an x-csrf-token header; /proxy/network).
+    mode 'legacy': self-hosted Network Application (/api/login, csrf_token cookie, no prefix,
+    no official API)."""
     state: dict = {}
-    os_mode = False
+    mode = "os"
+    key_on_classic = True
+    SITE = "11111111-2222-3333-4444-555555555555"
 
-    def log_message(self, *a):
-        pass
-
-    def _send(self, obj, code=200, headers=()):
-        body = json.dumps(obj).encode()
-        self.send_response(code)
-        for k, v in headers:
-            self.send_header(k, v)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def _ok(self, data):
-        self._send({"meta": {"rc": "ok"}, "data": data})
-
-    def _authed(self, write):
+    def _classic_authed(self, write):
+        if self.mode == "os" and self.key_on_classic and self.headers.get("X-API-KEY") == "key":
+            return True
         cookie = self.headers.get("Cookie") or ""
         if "unifises=sess" not in cookie and "TOKEN=sess" not in cookie:
             return False
         return not write or self.headers.get("X-CSRF-Token") == "tok"
 
-    def _handle(self, method):
-        n = int(self.headers.get("Content-Length") or 0)
-        body = json.loads(self.rfile.read(n)) if n else None
+    def _ok(self, data):
+        self._send({"meta": {"rc": "ok"}, "data": data})
+
+    def _page(self, rows, query):
+        q = parse_qs(query)
+        off, lim = int(q.get("offset", ["0"])[0]), int(q.get("limit", ["25"])[0])
+        chunk = rows[off:off + lim]
+        return self._send({"offset": off, "limit": lim, "count": len(chunk), "totalCount": len(rows), "data": chunk})
+
+    def _official(self, method, path, query, body):
+        if self.headers.get("X-API-KEY") != "key":
+            return self._send({"statusCode": 401, "code": "api.authentication.missing-credentials",
+                               "message": "Missing credentials"}, 401)
         st = self.state
-        if self.path == "/" and method == "GET" and self.os_mode:
-            return self._send({})
-        if self.os_mode:
-            if self.path == "/api/auth/login":
-                if body.get("password") != "p":
+        FakeUniFi.official_calls.append((method, path))
+        if path == "sites" and method == "GET":
+            return self._page([{"id": self.SITE, "internalReference": "default", "name": "Default"}], query)
+        base = f"sites/{self.SITE}/networks"
+        if path == base and method == "GET":
+            return self._page([{k: v for k, v in n.items() if k != "dhcpGuarding"} for n in st["onets"]], query)
+        if path == base and method == "POST":
+            if body.get("management") != "UNMANAGED" or not body.get("name") or not body.get("vlanId") \
+                    or "enabled" not in body:
+                return self._send({"statusCode": 400, "message": "bad body"}, 400)
+            net = dict(body, id=str(uuidlib.uuid4()), default=False, metadata={"origin": "USER_DEFINED"})
+            st["onets"].append(net)
+            return self._send(net, 201)
+        if path.startswith(base + "/"):
+            nid = path.rsplit("/", 1)[1]
+            cur = next((n for n in st["onets"] if n["id"] == nid), None)
+            if cur is None:
+                return self._send({"statusCode": 404, "message": "not found"}, 404)
+            if method == "GET":
+                return self._send(cur)
+            if method == "PUT":
+                if not {"management", "name", "enabled", "vlanId"} <= set(body):
+                    return self._send({"statusCode": 400, "message": "bad body"}, 400)
+                cur.clear()
+                cur.update(dict(body, id=nid, default=False, metadata={"origin": "USER_DEFINED"}))
+                return self._send(cur)
+        return self._send({"statusCode": 404, "message": "not found"}, 404)
+
+    def _handle(self, method):
+        raw = self._body()
+        body = json.loads(raw) if raw else None
+        parts = urlsplit(self.path)
+        path, query = parts.path, parts.query
+        st = self.state
+        if self.mode == "os":
+            if path == "/" and method == "GET":
+                return self._send({})
+            if path == "/api/auth/login":
+                if (body or {}).get("password") != "p":
                     return self._send({"error": "bad"}, 401)
                 return self._send({}, headers=[("Set-Cookie", "TOKEN=sess; Path=/"), ("X-CSRF-Token", "tok")])
-            if not self.path.startswith("/proxy/network/"):
+            if path.startswith("/proxy/network/integration/v1/"):
+                return self._official(method, path.removeprefix("/proxy/network/integration/v1/"), query, body)
+            if not path.startswith("/proxy/network/"):
                 return self._send({}, 404)
-            self.path = self.path.removeprefix("/proxy/network")
-        if self.path == "/" and method == "GET":
-            self.send_response(302)
-            self.send_header("Location", "/manage")
-            self.end_headers()
-            return
-        if self.path == "/api/login":
-            if body == {"username": "u", "password": "p", "remember": True}:
-                return self._send({"meta": {"rc": "ok"}, "data": []}, headers=[
-                    ("Set-Cookie", "unifises=sess; Path=/"), ("Set-Cookie", "csrf_token=tok; Path=/")])
-            return self._send({"meta": {"rc": "error", "msg": "api.err.Invalid"}}, 400)
-        if not self._authed(method != "GET"):
+            path = path.removeprefix("/proxy/network")
+        else:
+            if path == "/" and method == "GET":
+                self.send_response(302)
+                self.send_header("Location", "/manage")
+                self.end_headers()
+                return
+            if path == "/api/login":
+                if body == {"username": "u", "password": "p", "remember": True}:
+                    return self._send({"meta": {"rc": "ok"}, "data": []}, headers=[
+                        ("Set-Cookie", "unifises=sess; Path=/"), ("Set-Cookie", "csrf_token=tok; Path=/")])
+                return self._send({"meta": {"rc": "error", "msg": "api.err.Invalid"}}, 400)
+        if not self._classic_authed(method != "GET"):
             return self._send({"meta": {"rc": "error", "msg": "api.err.LoginRequired"}}, 401)
-        if self.path == "/api/s/default/rest/networkconf":
+        FakeUniFi.classic_calls.append((method, path))
+        if path == "/api/s/default/rest/networkconf":
             if method == "GET":
                 return self._ok(st["nets"])
             net = dict(body, _id=str(uuidlib.uuid4()))
             st["nets"].append(net)
             return self._ok([net])
-        if self.path.startswith("/api/s/default/rest/networkconf/") and method == "PUT":
-            nid = self.path.rsplit("/", 1)[1]
+        if path.startswith("/api/s/default/rest/networkconf/") and method == "PUT":
+            nid = path.rsplit("/", 1)[1]
             if set(body) < {"_id", "name", "purpose", "vlan", "vlan_enabled"}:
                 return self._send({"meta": {"rc": "error", "msg": "api.err.InvalidPayload"}}, 400)
             st["nets"] = [body if x["_id"] == nid else x for x in st["nets"]]
             return self._ok([body])
-        if self.path == "/api/s/default/rest/user":
+        if path == "/api/s/default/rest/user" and method == "GET":
             return self._ok(st["users"])
+        if path == "/api/s/default/list/usergroup" and method == "GET":
+            return self._ok(st["groups"])
+        if path.startswith("/api/s/default/upd/user/") and method == "POST":
+            uid = path.rsplit("/", 1)[1]
+            for u in st["users"]:
+                if u["_id"] == uid:
+                    u.update(body)
+                    return self._ok([])
+            return self._send({"meta": {"rc": "error", "msg": "api.err.UnknownUser"}}, 400)
+        if path == "/api/s/default/group/user" and method == "POST":
+            data = body["objects"][0]["data"]
+            if any(s.norm_mac(u["mac"]) == data["mac"] for u in st["users"]):
+                return self._send({"meta": {"rc": "error", "msg": "api.err.MacUsed"}}, 400)
+            user = dict(data, _id=str(uuidlib.uuid4()))
+            st["users"].append(user)
+            return self._ok([{"meta": {"rc": "ok"}, "data": [user]}])
         return self._send({"meta": {"rc": "error", "msg": "api.err.NotFound"}}, 404)
 
     def do_GET(self):
@@ -278,6 +449,18 @@ class FakeUniFi(BaseHTTPRequestHandler):
 
     def do_PUT(self):
         self._handle("PUT")
+
+
+FakeUniFi.official_calls = []
+FakeUniFi.classic_calls = []
+
+
+class FakeAlerts(Quiet):
+    got: list = []
+
+    def do_POST(self):
+        FakeAlerts.got.append((self.path, dict(self.headers), self._body().decode()))
+        self._send({"ok": True})
 
 
 def serve(handler):
@@ -291,85 +474,270 @@ class EndToEnd(unittest.TestCase):
         FakeOPNsense.state = {
             "vlans": [{"uuid": "v1", "if": "vtnet1", "tag": "10", "descr": "IoT", "vlanif": "vlan0.10"},
                       {"uuid": "v2", "if": "vtnet1", "tag": "30", "descr": "Cameras", "vlanif": "vlan0.30"},
-                      {"uuid": "v3", "if": "vtnet0", "tag": "20", "descr": "WAN internet", "vlanif": "vlan0.20"}],
+                      {"uuid": "v3", "if": "vtnet0", "tag": "6", "descr": "WAN internet", "vlanif": "vlan0.6"}],
             "leases": [{"address": "192.168.30.20", "hwaddr": "aa:aa:aa:aa:aa:01", "hostname": "IPC"}],
-            "hosts": [{"uuid": "manual", "host": "router", "ip": "192.168.1.1", "hwaddr": "", "descr": "by hand"}],
+            "hosts": [{"uuid": "manual", "host": "router", "ip": "10.20.1.1", "hwaddr": "", "descr": "by hand"},
+                      {"uuid": "h1", "host": "camcab", "ip": "10.20.30.20", "hwaddr": "aa:aa:aa:aa:aa:01",
+                       "descr": ""},
+                      {"uuid": "h2", "host": "kvmcab", "ip": "10.20.1.24", "hwaddr": "aa:aa:aa:aa:aa:02",
+                       "descr": ""}],
             "aliases": [],
         }
         FakeOPNsense.calls = []
+        FakeUniFi.mode, FakeUniFi.key_on_classic = "os", True
+        FakeUniFi.official_calls, FakeUniFi.classic_calls = [], []
         FakeUniFi.state = {
             "nets": [{"_id": "lan", "name": "Default", "purpose": "corporate"},
                      {"_id": "n10", "name": "iot", "purpose": "vlan-only", "vlan_enabled": True, "vlan": "10",
                       "enabled": True, "site_id": "s"}],
-            "users": [{"_id": "u1", "mac": "AA:AA:AA:AA:AA:01", "name": "Cam Entrada", "note": "#cam"}],
+            "onets": [{"id": "def", "name": "Default", "management": "GATEWAY", "vlanId": 1, "enabled": True,
+                       "default": True, "metadata": {"origin": "SYSTEM_DEFINED"}},
+                      {"id": "n10", "name": "iot", "management": "UNMANAGED", "vlanId": 10, "enabled": True,
+                       "default": False, "metadata": {"origin": "USER_DEFINED"}}],
+            "users": [{"_id": "u1", "mac": "AA:AA:AA:AA:AA:01", "name": "Cam Entrada", "note": "#cam"},
+                      {"_id": "u9", "mac": "aa:aa:aa:aa:aa:09", "name": "Named by hand"}],
+            "groups": [{"_id": "g1", "name": "Default", "attr_hidden_id": "Default"}],
         }
+        FakeAlerts.got = []
         self.o_srv, o_url = serve(FakeOPNsense)
-        self.u_srv, u_url = serve(FakeUniFi)
+        self.u_srv, self.u_url = serve(FakeUniFi)
+        self.a_srv, self.a_url = serve(FakeAlerts)
         self.cfg = {
             "opnsense": {"url": o_url, "key": "k", "secret": "s"},
-            "unifi": {"url": u_url, "username": "u", "password": "p"},
-            "vlans": {"parents": ["vtnet1"]},
-            "names": {"domain": "home.arpa"},
-            "aliases": {"prefix": "unifi_"},
+            "unifi": {"url": self.u_url, "api_key": "key"},
+            "vlans": {"parents": ["vtnet1"], "dhcp_guard": "10.20.{vlan}.1"},
+            "names": {},
         }
 
     def tearDown(self):
-        FakeUniFi.os_mode = False
-        self.o_srv.shutdown()
-        self.u_srv.shutdown()
-        self.o_srv.server_close()
-        self.u_srv.server_close()
+        for srv in (self.o_srv, self.u_srv, self.a_srv):
+            srv.shutdown()
+            srv.server_close()
 
-    def test_unifi_os_console(self):
-        FakeUniFi.os_mode = True
-        rc, out = self.run_sync(apply=True)
-        self.assertEqual(rc, 0, out)
-        self.assertIn("Cameras", {n["name"] for n in FakeUniFi.state["nets"]})
-
-    def run_sync(self, apply):
+    def run_sync(self, apply=True, jobs=("vlans", "names", "aliases"), force=False):
         out = io.StringIO()
         with redirect_stdout(out):
-            rc = s.run(self.cfg, ["vlans", "names", "aliases"], apply, False)
+            rc = s.run(self.cfg, list(jobs), apply, force)
         return rc, out.getvalue()
+
+    def onets(self):
+        return {n["name"]: n for n in FakeUniFi.state["onets"]}
+
+    def users(self):
+        return {s.norm_mac(u["mac"]): u for u in FakeUniFi.state["users"]}
+
+    def test_api_key_apply_then_idempotent(self):
+        rc, out = self.run_sync()
+        self.assertEqual(rc, 0, out)
+        nets = self.onets()
+        self.assertEqual(nets["Cameras"]["vlanId"], 30)
+        self.assertEqual(nets["Cameras"]["management"], "UNMANAGED")
+        self.assertEqual(nets["Cameras"]["dhcpGuarding"], {"trustedDhcpServerIpAddresses": ["10.20.30.1"]})
+        self.assertEqual(nets["IoT"]["id"], "n10")                         # renamed from 'iot'
+        self.assertEqual(nets["IoT"]["dhcpGuarding"], {"trustedDhcpServerIpAddresses": ["10.20.10.1"]})
+        self.assertNotIn("WAN internet", nets)
+        self.assertEqual(len(FakeUniFi.state["nets"]), 2)                  # classic networks untouched
+        users = self.users()
+        self.assertEqual(users["aa:aa:aa:aa:aa:01"]["name"], "camcab")
+        self.assertEqual(users["aa:aa:aa:aa:aa:02"]["name"], "kvmcab")    # created
+        self.assertEqual(users["aa:aa:aa:aa:aa:02"]["usergroup_id"], "g1")
+        self.assertEqual(users["aa:aa:aa:aa:aa:09"]["name"], "Named by hand")
+        self.assertEqual(FakeOPNsense.state["aliases"], [])               # aliases off by default
+        self.assertFalse(any(m == "POST" and p != "dnsmasq/settings/search_host"
+                             and "search" not in p for m, p in FakeOPNsense.calls), FakeOPNsense.calls)
+
+        rc, out = self.run_sync()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Everything is in sync", out)
 
     def test_dry_run_changes_nothing(self):
         rc, out = self.run_sync(apply=False)
         self.assertEqual(rc, 0, out)
         self.assertIn("4 change(s)", out)
         self.assertIn("Dry run", out)
-        self.assertEqual(len(FakeUniFi.state["nets"]), 2)
-        self.assertFalse(any(m == "POST" and "add" in p for m, p in FakeOPNsense.calls))
+        self.assertEqual(len(FakeUniFi.state["onets"]), 2)
+        self.assertEqual(self.users()["aa:aa:aa:aa:aa:01"]["name"], "Cam Entrada")
+        self.assertFalse(any(m in ("POST", "PUT") for m, _ in FakeUniFi.official_calls))
+        self.assertFalse(any(m == "POST" for m, _ in FakeUniFi.classic_calls))
 
-    def test_apply_then_idempotent(self):
-        rc, out = self.run_sync(apply=True)
+    def test_key_refused_on_classic_falls_back_to_login(self):
+        FakeUniFi.key_on_classic = False
+        self.cfg["unifi"].update(username="u", password="p")
+        rc, out = self.run_sync()
         self.assertEqual(rc, 0, out)
+        self.assertIn("refused the API key", out)
+        self.assertEqual(self.users()["aa:aa:aa:aa:aa:01"]["name"], "camcab")
+        self.assertIn("Cameras", self.onets())                            # official API still used
+
+    def test_key_refused_on_classic_without_password(self):
+        FakeUniFi.key_on_classic = False
+        with self.assertRaises(s.ApiError) as ctx:
+            self.run_sync(apply=False)
+        self.assertIn("username/password", str(ctx.exception))
+
+    def test_bad_api_key(self):
+        self.cfg["unifi"]["api_key"] = "nope"
+        with self.assertRaises(s.ApiError):
+            self.run_sync(apply=False, jobs=["vlans"])
+
+    def test_password_only_unifi_os(self):
+        self.cfg["unifi"] = {"url": self.u_url, "username": "u", "password": "p"}
+        rc, out = self.run_sync()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("needs the official API", out)
         nets = {n["name"]: n for n in FakeUniFi.state["nets"]}
+        self.assertEqual(nets["Cameras"]["purpose"], "vlan-only")         # classic networks used
         self.assertEqual(nets["Cameras"]["vlan"], 30)
-        self.assertEqual(nets["Cameras"]["purpose"], "vlan-only")
-        self.assertIn("IoT", nets)                     # renamed from 'iot'
-        self.assertNotIn("WAN internet", nets)
-        hosts = {h["host"]: h for h in FakeOPNsense.state["hosts"]}
-        self.assertEqual(hosts["cam-entrada"]["ip"], "192.168.30.20")
-        self.assertEqual(hosts["cam-entrada"]["hwaddr"], "aa:aa:aa:aa:aa:01")
-        self.assertIn("router", hosts)                 # manual entry untouched
+        self.assertIn("IoT", nets)
+        self.assertEqual(self.users()["aa:aa:aa:aa:aa:02"]["name"], "kvmcab")
+        self.assertEqual(FakeUniFi.official_calls, [])
+
+    def test_legacy_self_hosted(self):
+        FakeUniFi.mode = "legacy"
+        self.cfg["unifi"] = {"url": self.u_url, "username": "u", "password": "p"}
+        rc, out = self.run_sync()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Cameras", {n["name"] for n in FakeUniFi.state["nets"]})
+        self.assertEqual(self.users()["aa:aa:aa:aa:aa:01"]["name"], "camcab")
+
+    def test_missing_credentials(self):
+        self.cfg["unifi"] = {"url": self.u_url}
+        with self.assertRaises(s.ConfigError):
+            self.run_sync()
+
+    def test_aliases_when_switched_on(self):
+        self.cfg["aliases"] = {"enabled": True, "prefix": "unifi_"}
+        rc, out = self.run_sync()
+        self.assertEqual(rc, 0, out)
         self.assertEqual(FakeOPNsense.state["aliases"][0]["name"], "unifi_cam")
-        self.assertIn(("POST", "dnsmasq/service/reconfigure"), FakeOPNsense.calls)
         self.assertIn(("POST", "firewall/alias/reconfigure"), FakeOPNsense.calls)
 
-        rc, out = self.run_sync(apply=True)
-        self.assertEqual(rc, 0, out)
-        self.assertIn("Everything is in sync", out)
+    def test_explicitly_requested_but_switched_off_job_is_reported(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = s.run(self.cfg, ["aliases"], False, False, explicit_jobs=True)
+        self.assertEqual(rc, 0)
+        self.assertIn("switched off in the config, skipped: aliases", out.getvalue())
 
-    def test_refuses_on_empty_unifi(self):
+    def test_refuses_on_empty_unifi_with_aliases(self):
+        self.cfg["aliases"] = {"enabled": True}
         FakeUniFi.state["users"] = []
-        rc, out = self.run_sync(apply=True)
+        rc, out = self.run_sync()
         self.assertEqual(rc, 2)
         self.assertIn("refusing", out)
 
-    def test_bad_credentials(self):
-        self.cfg["unifi"]["password"] = "wrong"
-        with self.assertRaises(s.ApiError):
+    def test_change_limit(self):
+        self.cfg["max_changes"] = 2
+        stops = []
+        with redirect_stdout(io.StringIO()):
+            rc = s.run(self.cfg, ["vlans", "names"], True, False, stops)
+        self.assertEqual(rc, 2)
+        self.assertTrue(stops and "limit 2" in stops[0])
+        self.assertEqual(len(FakeUniFi.state["onets"]), 2)                # nothing applied
+        rc, out = self.run_sync(force=True)
+        self.assertEqual(rc, 0, out)
+
+    def test_direction_both_not_built(self):
+        self.cfg["names"] = {"direction": "both"}
+        with self.assertRaises(s.ConfigError):
+            self.run_sync()
+
+    def test_old_direction_still_works(self):
+        self.cfg["names"] = {"direction": "unifi_to_opnsense", "domain": "home.arpa"}
+        FakeOPNsense.state["hosts"] = [FakeOPNsense.state["hosts"][0]]
+        rc, out = self.run_sync(jobs=["names"])
+        self.assertEqual(rc, 0, out)
+        hosts = {h["host"]: h for h in FakeOPNsense.state["hosts"]}
+        self.assertEqual(hosts["cam-entrada"]["ip"], "192.168.30.20")
+        self.assertIn("router", hosts)                                     # manual entry untouched
+        self.assertIn(("POST", "dnsmasq/service/reconfigure"), FakeOPNsense.calls)
+
+    def test_cannot_connect(self):
+        self.cfg["opnsense"]["url"] = "http://127.0.0.1:9"                 # nothing listens there
+        with self.assertRaises(s.ApiError) as ctx:
             self.run_sync(apply=False)
+        self.assertIn("cannot connect", str(ctx.exception))
+
+    # ---- main(): config file, exit codes, alerts
+
+    def run_main(self, cfg, *args):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "config.toml")
+            with open(path, "w") as f:
+                f.write(to_toml(cfg))
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                rc = s.main(["-c", path, *args])
+        return rc, out.getvalue(), err.getvalue()
+
+    def with_alerts(self):
+        os.environ["TEST_NTFY_URL"] = self.a_url + "/homelab-topic"
+        self.addCleanup(os.environ.pop, "TEST_NTFY_URL", None)
+        return dict(self.cfg, alerts={"ntfy_url": "env:TEST_NTFY_URL", "healthchecks_url": self.a_url + "/hc"})
+
+    def test_main_success_pings_healthchecks_only(self):
+        rc, out, err = self.run_main(self.with_alerts(), "--apply")
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual([p for p, _, _ in FakeAlerts.got], ["/hc"])
+
+    def test_main_failure_alerts(self):
+        cfg = self.with_alerts()
+        cfg["unifi"] = dict(cfg["unifi"], api_key="nope")
+        rc, out, err = self.run_main(cfg, "--only", "vlans")
+        self.assertEqual(rc, 1)
+        paths = {p: (h, b) for p, h, b in FakeAlerts.got}
+        self.assertIn("/hc/fail", paths)
+        self.assertIn("/homelab-topic", paths)
+        self.assertIn("HTTP 401", paths["/homelab-topic"][1])
+        self.assertEqual(paths["/homelab-topic"][0].get("Title"), "unifi-opnsense-sync failed")
+
+    def test_main_safety_stop_alerts_with_reason(self):
+        cfg = self.with_alerts()
+        cfg["max_changes"] = 1
+        rc, out, err = self.run_main(cfg)
+        self.assertEqual(rc, 2)
+        body = dict((p, b) for p, _, b in FakeAlerts.got)["/homelab-topic"]
+        self.assertIn("limit 1", body)
+
+    def test_main_alert_server_down_does_not_crash(self):
+        cfg = dict(self.cfg, alerts={"healthchecks_url": "http://127.0.0.1:9/hc"})
+        rc, out, err = self.run_main(cfg)
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("alert to 127.0.0.1:9 failed", err)
+
+    def test_main_missing_env_secret(self):
+        cfg = dict(self.cfg, opnsense=dict(self.cfg["opnsense"], key="env:SURELY_NOT_SET_42"))
+        rc, out, err = self.run_main(cfg)
+        self.assertEqual(rc, 1)
+        self.assertIn("SURELY_NOT_SET_42", err)
+
+    def test_main_bad_config_path(self):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = s.main(["-c", "/nonexistent/config.toml"])
+        self.assertEqual(rc, 1)
+        self.assertIn("cannot read config", err.getvalue())
+
+
+def to_toml(cfg, prefix=""):
+    """Tiny TOML writer for the test configs (strings, numbers, booleans, lists, tables)."""
+    def val(v):
+        if isinstance(v, bool):
+            return "true" if v else "false"
+        if isinstance(v, (int, float)):
+            return str(v)
+        if isinstance(v, list):
+            return "[" + ", ".join(val(x) for x in v) + "]"
+        return json.dumps(v)
+    lines, tables = [], []
+    for k, v in cfg.items():
+        (tables if isinstance(v, dict) else lines).append((k, v))
+    out = [f"{k} = {val(v)}" for k, v in lines]
+    for k, v in tables:
+        name = f"{prefix}{k}"
+        out.append(f"\n[{name}]")
+        out.append(to_toml(v, prefix=name + ".").strip())
+    return "\n".join(out) + "\n"
 
 
 if __name__ == "__main__":
