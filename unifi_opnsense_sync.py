@@ -852,8 +852,11 @@ def run(cfg: dict, jobs: list[str], do_apply: bool, force: bool,
     clients: list[dict] | None = None
     if "aliases" in jobs or "names" in jobs:
         clients = classic.known_clients()
-        if not clients and ("aliases" in jobs or direction == "unifi_to_opnsense"):
-            return stop("UniFi returned no clients at all; refusing to continue (would empty everything).")
+        if not clients:
+            # A real UniFi server always knows some clients; an empty list means a wrong site or a
+            # bad answer. Going on would empty the aliases and Hosts entries (UniFi -> OPNsense) or
+            # add every Hosts entry to UniFi as a new client (OPNsense -> UniFi).
+            return stop("UniFi returned no clients at all; refusing to continue. Check unifi.site.")
 
     if "vlans" in jobs:
         total.add(plan_vlans(opn.vlans(), nets_api.networks(), cfg.get("vlans", {}),

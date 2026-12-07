@@ -651,6 +651,15 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(rc, 2)
         self.assertIn("refusing", out)
 
+    def test_refuses_on_empty_unifi_when_naming_in_unifi(self):
+        # OPNsense -> UniFi: an empty client list must not turn every Hosts entry into a new UniFi client.
+        FakeUniFi.state["users"] = []
+        rc, out = self.run_sync(jobs=["names"])
+        self.assertEqual(rc, 2)
+        self.assertIn("refusing", out)
+        self.assertEqual(FakeUniFi.state["users"], [])
+        self.assertFalse(any(m == "POST" for m, _ in FakeUniFi.classic_calls))
+
     def test_change_limit(self):
         self.cfg["max_changes"] = 2
         stops = []
