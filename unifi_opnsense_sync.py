@@ -148,6 +148,7 @@ class Http:
             ctx = ssl.create_default_context(cafile=verify_tls)
         else:
             ctx = ssl.create_default_context()
+        self.ctx = ctx
         self.cookies = http.cookiejar.CookieJar()
         handlers: list[Any] = [urllib.request.HTTPCookieProcessor(self.cookies)]
         if ctx is not None:
@@ -248,6 +249,13 @@ class OPNsense:
 
 # --------------------------------------------------------------------------- UniFi
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Turns every redirect into an HTTPError instead of following it."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 class UniFiClassic:
     """The UniFi Network 'classic' API (the one the web page uses; undocumented).
 
@@ -274,8 +282,12 @@ class UniFiClassic:
 
     def _detect_unifi_os(self) -> bool:
         # UniFi OS answers its root with 200; the self-hosted app redirects to /manage.
-        no_redirect = urllib.request.build_opener(
-            *[h for h in self.http.opener.handlers if not isinstance(h, urllib.request.HTTPRedirectHandler)])
+        # A separate opener that does not follow redirects: build_opener() adds the default
+        # redirect handler back unless it is given one, so it gets one that refuses.
+        handlers: list[Any] = [_NoRedirect()]
+        if self.http.ctx is not None:
+            handlers.append(urllib.request.HTTPSHandler(context=self.http.ctx))
+        no_redirect = urllib.request.build_opener(*handlers)
         try:
             with no_redirect.open(urllib.request.Request(self.http.base + "/"), timeout=10) as r:
                 return r.status == 200
@@ -717,35 +729,39 @@ def plan_aliases(clients: list[dict], aliases: list[dict], cfg: dict) -> Plan:
 
 def apply(plan: Plan, opn: OPNsense, classic: UniFiClassic | None, nets_api: Any, direction: str) -> None:
     touched = set()
-    for a in plan.actions:
-        print(f"  applying: {a.summary}")
-        if a.job == "vlans":
-            if a.op == "create":
-                nets_api.create_network(a.payload["name"], a.payload["vlan"], a.payload.get("dhcp_guard"))
-            elif a.op == "update":
-                nets_api.update_network(a.payload["net"], a.payload["name"], a.payload.get("dhcp_guard"))
-        elif a.job == "names" and direction == "opnsense_to_unifi":
-            if a.op == "create":
-                classic.create_client(a.payload["mac"], a.payload["usergroup_id"], a.payload["name"])
-            elif a.op == "update":
-                classic.set_client_name(a.ref, a.payload["name"])
-        elif a.job == "names":
-            {"create": lambda: opn.add_host(a.payload),
-             "update": lambda: opn.set_host(a.ref, a.payload),
-             "delete": lambda: opn.del_host(a.ref)}[a.op]()
-            touched.add("dnsmasq")
-        elif a.job == "aliases":
-            if a.op == "create":
-                opn.add_alias(a.payload)
-            else:
-                opn.set_alias(a.ref, a.payload)
-            touched.add("aliases")
-    if "dnsmasq" in touched:
-        opn.apply_dnsmasq()
-        print("  applied Dnsmasq changes")
-    if "aliases" in touched:
-        opn.apply_aliases()
-        print("  reloaded firewall aliases")
+    try:
+        for a in plan.actions:
+            print(f"  applying: {a.summary}")
+            if a.job == "vlans":
+                if a.op == "create":
+                    nets_api.create_network(a.payload["name"], a.payload["vlan"], a.payload.get("dhcp_guard"))
+                elif a.op == "update":
+                    nets_api.update_network(a.payload["net"], a.payload["name"], a.payload.get("dhcp_guard"))
+            elif a.job == "names" and direction == "opnsense_to_unifi":
+                if a.op == "create":
+                    classic.create_client(a.payload["mac"], a.payload["usergroup_id"], a.payload["name"])
+                elif a.op == "update":
+                    classic.set_client_name(a.ref, a.payload["name"])
+            elif a.job == "names":
+                {"create": lambda: opn.add_host(a.payload),
+                 "update": lambda: opn.set_host(a.ref, a.payload),
+                 "delete": lambda: opn.del_host(a.ref)}[a.op]()
+                touched.add("dnsmasq")
+            elif a.job == "aliases":
+                if a.op == "create":
+                    opn.add_alias(a.payload)
+                else:
+                    opn.set_alias(a.ref, a.payload)
+                touched.add("aliases")
+    finally:
+        # Also when a later change failed: OPNsense has already saved the earlier ones, and
+        # the next run sees nothing left to do for them, so it would never make them live.
+        if "dnsmasq" in touched:
+            opn.apply_dnsmasq()
+            print("  applied Dnsmasq changes")
+        if "aliases" in touched:
+            opn.apply_aliases()
+            print("  reloaded firewall aliases")
 
 
 # --------------------------------------------------------------------------- alerts
@@ -836,8 +852,11 @@ def run(cfg: dict, jobs: list[str], do_apply: bool, force: bool,
     clients: list[dict] | None = None
     if "aliases" in jobs or "names" in jobs:
         clients = classic.known_clients()
-        if not clients and ("aliases" in jobs or direction == "unifi_to_opnsense"):
-            return stop("UniFi returned no clients at all; refusing to continue (would empty everything).")
+        if not clients:
+            # A real UniFi server always knows some clients; an empty list means a wrong site or a
+            # bad answer. Going on would empty the aliases and Hosts entries (UniFi -> OPNsense) or
+            # add every Hosts entry to UniFi as a new client (OPNsense -> UniFi).
+            return stop("UniFi returned no clients at all; refusing to continue. Check unifi.site.")
 
     if "vlans" in jobs:
         total.add(plan_vlans(opn.vlans(), nets_api.networks(), cfg.get("vlans", {}),

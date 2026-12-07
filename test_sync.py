@@ -264,6 +264,7 @@ class Quiet(BaseHTTPRequestHandler):
 class FakeOPNsense(Quiet):
     state: dict = {}
     calls: list = []
+    fail_paths: set = set()          # paths that answer {"result": "failed"}
 
     def _handle(self, method):
         expected = "Basic " + base64.b64encode(b"k:s").decode()
@@ -273,6 +274,8 @@ class FakeOPNsense(Quiet):
         body = json.loads(raw) if raw else None
         path = self.path.split("?")[0].removeprefix("/api/")
         FakeOPNsense.calls.append((method, path))
+        if path in FakeOPNsense.fail_paths:
+            return self._send({"result": "failed", "validations": {"alias.name": "made to fail"}})
         st = self.state
         if path == "interfaces/vlan_settings/search_item":
             return self._send({"rows": st["vlans"]})
@@ -401,6 +404,15 @@ class FakeUniFi(Quiet):
                 self.send_header("Location", "/manage")
                 self.end_headers()
                 return
+            if path == "/manage" and method == "GET":
+                # The real Network Application serves its sign-in page here, with 200.
+                html = b"<html>sign in</html>"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", str(len(html)))
+                self.end_headers()
+                self.wfile.write(html)
+                return
             if path == "/api/login":
                 if body == {"username": "u", "password": "p", "remember": True}:
                     return self._send({"meta": {"rc": "ok"}, "data": []}, headers=[
@@ -483,7 +495,7 @@ class EndToEnd(unittest.TestCase):
                        "descr": ""}],
             "aliases": [],
         }
-        FakeOPNsense.calls = []
+        FakeOPNsense.calls, FakeOPNsense.fail_paths = [], set()
         FakeUniFi.mode, FakeUniFi.key_on_classic = "os", True
         FakeUniFi.official_calls, FakeUniFi.classic_calls = [], []
         FakeUniFi.state = {
@@ -612,6 +624,19 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(FakeOPNsense.state["aliases"][0]["name"], "unifi_cam")
         self.assertIn(("POST", "firewall/alias/reconfigure"), FakeOPNsense.calls)
 
+    def test_failed_change_still_reloads_what_was_saved(self):
+        # The first alias is saved, the second fails: the saved one must still go live,
+        # because the next run sees nothing left to do for it.
+        self.cfg["aliases"] = {"enabled": True, "prefix": "unifi_"}
+        FakeUniFi.state["users"][1]["note"] = "#iot"
+        FakeOPNsense.state["aliases"] = [{"uuid": "a1", "name": "unifi_iot", "type": "mac", "content": "",
+                                          "description": s.ALIAS_MARK}]
+        FakeOPNsense.fail_paths = {"firewall/alias/set_item/a1"}
+        with self.assertRaises(s.ApiError):
+            self.run_sync(jobs=["aliases"])
+        self.assertEqual(FakeOPNsense.state["aliases"][1]["name"], "unifi_cam")
+        self.assertIn(("POST", "firewall/alias/reconfigure"), FakeOPNsense.calls)
+
     def test_explicitly_requested_but_switched_off_job_is_reported(self):
         out = io.StringIO()
         with redirect_stdout(out):
@@ -625,6 +650,15 @@ class EndToEnd(unittest.TestCase):
         rc, out = self.run_sync()
         self.assertEqual(rc, 2)
         self.assertIn("refusing", out)
+
+    def test_refuses_on_empty_unifi_when_naming_in_unifi(self):
+        # OPNsense -> UniFi: an empty client list must not turn every Hosts entry into a new UniFi client.
+        FakeUniFi.state["users"] = []
+        rc, out = self.run_sync(jobs=["names"])
+        self.assertEqual(rc, 2)
+        self.assertIn("refusing", out)
+        self.assertEqual(FakeUniFi.state["users"], [])
+        self.assertFalse(any(m == "POST" for m, _ in FakeUniFi.classic_calls))
 
     def test_change_limit(self):
         self.cfg["max_changes"] = 2
