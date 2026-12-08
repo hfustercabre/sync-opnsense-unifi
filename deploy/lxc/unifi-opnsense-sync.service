@@ -1,0 +1,15 @@
+# One run of unifi-opnsense-sync; started by unifi-opnsense-sync.timer.
+# Install: see "Where to run it > LXC" in README.md.
+[Unit]
+Description=Sync OPNsense and UniFi (one run)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=unifisync
+# Read by systemd as root, so the file can stay root-only (chmod 600).
+EnvironmentFile=/etc/unifi-opnsense-sync/sync.env
+ExecStart=/usr/bin/python3 /opt/unifi-opnsense-sync/unifi_opnsense_sync.py -c /etc/unifi-opnsense-sync/config.toml $SYNC_ARGS
+NoNewPrivileges=yes
+TimeoutStartSec=5min
