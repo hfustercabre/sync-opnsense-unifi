@@ -12,6 +12,7 @@ import unittest
 import uuid as uuidlib
 from contextlib import redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import ClassVar
 from urllib.parse import parse_qs, urlsplit
 
 import unifi_opnsense_sync as s
@@ -48,7 +49,7 @@ def official(nets):
 
 
 class PlanVlans(unittest.TestCase):
-    opn = [
+    opn: ClassVar[list[dict]] = [
         {"if": "vtnet1", "tag": "10", "descr": "IoT"},
         {"if": "vtnet1", "tag": "20", "descr": "Guests"},
         {"if": "vtnet0", "tag": "20", "descr": "Movistar Internet"},   # WAN VLAN, must be ignored
@@ -113,7 +114,7 @@ class PlanVlans(unittest.TestCase):
 
 
 class PlanNamesToUnifi(unittest.TestCase):
-    groups = [{"_id": "g-other", "name": "Kids"}, {"_id": "g-def", "name": "Default", "attr_hidden_id": "Default"}]
+    groups: ClassVar[list[dict]] = [{"_id": "g-other", "name": "Kids"}, {"_id": "g-def", "name": "Default", "attr_hidden_id": "Default"}]
 
     def test_update_create_skip(self):
         hosts = [
@@ -167,8 +168,8 @@ class PlanNamesToUnifi(unittest.TestCase):
 
 class PlanNamesToOpnsense(unittest.TestCase):
     """The old direction, kept for a future two-way mode."""
-    cfg = {"domain": "home.arpa", "reserve_ip": True}
-    leases = [{"hwaddr": "AA:AA:AA:AA:AA:01", "address": "192.168.10.50"},
+    cfg: ClassVar[dict] = {"domain": "home.arpa", "reserve_ip": True}
+    leases: ClassVar[list[dict]] = [{"hwaddr": "AA:AA:AA:AA:AA:01", "address": "192.168.10.50"},
               {"hwaddr": "aa:aa:aa:aa:aa:02", "address": "192.168.10.51"}]
 
     def test_create_update_delete(self):
@@ -240,6 +241,29 @@ class PlanAliases(unittest.TestCase):
         self.assertTrue(any("unifi_kids" in n for n in p.notes))
 
 
+class ApplyWithoutId(unittest.TestCase):
+    def test_update_or_delete_without_id_is_refused(self):
+        # A server answer without an id must not become a request to .../None.
+        cases = [("aliases", "update", "opnsense_to_unifi"),
+                 ("names", "update", "opnsense_to_unifi"),       # UniFi client name
+                 ("names", "update", "unifi_to_opnsense"),       # Dnsmasq host
+                 ("names", "delete", "unifi_to_opnsense")]
+        calls: list = []
+
+        class Recorder:
+            def __getattr__(self, name):
+                return lambda *args: calls.append((name, *args))
+
+        for job, op, direction in cases:
+            with self.subTest(job=job, op=op, direction=direction):
+                calls.clear()
+                plan = s.Plan([s.Action(job, op, f"{job} {op}", {"name": "x"})])
+                with redirect_stdout(io.StringIO()), self.assertRaises(s.ApiError) as ctx:
+                    s.apply(plan, Recorder(), Recorder(), None, direction)
+                self.assertIn("no id", str(ctx.exception))
+                self.assertEqual(calls, [])
+
+
 # ------------------------------------------------------------------ fake servers
 
 class Quiet(BaseHTTPRequestHandler):
@@ -262,9 +286,9 @@ class Quiet(BaseHTTPRequestHandler):
 
 
 class FakeOPNsense(Quiet):
-    state: dict = {}
-    calls: list = []
-    fail_paths: set = set()          # paths that answer {"result": "failed"}
+    state: ClassVar[dict] = {}
+    calls: ClassVar[list] = []
+    fail_paths: ClassVar[set] = set()          # paths that answer {"result": "failed"}
 
     def _handle(self, method):
         expected = "Basic " + base64.b64encode(b"k:s").decode()
@@ -325,7 +349,7 @@ class FakeUniFi(Quiet):
     key_on_classic; local login /api/auth/login with an x-csrf-token header; /proxy/network).
     mode 'legacy': self-hosted Network Application (/api/login, csrf_token cookie, no prefix,
     no official API)."""
-    state: dict = {}
+    state: ClassVar[dict] = {}
     mode = "os"
     key_on_classic = True
     SITE = "11111111-2222-3333-4444-555555555555"
@@ -468,7 +492,7 @@ FakeUniFi.classic_calls = []
 
 
 class FakeAlerts(Quiet):
-    got: list = []
+    got: ClassVar[list] = []
 
     def do_POST(self):
         FakeAlerts.got.append((self.path, dict(self.headers), self._body().decode()))
@@ -717,7 +741,7 @@ class EndToEnd(unittest.TestCase):
     def test_main_failure_alerts(self):
         cfg = self.with_alerts()
         cfg["unifi"] = dict(cfg["unifi"], api_key="nope")
-        rc, out, err = self.run_main(cfg, "--only", "vlans")
+        rc, _out, _err = self.run_main(cfg, "--only", "vlans")
         self.assertEqual(rc, 1)
         paths = {p: (h, b) for p, h, b in FakeAlerts.got}
         self.assertIn("/hc/fail", paths)
@@ -728,9 +752,9 @@ class EndToEnd(unittest.TestCase):
     def test_main_safety_stop_alerts_with_reason(self):
         cfg = self.with_alerts()
         cfg["max_changes"] = 1
-        rc, out, err = self.run_main(cfg)
+        rc, _out, _err = self.run_main(cfg)
         self.assertEqual(rc, 2)
-        body = dict((p, b) for p, _, b in FakeAlerts.got)["/homelab-topic"]
+        body = {p: b for p, _, b in FakeAlerts.got}["/homelab-topic"]
         self.assertIn("limit 1", body)
 
     def test_main_alert_server_down_does_not_crash(self):
@@ -741,7 +765,7 @@ class EndToEnd(unittest.TestCase):
 
     def test_main_missing_env_secret(self):
         cfg = dict(self.cfg, opnsense=dict(self.cfg["opnsense"], key="env:SURELY_NOT_SET_42"))
-        rc, out, err = self.run_main(cfg)
+        rc, _out, err = self.run_main(cfg)
         self.assertEqual(rc, 1)
         self.assertIn("SURELY_NOT_SET_42", err)
 

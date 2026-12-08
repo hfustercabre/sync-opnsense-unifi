@@ -119,7 +119,7 @@ class Plan:
     actions: list[Action] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
 
-    def add(self, other: "Plan") -> None:
+    def add(self, other: Plan) -> None:
         self.actions += other.actions
         self.notes += other.notes
 
@@ -445,10 +445,15 @@ def normalize_classic_network(n: dict[str, Any]) -> dict[str, Any]:
 
 
 def normalize_official_network(n: dict[str, Any]) -> dict[str, Any]:
-    vlan = n.get("vlanId")
+    raw_vlan = n.get("vlanId")
+    vlan: int | None = None
+    if isinstance(raw_vlan, int):
+        vlan = int(raw_vlan)
+    elif str(raw_vlan or "").isdigit():
+        vlan = int(str(raw_vlan))
     guard = (n.get("dhcpGuarding") or {}).get("trustedDhcpServerIpAddresses")
     return {"id": n.get("id", ""), "name": n.get("name", ""),
-            "vlan": int(vlan) if isinstance(vlan, int) or str(vlan or "").isdigit() else None,
+            "vlan": vlan,
             "third_party": n.get("management") == "UNMANAGED",
             "dhcp_guard": sorted(guard) if guard else [], "raw": n}
 
@@ -481,10 +486,9 @@ def plan_vlans(opn_vlans: list[dict], unifi_nets: list[dict], cfg: dict,
 
     by_tag: dict[int, dict] = {}
     for net in unifi_nets:
-        if net.get("vlan"):
-            # Prefer the Third-party Gateway network when two share a VLAN number.
-            if net["vlan"] not in by_tag or net.get("third_party"):
-                by_tag[net["vlan"]] = net
+        # Prefer the Third-party Gateway network when two share a VLAN number.
+        if net.get("vlan") and (net["vlan"] not in by_tag or net.get("third_party")):
+            by_tag[net["vlan"]] = net
     taken: dict[str, str] = {n.get("name", "").lower(): n.get("id", "") for n in unifi_nets}
 
     wanted_tags = set()
@@ -574,10 +578,10 @@ def plan_names_to_unifi(hosts: list[dict], clients: list[dict], groups: list[dic
 
     # 2. Compare with UniFi's client list.
     by_mac: dict[str, dict] = {}
-    for c in clients:
-        mac = norm_mac(c.get("mac"))
+    for client in clients:
+        mac = norm_mac(client.get("mac"))
         if mac:
-            by_mac.setdefault(mac, c)
+            by_mac.setdefault(mac, client)
     group_id = default_usergroup(groups) if create_missing else None
 
     for mac, name in sorted(wanted.items()):
@@ -727,7 +731,14 @@ def plan_aliases(clients: list[dict], aliases: list[dict], cfg: dict) -> Plan:
 
 # --------------------------------------------------------------------------- apply
 
-def apply(plan: Plan, opn: OPNsense, classic: UniFiClassic | None, nets_api: Any, direction: str) -> None:
+def _ref(a: Action) -> str:
+    """The id of the object an update or delete changes; an answer without one is refused."""
+    if not a.ref:
+        raise ApiError(f"{a.summary}: the server gave this object no id; not changed")
+    return a.ref
+
+
+def apply(plan: Plan, opn: OPNsense, classic: UniFiClassic, nets_api: Any, direction: str) -> None:
     touched = set()
     try:
         for a in plan.actions:
@@ -741,17 +752,20 @@ def apply(plan: Plan, opn: OPNsense, classic: UniFiClassic | None, nets_api: Any
                 if a.op == "create":
                     classic.create_client(a.payload["mac"], a.payload["usergroup_id"], a.payload["name"])
                 elif a.op == "update":
-                    classic.set_client_name(a.ref, a.payload["name"])
+                    classic.set_client_name(_ref(a), a.payload["name"])
             elif a.job == "names":
-                {"create": lambda: opn.add_host(a.payload),
-                 "update": lambda: opn.set_host(a.ref, a.payload),
-                 "delete": lambda: opn.del_host(a.ref)}[a.op]()
+                if a.op == "create":
+                    opn.add_host(a.payload)
+                elif a.op == "update":
+                    opn.set_host(_ref(a), a.payload)
+                elif a.op == "delete":
+                    opn.del_host(_ref(a))
                 touched.add("dnsmasq")
             elif a.job == "aliases":
                 if a.op == "create":
                     opn.add_alias(a.payload)
                 else:
-                    opn.set_alias(a.ref, a.payload)
+                    opn.set_alias(_ref(a), a.payload)
                 touched.add("aliases")
     finally:
         # Also when a later change failed: OPNsense has already saved the earlier ones, and
@@ -849,7 +863,7 @@ def run(cfg: dict, jobs: list[str], do_apply: bool, force: bool,
     nets_api = official or classic
     total = Plan()
 
-    clients: list[dict] | None = None
+    clients: list[dict] = []
     if "aliases" in jobs or "names" in jobs:
         clients = classic.known_clients()
         if not clients:
@@ -868,7 +882,7 @@ def run(cfg: dict, jobs: list[str], do_apply: bool, force: bool,
             total.notes.append("OPNsense has no Dnsmasq Hosts entries; no names to copy")
         else:
             groups = classic.usergroups() if names_cfg.get("create_missing", True) else []
-            total.add(plan_names_to_unifi(hosts, clients or [], groups, names_cfg))
+            total.add(plan_names_to_unifi(hosts, clients, groups, names_cfg))
 
     if "names" in jobs and direction == "unifi_to_opnsense":
         tmpl = opn.host_template()
