@@ -3,6 +3,7 @@
 Run with:  python3 -m unittest -v test_sync.py
 """
 import base64
+import gc
 import io
 import json
 import os
@@ -11,6 +12,7 @@ import threading
 import tomllib
 import unittest
 import uuid as uuidlib
+import warnings
 from contextlib import redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import ClassVar
@@ -367,6 +369,7 @@ class FakeUniFi(Quiet):
     mode = "os"
     key_on_classic = True
     classic_deny: ClassVar[set] = set()        # classic paths refused even when signed in
+    starting = False                           # legacy app still starting: 200 on every path
     login_status: int | None = None            # e.g. 499: a cloud account with two-step login
     SITE = "11111111-2222-3333-4444-555555555555"
 
@@ -443,6 +446,14 @@ class FakeUniFi(Quiet):
                 return self._send({}, 404)
             path = path.removeprefix("/proxy/network")
         else:
+            if path == "/" and method == "GET" and self.starting:
+                # While it starts, the app answers every path with a status page (200).
+                html = b'<html><head><base href="/manage/"></head>starting</html>'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(html)))
+                self.end_headers()
+                self.wfile.write(html)
+                return
             if path == "/" and method == "GET":
                 self.send_response(302)
                 self.send_header("Location", "/manage")
@@ -550,7 +561,7 @@ class FakeServers(unittest.TestCase):
         FakeOPNsense.calls, FakeOPNsense.fail_paths, FakeOPNsense.deny = [], set(), set()
         FakeUniFi.mode, FakeUniFi.key_on_classic, FakeUniFi.login_status = "os", True, None
         FakeUniFi.official_calls, FakeUniFi.classic_calls = [], []
-        FakeUniFi.classic_deny = set()
+        FakeUniFi.classic_deny, FakeUniFi.starting = set(), False
         FakeUniFi.state = {
             "nets": [{"_id": "lan", "name": "Default", "purpose": "corporate"},
                      {"_id": "n10", "name": "iot", "purpose": "vlan-only", "vlan_enabled": True, "vlan": "10",
@@ -997,6 +1008,39 @@ class Check(FakeServers):
         self.assertEqual(rc, 1, out + err)
         self.assertIn("wrong key or secret", out)
         self.assertEqual(FakeAlerts.got, [])
+
+
+class Robustness(FakeServers):
+    def test_error_responses_are_closed(self):
+        # Python 3.12+ warns about an unclosed error response; 3.11 closes it silently.
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            status, _, _ = s.Http(self.cfg["opnsense"]["url"]).request("GET", "/api/x")   # no key: 401
+            with redirect_stderr(io.StringIO()):
+                s._post(self.cfg["opnsense"]["url"] + "/api/x", "t", {})                  # 401 too
+            gc.collect()
+        self.assertEqual(status, 401)
+        self.assertEqual([str(w.message) for w in caught if w.category is ResourceWarning], [])
+
+    def test_missing_section_is_a_clear_error(self):
+        for args, alerted in (((), True), (("--check",), False)):     # --check never alerts
+            with self.subTest(args=args):
+                FakeAlerts.got = []
+                cfg = {k: v for k, v in self.with_alerts().items() if k != "opnsense"}
+                rc, out, err = self.run_main(cfg, *args)
+                self.assertEqual(rc, 1, out + err)
+                self.assertIn("error: config has no [opnsense] section", err)
+                self.assertNotIn("unexpected", err)
+                self.assertEqual(bool(FakeAlerts.got), alerted)
+        cfg = dict(self.cfg, unifi={"site": "default"})
+        rc, _, err = self.run_main(cfg)
+        self.assertIn("error: config: [unifi] has no url", err)
+
+    def test_self_hosted_app_starting_is_not_unifi_os(self):
+        FakeUniFi.mode, FakeUniFi.starting = "legacy", True
+        classic = s.UniFiClassic(self.u_url, "default", None, "u", "p")
+        self.assertFalse(classic.unifi_os)
+        self.assertEqual(classic.prefix, "")
 
 
 class Answers:
