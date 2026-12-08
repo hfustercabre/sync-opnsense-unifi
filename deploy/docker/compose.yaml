@@ -3,7 +3,7 @@
 # Install: see "Where to run it > Docker" in README.md.
 services:
   unifi-opnsense-sync:
-    image: python:3.13-slim
+    image: python:3.15-slim
     restart: unless-stopped
     env_file: ./sync.env
     environment:

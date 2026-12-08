@@ -1,0 +1,518 @@
+"""Tests for deploy/install.sh and tools/release-assets/make.sh.
+
+A local HTTP server plays GitHub, serving release assets built by make.sh;
+stub commands (systemctl, docker, service, ...) log their arguments; every
+file installs under a temp folder (UNIFISYNC_ROOT). Runs under sh and dash.
+"""
+
+import hashlib
+import http.server
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+INSTALL = HERE / "deploy" / "install.sh"
+MAKE = HERE / "tools" / "release-assets" / "make.sh"
+SHELLS = ["sh"] + (["/bin/dash"] if os.path.exists("/bin/dash") else [])
+SYS_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
+TAG, OLD_TAG, BAD_TAG = "v9.9.9", "v1.2.3", "v6.6.6"
+ASSETS = [
+    "install.sh", "unifi_opnsense_sync.py", "config.example.toml",
+    "sync.env.example", "unifi-opnsense-sync.service",
+    "unifi-opnsense-sync.timer", "compose.yaml", "actions_unifisync.conf",
+    "run.sh", "unifisync.inc", "SHA256SUMS",
+]
+# Commands that change the system; the rest (id, docker compose version) only read.
+ACTIONS = ("systemctl", "useradd", "chown", "service", "configctl",
+           "docker compose -f", "docker run", "python3 /")
+
+# Each stub logs "name args" to $STUB_LOG; the extra line sets its answer.
+STUBS = {
+    "systemctl": 'case $1 in is-enabled) [ -n "${STUB_ENABLED:-}" ];; esac\n',
+    "useradd": "",
+    "chown": "",
+    "service": "",
+    "configctl": "",
+    "id": 'case $1 in -u) echo "${STUB_UID:-0}"; exit 0;; -g) echo 0; exit 0;; esac\n'
+          '[ -n "${STUB_USER_EXISTS:-}" ]\n',
+    "docker": '[ -z "${STUB_NO_COMPOSE:-}" ]\n',
+    "python3": "exit 1\n",  # no host Python 3.11+ (docker mode)
+    "runuser": '[ -z "${STUB_NO_READ:-}" ]\n',
+}
+
+# Python 3.11+ for the lxc/opnsense checks. Logged: a "--check" run (exit
+# $STUB_CHECK_RC) and a "--setup" run, which creates the files it was given
+# (exit $STUB_SETUP_RC), or is stopped by Ctrl-C first ($STUB_SETUP_INT).
+PY_STUB = f"""#!/bin/sh
+case $1 in -c) exec "{sys.executable}" "$@";; esac
+echo "python3 $*" >> "$STUB_LOG"
+case $* in *--check*) exit "${{STUB_CHECK_RC:-0}}";; esac
+if [ -n "${{STUB_SETUP_INT:-}}" ]; then kill -INT 0; sleep 2; fi
+while [ $# -gt 0 ]; do
+  case $1 in -c|--env-file) shift; : > "$1";; esac
+  shift
+done
+exit "${{STUB_SETUP_RC:-0}}"
+"""
+
+
+def write_sums(folder: Path) -> None:
+    lines = []
+    for name in ASSETS[:-1]:
+        digest = hashlib.sha256((folder / name).read_bytes()).hexdigest()
+        lines.append(f"{digest}  {name}\n")
+    (folder / "SHA256SUMS").write_text("".join(lines))
+
+
+def write_exe(path: Path, text: str) -> None:
+    """Writes an executable script, making its folder if needed."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    path.chmod(0o755)
+
+
+def copy_release(src: Path, dst: Path, line: str) -> None:
+    """A copy of release src whose script ends with line."""
+    shutil.copytree(src, dst)
+    with open(dst / "unifi_opnsense_sync.py", "a") as f:
+        f.write(line)
+
+
+def tree(root: Path) -> list[tuple[str, int, bytes]]:
+    """Every path under root, with its mode and content."""
+    out = []
+    for p in sorted(root.rglob("*")):
+        data = p.read_bytes() if p.is_file() else b""
+        out.append((str(p.relative_to(root)), p.stat().st_mode, data))
+    return out
+
+
+class FakeGitHub(http.server.BaseHTTPRequestHandler):
+    server: "GitHubServer"
+
+    def do_GET(self) -> None:
+        srv = self.server
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        if self.path == "/releases/latest":
+            where = f"/releases/tag/{srv.latest}" if srv.latest else "/releases"
+            self.send_response(302)
+            self.send_header("Location", base + where)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        parts = self.path.split("/")
+        if len(parts) == 5 and parts[1:3] == ["releases", "download"]:
+            folder = srv.releases.get(parts[3])
+            if folder and (folder / parts[4]).is_file():
+                body = (folder / parts[4]).read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+        self.send_response(404)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def log_message(self, *args: object) -> None:
+        pass
+
+
+class GitHubServer(http.server.ThreadingHTTPServer):
+    latest: str | None = None
+    releases: dict[str, Path]
+
+
+class InstallTest(unittest.TestCase):
+    server: GitHubServer
+    assets_dir: tempfile.TemporaryDirectory[str]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.assets_dir = tempfile.TemporaryDirectory()
+        top = Path(cls.assets_dir.name)
+        new = top / TAG
+        r = subprocess.run(["sh", str(MAKE), str(new), TAG], check=False, capture_output=True,
+                           text=True, timeout=30)
+        assert r.returncode == 0, r.stderr
+        old, bad = top / OLD_TAG, top / BAD_TAG
+        copy_release(new, old, "# old release\n")
+        write_sums(old)
+        copy_release(new, bad, "# tampered\n")             # SHA256SUMS left as is
+        cls.server = GitHubServer(("127.0.0.1", 0), FakeGitHub)
+        cls.server.releases = {TAG: new, OLD_TAG: old, BAD_TAG: bad}
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls.assets_dir.cleanup()
+
+    def setUp(self) -> None:
+        self.server.latest = TAG
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.root = self.tmp / "root"
+        self.root.mkdir()
+        self.bin = self.tmp / "bin"
+        self.bin.mkdir()
+        self.tmpdir = self.tmp / "t"
+        self.tmpdir.mkdir()
+        self.log = self.tmp / "log"
+        for name, extra in STUBS.items():
+            write_exe(self.bin / name, f'#!/bin/sh\necho "{name} $*" >> "$STUB_LOG"\n{extra}')
+
+    def py_stub(self, where: str) -> None:
+        write_exe(self.root / where, PY_STUB)
+
+    def opnsense(self) -> None:
+        (self.root / "usr/local/opnsense").mkdir(parents=True)
+        self.py_stub("usr/local/bin/python3")
+
+    def run_install(self, *args: str, shell: str = "sh", env: dict[str, str] | None = None,
+                    stdin: int | None = subprocess.DEVNULL) -> subprocess.CompletedProcess[str]:
+        e = {
+            "PATH": f"{self.bin}:{SYS_PATH}",
+            "HOME": str(self.tmp),
+            "TMPDIR": str(self.tmpdir),
+            "STUB_LOG": str(self.log),
+            "UNIFISYNC_ROOT": str(self.root),
+            "UNIFISYNC_BASE_URL": f"http://127.0.0.1:{self.server.server_address[1]}",
+        }
+        e.update(env or {})
+        r = subprocess.run([shell, str(INSTALL), *args], check=False, env=e, stdin=stdin,
+                           capture_output=True, text=True, timeout=30, cwd=self.tmp,
+                           start_new_session=True)            # a Ctrl-C test signals the group
+        self.assertEqual(list(self.tmpdir.iterdir()), [], "temp folder left behind")
+        return r
+
+    def calls(self) -> list[str]:
+        """The logged commands that change the system, in order."""
+        if not self.log.exists():
+            return []
+        lines = self.log.read_text().splitlines()
+        return [ln for ln in lines if ln.startswith(ACTIONS)]
+
+    def mode(self, rel: str) -> int:
+        return (self.root / rel).stat().st_mode & 0o777
+
+    def reset(self) -> None:
+        shutil.rmtree(self.root)
+        self.root.mkdir()
+        self.log.unlink(missing_ok=True)
+
+    # ---- lxc ----
+
+    def test_lxc_installs(self) -> None:
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                self.reset()
+                self.py_stub("usr/bin/python3")
+                r = self.run_install("lxc", shell=shell)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                app = "opt/unifi-opnsense-sync/unifi_opnsense_sync.py"
+                units = "etc/systemd/system/unifi-opnsense-sync"
+                for rel, mode in [(app, 0o644), (units + ".service", 0o644),
+                                  (units + ".timer", 0o644),
+                                  ("opt/unifi-opnsense-sync", 0o755),
+                                  ("etc/unifi-opnsense-sync", 0o755)]:
+                    self.assertEqual(self.mode(rel), mode, rel)
+                self.assertEqual((self.root / app).read_bytes(),
+                                 (HERE / "unifi_opnsense_sync.py").read_bytes())
+                self.assertFalse((self.root / "etc/unifi-opnsense-sync/config.toml").exists())
+                calls = self.calls()
+                self.assertEqual(calls[0], "useradd --system --no-create-home "
+                                           "--shell /usr/sbin/nologin unifisync")
+                self.assertTrue(calls[1].startswith("chown 0:0 "))
+                self.assertIn(str(self.root / app), calls[1])
+                self.assertEqual(calls[2:], ["systemctl daemon-reload"])
+                cfg = self.root / "etc/unifi-opnsense-sync"
+                self.assertIn(f"--setup -c {cfg}/config.toml --env-file {cfg}/sync.env",
+                              r.stdout)
+                self.assertIn("Next:", r.stdout)
+
+    def test_lxc_rerun_keeps_config(self) -> None:
+        self.py_stub("usr/bin/python3")
+        r = self.run_install("lxc", "--no-setup")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        etc = self.root / "etc/unifi-opnsense-sync"
+        (etc / "config.toml").write_bytes(b"[opnsense]\nurl = 'x'\n")
+        (etc / "sync.env").write_bytes(b"SYNC_ARGS=--apply\nOPN_KEY=k\n")
+        (etc / "sync.env").chmod(0o600)
+        self.log.unlink()
+        r = self.run_install("lxc", env={"STUB_USER_EXISTS": "1"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((etc / "config.toml").read_bytes(), b"[opnsense]\nurl = 'x'\n")
+        self.assertEqual((etc / "sync.env").read_bytes(), b"SYNC_ARGS=--apply\nOPN_KEY=k\n")
+        self.assertEqual(self.mode("etc/unifi-opnsense-sync/sync.env"), 0o600)
+        calls = self.calls()
+        self.assertFalse(any(c.startswith("useradd") for c in calls))
+        self.assertEqual(calls[-3], "systemctl daemon-reload")
+        self.assertIn("--check -c", calls[-2])                           # checked first
+        self.assertEqual(calls[-1], "systemctl enable --now unifi-opnsense-sync.timer")
+        self.assertNotIn("--setup", r.stdout)
+
+        self.log.unlink()
+        r = self.run_install("lxc", env={"STUB_USER_EXISTS": "1", "STUB_CHECK_RC": "1", "STUB_ENABLED": "1"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(any(c.startswith("systemctl enable") for c in self.calls()))
+        self.assertIn("Check failed: runs set up before keep going.", r.stdout)
+        self.assertNotIn("Not started:", r.stdout)
+
+        # No timer enabled before: nothing keeps going.
+        r = self.run_install("lxc", env={"STUB_USER_EXISTS": "1", "STUB_CHECK_RC": "1"})
+        self.assertIn("Not started:  fix what is reported above, then: sh install.sh lxc", r.stdout)
+        self.assertNotIn("keep going", r.stdout)
+
+        r = self.run_install("lxc", env={"STUB_USER_EXISTS": "1", "STUB_NO_READ": "1"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"runuser -u unifisync -- test -r {etc}/config.toml", self.log.read_text())
+        self.assertIn("User unifisync can't read", r.stdout)
+        self.assertEqual(sum(c.startswith("systemctl enable") for c in self.calls()), 0)
+
+    def test_lxc_setup_at_a_terminal(self) -> None:
+        self.py_stub("usr/bin/python3")
+        main_fd, term_fd = os.openpty()
+        try:
+            r = self.run_install("lxc", stdin=term_fd)
+        finally:
+            os.close(term_fd)
+            os.close(main_fd)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        etc = self.root / "etc/unifi-opnsense-sync"
+        py = self.root / "usr/bin/python3"
+        app = self.root / "opt/unifi-opnsense-sync/unifi_opnsense_sync.py"
+        self.assertEqual(self.calls()[-3:], [
+            "systemctl daemon-reload",
+            f"python3 {app} --setup -c {etc}/config.toml --env-file {etc}/sync.env",
+            "systemctl enable --now unifi-opnsense-sync.timer",
+        ])
+        self.assertIn(str(py), r.stdout)
+
+    def setup_at_a_terminal(self, mode: str, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        main_fd, term_fd = os.openpty()
+        try:
+            return self.run_install(mode, stdin=term_fd, env=env)
+        finally:
+            os.close(term_fd)
+            os.close(main_fd)
+
+    def test_lxc_failed_setup_starts_no_runs(self) -> None:
+        self.py_stub("usr/bin/python3")
+        r = self.setup_at_a_terminal("lxc", {"STUB_SETUP_RC": "1"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Setup ended with exit 1.", r.stdout)
+        self.assertFalse(any(c.startswith("systemctl enable") or "--check" in c for c in self.calls()))
+        self.assertIn("Not started:", r.stdout)
+
+    def test_ctrl_c_in_setup_still_prints_next(self) -> None:
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                self.reset()
+                self.py_stub("usr/bin/python3")
+                main_fd, term_fd = os.openpty()
+                try:
+                    r = self.run_install("lxc", stdin=term_fd, shell=shell, env={"STUB_SETUP_INT": "1"})
+                finally:
+                    os.close(term_fd)
+                    os.close(main_fd)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn("Set up:", r.stdout)
+
+    def test_lxc_needs_root(self) -> None:
+        self.py_stub("usr/bin/python3")
+        r = self.run_install("lxc", env={"STUB_UID": "1000"})
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("root", r.stderr)
+        self.assertEqual(tree(self.root)[-1][0], "usr/bin/python3")
+
+    def test_lxc_needs_python_311(self) -> None:
+        write_exe(self.root / "usr/bin/python3", "#!/bin/sh\nexit 1\n")
+        r = self.run_install("lxc")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("Python 3.11", r.stderr)
+
+    # ---- docker ----
+
+    def test_docker_installs(self) -> None:
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                self.reset()
+                d = self.root / "appdata" / "sync"
+                r = self.run_install("docker", "--dir", str(d), shell=shell,
+                                     env={"STUB_UID": "1000"})
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(sorted(p.name for p in d.iterdir()),
+                                 ["compose.yaml", "unifi_opnsense_sync.py"])
+                self.assertEqual(self.mode("appdata/sync/compose.yaml"), 0o644)
+                self.assertEqual(self.mode("appdata/sync/unifi_opnsense_sync.py"), 0o644)
+                self.assertEqual(self.calls(), [])
+                # No host Python 3.11+: the setup runs in a throwaway container.
+                self.assertIn(f"docker run --rm -it -v {d}:/work -w /work -u 1000:0 "
+                              "python:3.15-slim python unifi_opnsense_sync.py --setup "
+                              "-c config.toml --env-file sync.env", r.stdout)
+
+                (d / "config.toml").write_text("x\n")
+                (d / "sync.env").write_text("SYNC_ARGS=\n")
+                r = self.run_install("docker", "--dir", str(d), shell=shell)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual((d / "config.toml").read_text(), "x\n")
+                self.assertEqual(self.calls(), [
+                    (f"docker compose -f {d}/compose.yaml run --rm unifi-opnsense-sync python "
+                     "/app/unifi_opnsense_sync.py --check -c /app/config.toml"),
+                    f"docker compose -f {d}/compose.yaml up -d --force-recreate"])
+
+    def test_docker_default_dir(self) -> None:
+        r = self.run_install("docker")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue((self.tmp / "unifi-opnsense-sync" / "compose.yaml").is_file())
+
+    def test_docker_needs_compose(self) -> None:
+        d = self.tmp / "d"
+        r = self.run_install("docker", "--dir", str(d), env={"STUB_NO_COMPOSE": "1"})
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("Compose Manager Plus", r.stderr)
+        self.assertFalse(d.exists())
+
+    # ---- opnsense ----
+
+    def test_opnsense_installs(self) -> None:
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                self.reset()
+                self.opnsense()
+                r = self.run_install("opnsense", shell=shell)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                app = "usr/local/etc/unifi-opnsense-sync/"
+                for rel, mode in [
+                    (app + "unifi_opnsense_sync.py", 0o644),
+                    (app + "run.sh", 0o755),
+                    ("usr/local/opnsense/service/conf/actions.d/actions_unifisync.conf",
+                     0o644),
+                ]:
+                    self.assertEqual(self.mode(rel), mode, rel)
+                # No config yet: no 10-minute job, which would only fail.
+                inc = self.root / "usr/local/etc/inc/plugins.inc.d/unifisync.inc"
+                self.assertFalse(inc.exists())
+                calls = self.calls()
+                self.assertTrue(calls[0].startswith("chown 0:0 "))
+                self.assertEqual(calls[1:], ["service configd restart",
+                                             "configctl cron restart"])
+                self.assertIn("configctl unifisync run", r.stdout)
+                self.assertIn("then:", r.stdout)
+
+                (self.root / app / "config.toml").write_text("x\n")
+                r = self.run_install("opnsense", shell=shell)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(self.mode("usr/local/etc/inc/plugins.inc.d/unifisync.inc"), 0o644)
+                self.assertEqual(inc.read_bytes(), (HERE / "deploy/opnsense/unifisync.inc").read_bytes())
+                calls = self.calls()
+                self.assertIn("--check -c", calls[-4])
+                self.assertIn(str(inc), calls[-3])
+                self.assertEqual(calls[-2:], ["service configd restart", "configctl cron restart"])
+
+    def test_opnsense_needs_opnsense(self) -> None:
+        r = self.run_install("opnsense")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("Not OPNsense", r.stderr)
+
+    # ---- releases ----
+
+    def test_version_picks_that_release(self) -> None:
+        self.opnsense()
+        r = self.run_install("opnsense", "--version", OLD_TAG)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        script = self.root / "usr/local/etc/unifi-opnsense-sync/unifi_opnsense_sync.py"
+        self.assertTrue(script.read_text().endswith("# old release\n"))
+
+    def test_tampered_asset_installs_nothing(self) -> None:
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                self.reset()
+                self.opnsense()
+                before = tree(self.root)
+                r = self.run_install("opnsense", "--version", BAD_TAG, shell=shell)
+                self.assertEqual(r.returncode, 1)
+                self.assertIn("Checksum mismatch: unifi_opnsense_sync.py", r.stderr)
+                self.assertEqual(tree(self.root), before)
+                self.assertEqual(self.calls(), [])
+
+    def test_no_release(self) -> None:
+        self.server.latest = None
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                self.reset()
+                self.py_stub("usr/bin/python3")
+                r = self.run_install("lxc", shell=shell)
+                self.assertEqual(r.returncode, 1)
+                self.assertIn("No release yet", r.stderr)
+                self.assertEqual(self.calls(), [])
+
+    def test_missing_asset(self) -> None:
+        self.py_stub("usr/bin/python3")
+        r = self.run_install("lxc", "--version", "v0.0.1")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("Download failed", r.stderr)
+
+    def test_dry_run_changes_nothing(self) -> None:
+        self.opnsense()
+        self.py_stub("usr/bin/python3")
+        d = self.tmp / "d"
+        for mode, extra in [("lxc", []), ("opnsense", []), ("docker", ["--dir", str(d)])]:
+            for shell in SHELLS:
+                with self.subTest(mode=mode, shell=shell):
+                    before = tree(self.root)
+                    r = self.run_install(mode, "--dry-run", *extra, shell=shell,
+                                         env={"STUB_UID": "1000"})
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    self.assertIn("Dry run", r.stdout)
+                    self.assertIn("+ install 0644", r.stdout)
+                    self.assertEqual(tree(self.root), before)
+                    self.assertEqual(self.calls(), [])
+                    self.assertFalse(d.exists())
+
+    # ---- release assets and the OPNsense hook ----
+
+    def test_make_assets(self) -> None:
+        out = Path(self.assets_dir.name) / TAG
+        self.assertEqual(sorted(p.name for p in out.iterdir()), sorted(ASSETS))
+        sums = (out / "SHA256SUMS").read_text().splitlines()
+        self.assertEqual(len(sums), len(ASSETS) - 1)
+        for line in sums:
+            digest, name = line.split("  ")
+            self.assertEqual(hashlib.sha256((out / name).read_bytes()).hexdigest(), digest)
+
+    def test_make_refuses_a_non_empty_folder(self) -> None:
+        out = self.tmp / "out"
+        out.mkdir()
+        (out / "keep").write_text("mine")
+        r = subprocess.run(["sh", str(MAKE), str(out)], check=False, capture_output=True, text=True,
+                           timeout=30)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("not empty", r.stderr)
+        self.assertEqual([p.name for p in out.iterdir()], ["keep"])
+
+    def test_unifisync_inc(self) -> None:
+        inc = HERE / "deploy/opnsense/unifisync.inc"
+        text = inc.read_text()
+        self.assertTrue(text.startswith("<?php\n"))
+        self.assertIn("function unifisync_cron()", text)
+        self.assertIn("return [['autocron' => "
+                      "['/usr/local/sbin/configctl -d unifisync run', '*/10']]];", text)
+        php = shutil.which("php")
+        if php:
+            r = subprocess.run([php, "-l", str(inc)], check=False, capture_output=True, text=True,
+                               timeout=30)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

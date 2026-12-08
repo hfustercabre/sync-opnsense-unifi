@@ -37,12 +37,15 @@ Without an API key everything goes through the classic API with a username + pas
 ## Run
 
 ```sh
-cp config.example.toml config.toml      # edit: addresses, vlans.parents
-export OPN_KEY=... OPN_SECRET=... UNIFI_API_KEY=...
-python3 unifi_opnsense_sync.py                   # dry run: prints the plan only
-python3 unifi_opnsense_sync.py --apply           # make the changes
-python3 unifi_opnsense_sync.py --only vlans      # just one job
+python3 unifi_opnsense_sync.py --setup           # asks the addresses and keys, writes config.toml + sync.env
+python3 unifi_opnsense_sync.py --check --env-file sync.env   # signs in, checks the privileges; changes nothing
+python3 unifi_opnsense_sync.py --env-file sync.env           # dry run: prints the plan only
+python3 unifi_opnsense_sync.py --env-file sync.env --apply   # make the changes
+python3 unifi_opnsense_sync.py --env-file sync.env --only vlans   # just one job
 ```
+
+Or by hand: `cp config.example.toml config.toml`, edit it, and set `OPN_KEY`, `OPN_SECRET`,
+`UNIFI_API_KEY` in the environment instead of `--env-file`.
 
 Exit codes: `0` done (or dry run), `1` error (cannot connect, refused, bad config),
 `2` stopped by a safety check (too many changes or deletes, empty source). Use `--force`
@@ -55,71 +58,66 @@ ping after every run (`…/fail` when it failed), so a run that stops happening 
 
 ## Where to run it
 
-Every 10 minutes is plenty. Three ready setups are in [`deploy/`](deploy/); each runs the same
-script with the same `config.toml` and the same secrets file, [`sync.env`](deploy/sync.env.example)
-(one `KEY=value` per line, readable by root only). `SYNC_ARGS=` empty means dry runs; set
-`SYNC_ARGS=--apply` once the logged plan looks right. Wherever it runs, it must reach the
-OPNsense and UniFi addresses in `config.toml` (routing, firewall rules, name resolution).
+Every 10 minutes is plenty. Wherever it runs, it must reach the OPNsense and UniFi addresses
+(routing, firewall rules, name resolution).
 
 | | Easiest when | Downside |
 |---|---|---|
-| [LXC](#lxc-systemd-timer) | a Proxmox VE host runs OPNsense and UniFi | one more small system to update |
-| [Docker](#docker) | a Docker host (e.g. Unraid) is always on | further from the network it syncs; a stopped loop is only noticed through healthchecks.io |
-| [OPNsense](#opnsense-cron-job) | no other always-on machine | not a supported OPNsense setup: a firmware upgrade can change its Python or remove the added files; puts UniFi secrets on the firewall |
+| LXC (systemd timer) | a Proxmox VE host runs OPNsense and UniFi | one more small system to update |
+| Docker | a Docker host (e.g. Unraid) is always on | further from the network it syncs; a stopped loop is only noticed through healthchecks.io |
+| OPNsense (cron job) | no other always-on machine | not a supported OPNsense setup: puts UniFi secrets on the firewall; a reinstall or configuration restore loses it (run the installer again) |
 
-### LXC (systemd timer)
+### Install
 
-A Debian container (Python 3 included). As root inside it:
+On the machine that will run it (as root for `lxc` and `opnsense`):
 
-1. `useradd --system --no-create-home unifisync`
-2. Copy `unifi_opnsense_sync.py` to `/opt/unifi-opnsense-sync/`, and `config.toml` plus
-   `sync.env` to `/etc/unifi-opnsense-sync/`; then `chmod 600 /etc/unifi-opnsense-sync/sync.env`.
-3. Copy [`deploy/lxc/`](deploy/lxc/)'s two files to `/etc/systemd/system/`, then
-   `systemctl daemon-reload && systemctl enable --now unifi-opnsense-sync.timer`.
-4. Read the runs: `journalctl -u unifi-opnsense-sync`. Run one now:
-   `systemctl start unifi-opnsense-sync`.
+```sh
+curl -fsSLO https://github.com/hfustercabre/sync-opnsense-unifi/releases/latest/download/install.sh
+sh install.sh lxc          # or: docker, opnsense
+```
 
-### Docker
+(A Debian container has `wget -q` instead of `curl -fsSLO`; OPNsense has `fetch`.)
 
-The official `python:3.13-slim` image, nothing to build; the container runs the sync, waits
-`SYNC_INTERVAL` seconds (default 600) and repeats.
+The installer downloads the files of one release, checks them against its `SHA256SUMS`, puts
+them in place and, the first time, starts the guided setup: addresses, keys (hidden), site,
+jobs, the LAN cards carrying the VLANs, alerts. Each sign-in is tested as you go. Then it runs
+the check and one dry run, and starts the 10-minute runs only if the check passed (on a later
+run of the installer, it checks again first). Its last lines say how to run one
+now, read the logs and switch to `--apply`.
 
-1. Put [`deploy/docker/compose.yaml`](deploy/docker/compose.yaml), `unifi_opnsense_sync.py`,
-   `config.toml` and `sync.env` in one folder (on Unraid, for example
-   `/mnt/user/appdata/unifi-opnsense-sync/`). The script and `config.toml` must be readable by
-   everyone (the container runs as `nobody`).
-2. `docker compose up -d` in that folder (on Unraid: the Docker Compose Manager plugin).
-3. Read the runs: `docker compose logs -f`. After changing `sync.env`:
-   `docker compose up -d --force-recreate`.
+Runs stay dry runs (they only log the plan) until `SYNC_ARGS=--apply` is set in `sync.env`.
+Run the installer again to update: `config.toml` and `sync.env` are kept.
 
-### OPNsense (cron job)
+Options: `--version vX.Y.Z` (default: the latest release), `--dir DIR` (Docker; default
+`./unifi-opnsense-sync`), `--dry-run` (show the steps, change nothing), `--no-setup`.
 
-OPNsense's own Python runs the script from a cron job, through a custom configd action. As root
-on OPNsense (Diagnostics → Command Prompt, or SSH):
+| | Files | Runs | Logs |
+|---|---|---|---|
+| `lxc` | `/opt/unifi-opnsense-sync/`, `/etc/unifi-opnsense-sync/` | systemd timer, as user `unifisync` | `journalctl -u unifi-opnsense-sync` |
+| `docker` | the `--dir` folder | Compose, the official `python:3.15-slim` image as user `nobody` | `docker compose logs -f` |
+| `opnsense` | `/usr/local/etc/unifi-opnsense-sync/`, a configd action, a cron hook in `/usr/local/etc/inc/plugins.inc.d/unifisync.inc` | cron, as root | System → Log Files → General, filter `unifi-opnsense-sync` |
 
-1. Check `/usr/local/bin/python3 --version` says 3.11 or newer.
-2. Copy `unifi_opnsense_sync.py`, `config.toml`, `sync.env` and
-   [`deploy/opnsense/run.sh`](deploy/opnsense/run.sh) to `/usr/local/etc/unifi-opnsense-sync/`;
-   then `chmod 600 sync.env` and `chmod 755 run.sh` there. In `config.toml`, OPNsense's own
-   address can be `https://127.0.0.1`.
-3. Copy [`deploy/opnsense/actions_unifisync.conf`](deploy/opnsense/actions_unifisync.conf) to
-   `/usr/local/opnsense/service/conf/actions.d/`, then `service configd restart`.
-4. Try it: `configctl unifisync run`, then read System → Log Files → General (filter
-   `unifi-opnsense-sync`).
-5. System → Settings → Cron → **+**: minutes `*/10`, command "Sync OPNsense and UniFi".
+Notes:
 
-After a firmware upgrade, check step 1 and that the files from steps 2 and 3 are still there:
-the cron job itself is kept in OPNsense's configuration, the files are not. Not yet tried on a
-real OPNsense: that the action shows in the cron list comes from its `description` line.
+- Docker needs Docker Compose (on Unraid: the Compose Manager Plus plugin). Without Python 3.11+
+  on the host, the setup runs in a throwaway `python:3.15-slim` container.
+- OPNsense: run it over SSH or in the console's shell (option 8); the setup needs a terminal. The job runs
+  `configctl unifisync run` every 10 minutes. To stop it, remove `unifisync.inc` and run
+  `configctl cron restart`.
+- `sync.env`: one `KEY=value` per line (no `export`), UTF-8 without a byte-order mark; values
+  can't hold spaces, quotes or `` \ $ ` ; & | < > ( ) ``.
+
+The setup files are in [`deploy/`](deploy/) for installing by hand.
 
 ## Tests
 
 ```sh
-python3 -m unittest -v test_sync.py
+python3 -m unittest -v test_sync.py test_install.py
 ```
 
 The tests check the planning logic and do full runs against fake OPNsense, UniFi (UniFi OS with
-API key, UniFi OS with password, legacy self-hosted) and alert servers.
+API key, UniFi OS with password, legacy self-hosted) and alert servers. `test_install.py` runs the installer
+under `sh` and `dash` against a fake GitHub, into a temporary folder.
 
 ## Day to day
 
@@ -128,3 +126,7 @@ API key, UniFi OS with password, legacy self-hosted) and alert servers.
 - Add `#nounifi` to a Hosts entry's description to keep its name out of UniFi.
 - Phones and laptops use a different private Wi-Fi address per Wi-Fi name: the Hosts entry needs
   the address shown for that Wi-Fi name.
+
+## Licence
+
+GPL 3.0: see [LICENSE](LICENSE).
