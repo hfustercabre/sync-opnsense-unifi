@@ -60,6 +60,8 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Any
 
+__version__ = "0.1.0"                 # set by each release commit
+
 HOST_MARK = "unifi-sync:"          # dnsmasq host descr = "unifi-sync:<mac>" (unifi_to_opnsense only)
 ALIAS_MARK = "managed by unifi-sync"
 SKIP_TAG = "#nounifi"              # in an OPNsense Hosts description: don't copy this name to UniFi
@@ -1693,6 +1695,7 @@ def run(cfg: dict, jobs: list[str], do_apply: bool, force: bool,
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--version", action="version", version=f"unifi-opnsense-sync {__version__}")
     ap.add_argument("-c", "--config", default=os.environ.get("UNIFI_OPN_SYNC_CONFIG", "config.toml"))
     ap.add_argument("--only", default=DEFAULT_JOBS,
                     help="comma-separated jobs to run (vlans,names,aliases); switched-off jobs are skipped")

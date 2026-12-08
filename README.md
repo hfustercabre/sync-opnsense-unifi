@@ -44,6 +44,7 @@ python3 unifi_opnsense_sync.py --check --env-file sync.env   # signs in, checks 
 python3 unifi_opnsense_sync.py --env-file sync.env           # dry run: prints the plan only
 python3 unifi_opnsense_sync.py --env-file sync.env --apply   # make the changes
 python3 unifi_opnsense_sync.py --env-file sync.env --only vlans   # just one job
+python3 unifi_opnsense_sync.py --version        # which release this is
 ```
 
 Or by hand: `cp config.example.toml config.toml`, edit it, and set `OPN_KEY`, `OPN_SECRET`,
@@ -90,7 +91,7 @@ now, read the logs and switch to `--apply`.
 Runs stay dry runs (they only log the plan) until `SYNC_ARGS=--apply` is set in `sync.env`.
 Run the installer again to update: `config.toml` and `sync.env` are kept.
 
-Options: `--version vX.Y.Z` (default: the latest release), `--dir DIR` (Docker; default
+Installer options: `--version vX.Y.Z` (default: the latest release), `--dir DIR` (Docker; default
 `./unifi-opnsense-sync`), `--dry-run` (show the steps, change nothing), `--no-setup`.
 
 | | Files | Runs | Logs |
