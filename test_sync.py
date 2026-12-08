@@ -1544,5 +1544,15 @@ class ConfigText(FakeServers):
         self.assertIn("Dry run", out.getvalue())
 
 
+class Version(unittest.TestCase):
+    def test_version_option_prints_the_version(self):
+        out = io.StringIO()
+        with redirect_stdout(out), self.assertRaises(SystemExit) as stop:
+            s.main(["--version"])
+        self.assertEqual(stop.exception.code, 0)
+        self.assertEqual(out.getvalue().strip(), f"unifi-opnsense-sync {s.__version__}")
+        self.assertRegex(s.__version__, r"^\d+\.\d+\.\d+(-rc\.\d+)?$")
+
+
 if __name__ == "__main__":
     unittest.main()
