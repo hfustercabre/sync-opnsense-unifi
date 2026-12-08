@@ -1,0 +1,371 @@
+#!/bin/sh
+# Installs or updates unifi-opnsense-sync from a GitHub release, in one of
+# three setups: lxc (systemd timer), docker (Compose folder), opnsense (cron).
+#   curl -fsSLO https://github.com/hfustercabre/sync-opnsense-unifi/releases/latest/download/install.sh
+#   sh install.sh lxc            (or docker, opnsense; -h for the options)
+# Every file comes from one release and is checked against its SHA256SUMS
+# before anything is installed. Run it again to update: config.toml and
+# sync.env are kept. POSIX sh (dash, FreeBSD sh, bash).
+# Tests: UNIFISYNC_BASE_URL (another server), UNIFISYNC_ROOT (a fake /).
+set -eu
+
+REPO_URL=https://github.com/hfustercabre/sync-opnsense-unifi
+NAME=unifi-opnsense-sync
+SCRIPT=unifi_opnsense_sync.py
+IMAGE=python:3.15-slim
+
+usage() {
+    cat <<EOF
+Usage: sh install.sh lxc|docker|opnsense [options]
+Installs or updates unifi-opnsense-sync from a GitHub release.
+
+  lxc               Debian with systemd: a timer (as root)
+  docker            a Docker Compose folder
+  opnsense          OPNsense: a cron job (as root)
+
+  --version vX.Y.Z  that release (default: the latest)
+  --dir DIR         docker: the folder (default: ./$NAME)
+  --dry-run         show the steps, change nothing
+  --no-setup        skip the guided setup
+  -h, --help        this help
+EOF
+}
+
+say() { printf '%s\n' "$*"; }
+die() { printf 'install.sh: %s\n' "$*" >&2; exit 1; }
+
+# Prints the arguments as one shell command, quoted where needed.
+quoted() {
+    q_out=
+    for q_arg in "$@"; do
+        case $q_arg in
+            '' | *[!A-Za-z0-9_./:=@%+,-]*)
+                q_arg="'$(printf '%s' "$q_arg" | sed "s/'/'\\\\''/g")'" ;;
+        esac
+        q_out="$q_out${q_out:+ }$q_arg"
+    done
+    printf '%s\n' "$q_out"
+}
+
+# Prints a step and runs it, unless --dry-run.
+run() {
+    say "+ $(quoted "$@")"
+    if [ "$DRY_RUN" = 0 ]; then "$@"; fi
+}
+
+cleanup() {
+    if [ -n "${TMP:-}" ]; then rm -rf "${TMP:?}"; fi
+}
+
+need_root() {
+    if [ "$DRY_RUN" = 1 ]; then return 0; fi
+    [ "$(id -u)" = 0 ] || die "Run it as root: sudo sh install.sh $MODE"
+}
+
+# True when $1 is Python 3.11 or newer.
+py_ok() {
+    "$1" -c 'import sys; sys.exit(sys.version_info < (3, 11))' >/dev/null 2>&1
+}
+
+pick_tools() {
+    if command -v curl >/dev/null 2>&1; then DL=curl
+    elif command -v wget >/dev/null 2>&1; then DL=wget
+    elif command -v fetch >/dev/null 2>&1; then DL=fetch
+    else die "Needs curl, wget or fetch."
+    fi
+    if command -v sha256sum >/dev/null 2>&1; then SUM=sha256sum
+    elif command -v sha256 >/dev/null 2>&1; then SUM=sha256
+    elif command -v shasum >/dev/null 2>&1; then SUM=shasum
+    else die "Needs sha256sum, sha256 or shasum."
+    fi
+    # curl: no step down from https on a redirect.
+    case $BASE_URL in https://*) CURL_OPTS="--proto =https" ;; *) CURL_OPTS= ;; esac
+}
+
+# download URL FILE
+download() {
+    case $DL in
+        # shellcheck disable=SC2086 # CURL_OPTS: zero or two words
+        curl) curl -fsSL $CURL_OPTS -o "$2" "$1" ;;
+        wget) wget -q -O "$2" "$1" ;;
+        fetch) fetch -q -o "$2" "$1" ;;
+    esac
+}
+
+# Prints the response headers of URL, redirects not followed.
+headers() {
+    case $DL in
+        # shellcheck disable=SC2086
+        curl) curl -sS $CURL_OPTS -o /dev/null -D - "$1" ;;
+        wget) wget -S --max-redirect=0 -O /dev/null "$1" 2>&1 ;;
+        fetch) fetch -v -A -o /dev/null "$1" 2>&1 ;;
+    esac
+}
+
+sha256_of() {
+    case $SUM in
+        sha256sum) sha256sum "$1" | cut -d ' ' -f 1 ;;
+        sha256) sha256 -q "$1" ;;
+        shasum) shasum -a 256 "$1" | cut -d ' ' -f 1 ;;
+    esac
+}
+
+# Sets TAG: --version, or where /releases/latest redirects to.
+resolve_tag() {
+    if [ -n "$VERSION" ]; then TAG=$VERSION; return 0; fi
+    rt_url=$BASE_URL/releases/latest
+    # wget and fetch may fail on the redirect they don't follow: only curl's
+    # failure means no answer.
+    if rt_out=$(headers "$rt_url"); then :
+    elif [ "$DL" = curl ]; then die "Cannot reach $rt_url"
+    fi
+    TAG=$(printf '%s\n' "$rt_out" | tr -d '\r' \
+        | sed -n 's#.*/releases/tag/\([A-Za-z0-9._-][A-Za-z0-9._-]*\).*#\1#p' | head -n 1)
+    [ -n "$TAG" ] || die "No release yet: $rt_url leads to none."
+}
+
+# Downloads SHA256SUMS and the named assets of release TAG into TMP and
+# checks them; stops before anything is installed if one fails.
+get_release() {
+    pick_tools
+    resolve_tag
+    trap cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' HUP TERM
+    TMP=$(mktemp -d) || die "Cannot make a temp folder."
+    gr_base=$BASE_URL/releases/download/$TAG
+    say "Release $TAG"
+    for gr_f in SHA256SUMS "$@"; do
+        download "$gr_base/$gr_f" "$TMP/$gr_f" || die "Download failed: $gr_base/$gr_f"
+    done
+    for gr_f in "$@"; do
+        gr_want=$(awk -v n="$gr_f" '$2 == n || $2 == "*" n { print $1; exit }' "$TMP/SHA256SUMS")
+        gr_got=$(sha256_of "$TMP/$gr_f")
+        if [ -z "$gr_want" ] || [ "$gr_got" != "$gr_want" ]; then
+            die "Checksum mismatch: $gr_f ($TAG). Nothing installed."
+        fi
+    done
+}
+
+# put NAME DEST MODE: installs the downloaded file NAME as DEST.
+put() {
+    say "+ install $3 $2"
+    if [ "$DRY_RUN" = 1 ]; then return 0; fi
+    cp "$TMP/$1" "$2.new"
+    chmod "$3" "$2.new"
+    mv -f "$2.new" "$2"
+}
+
+# make_dir DIR [MODE]: creates DIR if missing; sets MODE if given.
+make_dir() {
+    if [ ! -d "$1" ]; then run mkdir -p "$1"; fi
+    if [ -n "${2:-}" ]; then run chmod "$2" "$1"; fi
+}
+
+# setup COMMAND...: runs the guided setup when there is no config.toml yet
+# and someone is at the keyboard (SETUP_RC: its exit code); else keeps the
+# command for "Next".
+setup() {
+    SETUP_CMD= SETUP_RC=
+    if [ -f "$CONFIG" ]; then return 0; fi
+    if [ "$NO_SETUP" = 0 ] && [ -t 0 ]; then
+        say "+ $(quoted "$@")"
+        if [ "$DRY_RUN" = 1 ]; then return 0; fi
+        # Ctrl-C stops the setup, not the installer (a handler, unlike '', is not inherited).
+        trap : INT
+        SETUP_RC=0
+        "$@" || SETUP_RC=$?
+        trap 'exit 130' INT
+        if [ "$SETUP_RC" != 0 ]; then say "Setup ended with exit $SETUP_RC."; fi
+    fi
+    if [ ! -f "$CONFIG" ]; then SETUP_CMD=$(quoted "$@"); fi
+}
+
+# ready CHECK...: true when the runs may start: there is a config and the
+# setup just passed its checks, or CHECK (the --check command) passes.
+ready() {
+    READY=0
+    [ -f "$CONFIG" ] || return 1
+    if [ -n "$SETUP_RC" ]; then
+        [ "$SETUP_RC" = 0 ] || return 1
+    else
+        say "+ $(quoted "$@")"
+        if [ "$DRY_RUN" = 0 ]; then "$@" || return 1; fi
+    fi
+    READY=1
+}
+
+# next_steps MODE EARLIER...: the first "Next" lines: a setup still to do, or
+# runs not started. EARLIER: a command that is true when runs set up before exist.
+next_steps() {
+    ns_mode=$1; shift
+    if [ -n "$SETUP_CMD" ]; then
+        say "  Set up:       $SETUP_CMD"
+        say "  then:         sh install.sh $ns_mode (checks, then starts the runs)"
+    elif [ "$READY" = 0 ] && [ "$DRY_RUN" = 0 ] && [ -z "$NO_READ" ]; then
+        if "$@" >/dev/null 2>&1; then
+            say "  Check failed: runs set up before keep going."
+            say "  Then:         fix the FAIL lines (Check below), then: sh install.sh $ns_mode"
+        else
+            say "  Not started:  fix what is reported above, then: sh install.sh $ns_mode"
+        fi
+    fi
+}
+
+# compose_running COMPOSE_FILE: true when its container runs.
+compose_running() {
+    [ -n "$(docker compose -f "$1" ps -q 2>/dev/null)" ]
+}
+
+install_lxc() {
+    need_root
+    command -v systemctl >/dev/null 2>&1 || die "Needs systemd (no systemctl)."
+    PY=$ROOT/usr/bin/python3
+    py_ok "$PY" || die "Needs Python 3.11 or newer as /usr/bin/python3."
+    APP=$ROOT/opt/$NAME
+    ETC=$ROOT/etc/$NAME
+    UNITS=$ROOT/etc/systemd/system
+    CONFIG=$ETC/config.toml
+    ENVF=$ETC/sync.env
+
+    get_release "$SCRIPT" "$NAME.service" "$NAME.timer"
+    if ! id unifisync >/dev/null 2>&1; then
+        run useradd --system --no-create-home --shell /usr/sbin/nologin unifisync
+    fi
+    make_dir "$APP" 0755
+    make_dir "$ETC" 0755
+    make_dir "$UNITS"
+    put "$SCRIPT" "$APP/$SCRIPT" 0644
+    put "$NAME.service" "$UNITS/$NAME.service" 0644
+    put "$NAME.timer" "$UNITS/$NAME.timer" 0644
+    run chown 0:0 "$APP" "$APP/$SCRIPT" "$ETC" "$UNITS/$NAME.service" "$UNITS/$NAME.timer"
+    run systemctl daemon-reload
+    setup "$PY" "$APP/$SCRIPT" --setup -c "$CONFIG" --env-file "$ENVF"
+    if ready "$PY" "$APP/$SCRIPT" --check -c "$CONFIG" --env-file "$ENVF"; then
+        # The check ran as root; the service runs as unifisync.
+        if run runuser -u unifisync -- test -r "$CONFIG"; then
+            run systemctl enable --now "$NAME.timer"
+        else
+            READY=0 NO_READ=1
+            say "User unifisync can't read $CONFIG: chmod 644 it, then: sh install.sh lxc"
+        fi
+    fi
+
+    say ""
+    say "Next:"
+    next_steps lxc systemctl is-enabled --quiet "$NAME.timer"
+    say "  Run one now:  systemctl start $NAME"
+    say "  Logs:         journalctl -u $NAME"
+    say "  Check:        $(quoted "$PY" "$APP/$SCRIPT" --check -c "$CONFIG" --env-file "$ENVF")"
+    say "  Apply:        SYNC_ARGS=--apply in $ENVF"
+}
+
+install_docker() {
+    docker compose version >/dev/null 2>&1 \
+        || die "Needs Docker Compose: install it (Unraid: the Compose Manager Plus plugin)."
+    DIR=${DIR:-$NAME}
+    case $DIR in /*) ;; *) DIR=$(pwd)/${DIR#./} ;; esac
+    DIR=${DIR%/}
+    CONFIG=$DIR/config.toml
+    ENVF=$DIR/sync.env
+
+    get_release "$SCRIPT" compose.yaml
+    make_dir "$DIR"
+    put "$SCRIPT" "$DIR/$SCRIPT" 0644
+    put compose.yaml "$DIR/compose.yaml" 0644
+    if command -v python3 >/dev/null 2>&1 && py_ok python3; then
+        setup python3 "$DIR/$SCRIPT" --setup -c "$CONFIG" --env-file "$ENVF"
+    else
+        setup docker run --rm -it -v "$DIR:/work" -w /work -u "$(id -u):$(id -g)" \
+            "$IMAGE" python "$SCRIPT" --setup -c config.toml --env-file sync.env
+    fi
+    # Recreated, so the container sees the new files (bind mounts keep the old ones).
+    if ready docker compose -f "$DIR/compose.yaml" run --rm "$NAME" python "/app/$SCRIPT" \
+            --check -c /app/config.toml; then
+        run docker compose -f "$DIR/compose.yaml" up -d --force-recreate
+    fi
+
+    say ""
+    say "Next (in $(quoted "$DIR")):"
+    next_steps "docker --dir $(quoted "$DIR")" compose_running "$DIR/compose.yaml"
+    say "  Run one now:  docker compose restart"
+    say "  Logs:         docker compose logs -f"
+    say "  Check:        docker compose run --rm $NAME python /app/$SCRIPT --check -c /app/config.toml"
+    say "  Apply:        SYNC_ARGS=--apply in sync.env, then docker compose up -d --force-recreate"
+}
+
+install_opnsense() {
+    need_root
+    [ -d "$ROOT/usr/local/opnsense" ] || die "Not OPNsense (no /usr/local/opnsense)."
+    PY=$ROOT/usr/local/bin/python3
+    py_ok "$PY" || die "Needs Python 3.11 or newer as /usr/local/bin/python3."
+    APP=$ROOT/usr/local/etc/$NAME
+    ACTIONS=$ROOT/usr/local/opnsense/service/conf/actions.d
+    PLUGINS=$ROOT/usr/local/etc/inc/plugins.inc.d
+    CONFIG=$APP/config.toml
+    ENVF=$APP/sync.env
+
+    get_release "$SCRIPT" run.sh actions_unifisync.conf unifisync.inc
+    make_dir "$APP" 0755
+    make_dir "$ACTIONS"
+    make_dir "$PLUGINS"
+    put "$SCRIPT" "$APP/$SCRIPT" 0644
+    put run.sh "$APP/run.sh" 0755
+    put actions_unifisync.conf "$ACTIONS/actions_unifisync.conf" 0644
+    run chown 0:0 "$APP" "$APP/$SCRIPT" "$APP/run.sh" "$ACTIONS/actions_unifisync.conf"
+    setup "$PY" "$APP/$SCRIPT" --setup -c "$CONFIG" --env-file "$ENVF"
+    # The 10-minute job only once the config passes the check: else every run fails.
+    if ready "$PY" "$APP/$SCRIPT" --check -c "$CONFIG" --env-file "$ENVF"; then
+        put unifisync.inc "$PLUGINS/unifisync.inc" 0644
+        run chown 0:0 "$PLUGINS/unifisync.inc"
+    fi
+    run service configd restart
+    run configctl cron restart
+
+    say ""
+    say "Next:"
+    next_steps opnsense test -f "$PLUGINS/unifisync.inc"
+    say "  Run one now:  configctl unifisync run"
+    say "  Logs:         System > Log Files > General, filter $NAME"
+    say "  Check:        $(quoted "$PY" "$APP/$SCRIPT" --check -c "$CONFIG" --env-file "$ENVF")"
+    say "  Apply:        SYNC_ARGS=--apply in $ENVF"
+}
+
+main() {
+    MODE= VERSION= DIR= DRY_RUN=0 NO_SETUP=0 TMP= SETUP_RC= SETUP_CMD= READY=0 NO_READ=
+    while [ $# -gt 0 ]; do
+        case $1 in
+            lxc | docker | opnsense)
+                [ -z "$MODE" ] || die "One of lxc, docker, opnsense."
+                MODE=$1 ;;
+            --version)
+                [ $# -ge 2 ] || die "--version needs a tag, like v0.1.0."
+                VERSION=$2; shift ;;
+            --dir)
+                [ $# -ge 2 ] || die "--dir needs a folder."
+                DIR=$2; shift ;;
+            --dry-run) DRY_RUN=1 ;;
+            --no-setup) NO_SETUP=1 ;;
+            -h | --help) usage; exit 0 ;;
+            *) usage >&2; die "Unknown: $1" ;;
+        esac
+        shift
+    done
+    [ -n "$MODE" ] || { usage >&2; exit 1; }
+    case $VERSION in
+        '') ;;
+        *[!A-Za-z0-9._-]*) die "--version needs a tag, like v0.1.0." ;;
+        v[0-9]*) ;;
+        *) die "--version needs a tag, like v0.1.0." ;;
+    esac
+    [ -z "$DIR" ] || [ "$MODE" = docker ] || die "--dir is for docker only."
+    BASE_URL=${UNIFISYNC_BASE_URL:-$REPO_URL}
+    BASE_URL=${BASE_URL%/}
+    ROOT=${UNIFISYNC_ROOT:-}
+    ROOT=${ROOT%/}
+    umask 022
+    if [ "$DRY_RUN" = 1 ]; then say "Dry run: nothing is changed."; fi
+    "install_$MODE"
+}
+
+main "$@"

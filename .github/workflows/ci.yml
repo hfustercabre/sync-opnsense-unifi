@@ -43,7 +43,7 @@ jobs:
         run: python -m pip install --disable-pip-version-check ruff==0.17.6 mypy==2.4.1
 
       - name: Test
-        run: python -m unittest -v test_sync.py
+        run: python -m unittest -v test_sync.py test_install.py
 
       - name: Lint
         run: ruff check --no-cache .

@@ -31,13 +31,20 @@ networks or clears UniFi names, and stops when a source returns nothing.
 Optional alerts: an ntfy message when a run fails, a healthchecks.io ping
 after every run.
 
+Setting up: --setup asks for the addresses and keys, tests each sign-in, and
+writes config.toml and sync.env (the secrets); --check tests the sign-ins and
+privileges at any time; --env-file reads sync.env (KEY=value lines).
+
 Standard library only (Python 3.11+), so it runs anywhere.
 """
 from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
+import getpass
 import http.cookiejar
+import io
 import json
 import os
 import re
@@ -56,7 +63,8 @@ ALIAS_MARK = "managed by unifi-sync"
 SKIP_TAG = "#nounifi"              # in an OPNsense Hosts description: don't copy this name to UniFi
 TAG_RE = re.compile(r"#([A-Za-z0-9_]+)")
 DIRECTIONS = ("opnsense_to_unifi", "unifi_to_opnsense")
-DEFAULT_JOBS = "vlans,names,aliases"
+JOBS = ("vlans", "names", "aliases")
+DEFAULT_JOBS = ",".join(JOBS)
 
 
 # --------------------------------------------------------------------------- utils
@@ -125,7 +133,13 @@ class Plan:
 
 
 class ApiError(RuntimeError):
-    pass
+    def __init__(self, msg: str, status: int | None = None):
+        super().__init__(msg)
+        self.status = status      # HTTP status of the answer; None = no answer
+
+
+class LoginError(ApiError):
+    """The UniFi username/password sign-in was refused."""
 
 
 class ConfigError(RuntimeError):
@@ -195,7 +209,7 @@ class OPNsense:
     def _call(self, method: str, path: str, body: Any = None) -> Any:
         status, _, data = self.http.request(method, "/api/" + path.lstrip("/"), body)
         if status >= 400:
-            raise ApiError(f"OPNsense {method} {path}: HTTP {status}: {data}")
+            raise ApiError(f"OPNsense {method} {path}: HTTP {status}: {data}", status)
         if isinstance(data, dict) and data.get("result") == "failed":
             raise ApiError(f"OPNsense {method} {path} failed: {data.get('validations') or data}")
         return data
@@ -308,7 +322,7 @@ class UniFiClassic:
         status, headers, data = self.http.request(
             "POST", path, {"username": self.username, "password": self.password, "remember": True})
         if status >= 400:
-            raise ApiError(f"UniFi login failed: HTTP {status}: {data}")
+            raise LoginError(f"UniFi login failed: HTTP {status}: {data}", status)
         token = headers.get("x-csrf-token") or headers.get("x-updated-csrf-token")
         if not token:
             token = next((c.value for c in self.http.cookies if c.name == "csrf_token"), None)
@@ -334,7 +348,7 @@ class UniFiClassic:
             hint = ""
             if status in (401, 403) and self.api_key:
                 hint = " (the API key was refused here; add a local admin username/password to the config)"
-            raise ApiError(f"UniFi {method} {path}: HTTP {status}: {data}{hint}")
+            raise ApiError(f"UniFi {method} {path}: HTTP {status}: {data}{hint}", status)
         return data.get("data", [])
 
     # Networks (Settings > Networks)
@@ -385,7 +399,7 @@ class UniFiOfficial:
         status, _, data = self.http.request(method, f"{self.base}/{path.lstrip('/')}", body)
         if status >= 400:
             msg = data.get("message") if isinstance(data, dict) else data
-            raise ApiError(f"UniFi official API {method} {path}: HTTP {status}: {msg}")
+            raise ApiError(f"UniFi official API {method} {path}: HTTP {status}: {msg}", status)
         return data
 
     def _paged(self, path: str) -> list[dict[str, Any]]:
@@ -404,11 +418,10 @@ class UniFiOfficial:
     def site_id(self) -> str:
         if self._site_id is None:
             sites = self._paged("sites")
-            match = [s for s in sites if self.site_ref in (s.get("internalReference"), s.get("id"), s.get("name"))]
-            if not match:
-                names = ", ".join(f"{s.get('name')} ({s.get('internalReference')})" for s in sites)
-                raise ApiError(f"UniFi official API: no site '{self.site_ref}'; found: {names or 'none'}")
-            self._site_id = match[0]["id"]
+            match = find_site(sites, self.site_ref)
+            if match is None:
+                raise ApiError(f"UniFi official API: no site '{self.site_ref}'; found: {site_names(sites)}")
+            self._site_id = match["id"]
         return self._site_id
 
     def networks(self) -> list[dict[str, Any]]:
@@ -434,6 +447,15 @@ class UniFiOfficial:
         guard = dhcp_guard if dhcp_guard is not None else net.get("dhcp_guard")
         self._call("PUT", f"sites/{self.site_id()}/networks/{net['id']}",
                    self._body(name, net["vlan"], bool(net["raw"].get("enabled", True)), guard))
+
+
+def find_site(sites: list[dict[str, Any]], ref: str) -> dict[str, Any] | None:
+    """The site whose short name (internalReference), id or name is ref."""
+    return next((s for s in sites if ref in (s.get("internalReference"), s.get("id"), s.get("name"))), None)
+
+
+def site_names(sites: list[dict[str, Any]]) -> str:
+    return ", ".join(f"{s.get('name')} ({s.get('internalReference')})" for s in sites) or "none"
 
 
 def normalize_classic_network(n: dict[str, Any]) -> dict[str, Any]:
@@ -808,11 +830,608 @@ def _post(url: str, text: str, headers: dict[str, str]) -> None:
         print(f"warning: alert to {urllib.parse.urlsplit(url).netloc} failed: {err}", file=sys.stderr)
 
 
+# --------------------------------------------------------------------------- env file
+
+ENV_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def read_env_file(path: str) -> dict[str, str]:
+    """sync.env: KEY=value lines, '#' comments and blank lines skipped; value may be empty.
+    One pair of matching quotes around a value is removed, as systemd and Compose do. Refused, so
+    that a check fails where the real runs would: a byte-order mark (sh fails on it) and 'export'
+    (systemd ignores the line)."""
+    values: dict[str, str] = {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except UnicodeDecodeError as err:
+        raise ConfigError(f"{path} is not UTF-8") from err
+    if lines and lines[0].startswith("\ufeff"):
+        raise ConfigError(f"{path} starts with a byte-order mark; save it without one")
+    for n, line in enumerate(lines, 1):
+        line = line.strip()
+        if line.startswith("export "):
+            raise ConfigError(f"{path}, line {n}: no 'export'; just KEY=value")
+        if not line or line.startswith("#"):
+            continue
+        key, sep, value = line.partition("=")
+        key = key.strip()
+        if not sep or not ENV_KEY_RE.fullmatch(key):
+            raise ConfigError(f"{path}, line {n}: expected KEY=value")
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+            value = value[1:-1]
+        values[key] = value
+    return values
+
+
+def load_env_file(path: str) -> None:
+    """Puts the file's values into the environment; variables already set win."""
+    for key, value in read_env_file(path).items():
+        os.environ.setdefault(key, value)
+
+
+# --------------------------------------------------------------------------- check
+
+# job -> (OPNsense read probe, the privilege it needs as named on OPNsense's web page)
+OPN_PROBES = {
+    "vlans": ("interfaces/vlan_settings/search_item?current=1&rowCount=1", "Interfaces: VLAN"),
+    "names": ("dnsmasq/settings/search_host?current=1&rowCount=1", "Services: Dnsmasq DNS/DHCP: Settings"),
+    "aliases": ("firewall/alias/search_item?current=1&rowCount=1", "Firewall: Aliases"),
+}
+OPN_WHAT = {"vlans": "VLANs", "names": "Dnsmasq hosts", "aliases": "aliases"}
+ALIAS_EDIT = "Firewall: Alias: Edit"
+
+
+class Report:
+    """Prints one line per check and remembers whether one failed."""
+
+    def __init__(self) -> None:
+        self.failed = False
+
+    def ok(self, text: str) -> None:
+        print(f"ok    {text}")
+
+    def note(self, text: str) -> None:
+        print(f"note  {text}")
+
+    def fail(self, text: str, todo: str) -> None:
+        print(f"FAIL  {text} -> {todo}")
+        self.failed = True
+
+
+def check(cfg: dict, jobs: list[str]) -> int:
+    """Signs in and checks the privileges of the enabled jobs; changes nothing. 0 = no FAIL."""
+    check_jobs(jobs)
+    jobs = [j for j in jobs if job_enabled(cfg, j)]
+    rep = Report()
+    if not jobs:
+        rep.note("no jobs switched on; nothing to check")
+        return 0
+    check_opnsense(cfg, jobs, rep)
+    check_unifi(cfg, jobs, rep)
+    return 1 if rep.failed else 0
+
+
+def opn_status(opn: OPNsense, method: str, path: str, body: Any = None) -> int:
+    """HTTP status of one OPNsense API call. Not OPNsense._call: it raises on result=failed,
+    which the alias write probe answers."""
+    return opn.http.request(method, "/api/" + path, body)[0]
+
+
+def unifi_version(official: UniFiOfficial) -> tuple[int, str]:
+    """HTTP status of the official API's /info and the Network version it names."""
+    status, _, info = official.http.request("GET", official.base + "/info")
+    version = info.get("applicationVersion", "?") if isinstance(info, dict) else "?"
+    return status, version
+
+
+def check_opnsense(cfg: dict, jobs: list[str], rep: Report) -> None:
+    o = cfg["opnsense"]
+    opn = OPNsense(o["url"], resolve_secret(o["key"]), resolve_secret(o["secret"]), o.get("verify_tls", True))
+    try:
+        first = opn_status(opn, "GET", OPN_PROBES[jobs[0]][0])
+    except ApiError:
+        rep.fail(f"OPNsense: cannot connect to {o['url']}", "check opnsense.url")
+        return
+    if first == 401:
+        rep.fail("OPNsense: wrong key or secret", "check OPN_KEY and OPN_SECRET")
+        return
+    rep.ok(f"OPNsense: key accepted at {o['url']}")
+    try:
+        for job in jobs:
+            path, privilege = OPN_PROBES[job]
+            code = first if job == jobs[0] else opn_status(opn, "GET", path)
+            if code == 403:
+                rep.fail(f'OPNsense: the API user lacks "{privilege}"', "add it in System > Access > Users")
+                continue
+            if code != 200:
+                rep.fail(f"OPNsense: reading {OPN_WHAT[job]} answered HTTP {code}", "needs OPNsense 25.7+")
+                continue
+            if job == "vlans":
+                parents = list(cfg.get("vlans", {}).get("parents", []))
+                count = sum(1 for v in opn.vlans() if not parents or v.get("if") in parents)
+                rep.ok(f"OPNsense: VLANs readable ({count} on {', '.join(parents) or 'every card'})")
+                if not count and parents:
+                    rep.note(f"OPNsense: no VLANs on {', '.join(parents)}; check vlans.parents")
+                continue
+            rep.ok(f"OPNsense: {OPN_WHAT[job]} readable")
+            if job == "aliases":
+                # Saves nothing: OPNsense refuses an add without an alias (HTTP 200, result failed).
+                code = opn_status(opn, "POST", "firewall/alias/add_item", {})
+                if code == 200:
+                    rep.ok("OPNsense: can edit aliases")
+                elif code == 403:
+                    rep.fail(f'OPNsense: the API user lacks "{ALIAS_EDIT}"', "add it in System > Access > Users")
+                else:
+                    rep.fail(f"OPNsense: alias edit check answered HTTP {code}", "needs OPNsense 25.7+")
+    except ApiError as err:
+        rep.fail(f"OPNsense: {err}", "try again")
+
+
+def check_unifi(cfg: dict, jobs: list[str], rep: Report) -> None:
+    u = cfg["unifi"]
+    url, site, verify = u["url"], u.get("site", "default"), u.get("verify_tls", True)
+    api_key = resolve_secret(u.get("api_key")) or None
+    username = resolve_secret(u.get("username")) if u.get("username") else None
+    password = resolve_secret(u.get("password")) if u.get("password") else None
+    if not api_key and not (username and password):
+        rep.fail("UniFi: no api_key and no username/password", "set one in the config")
+        return
+    try:
+        Http(url, verify).request("GET", "/")
+    except ApiError:
+        rep.fail(f"UniFi: cannot connect to {url}", "check unifi.url")
+        return
+    if api_key:
+        official = UniFiOfficial(url, api_key, site, verify)
+        try:
+            status, version = unifi_version(official)
+            if status in (401, 403):
+                rep.fail("UniFi: API key refused", "check UNIFI_API_KEY")
+            elif status != 200:
+                rep.fail(f"UniFi: official API answered HTTP {status}", "use UniFi OS (server or console)")
+            else:
+                rep.ok(f"UniFi: API key accepted (Network {version})")
+                sites = official._paged("sites")
+                if find_site(sites, site) is None:
+                    rep.fail(f"UniFi: no site '{site}' (found: {site_names(sites)})", "set unifi.site")
+                else:
+                    rep.ok(f"UniFi: site '{site}' found")
+        except ApiError as err:
+            rep.fail(f"UniFi: {err}", "try again")
+    if not api_key or "names" in jobs or "aliases" in jobs:
+        check_unifi_classic(cfg, api_key, username, password, rep)
+    rep.note("UniFi: write rights are not checked; they show on the first --apply")
+
+
+def check_unifi_classic(cfg: dict, api_key: str | None, username: str | None, password: str | None,
+                        rep: Report) -> None:
+    """The classic API (client names and notes): with the key, falling back to the login."""
+    u = cfg["unifi"]
+    classic = None
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):       # the fallback's own note
+            classic = UniFiClassic(u["url"], u.get("site", "default"), api_key, username, password,
+                                   u.get("unifi_os", "auto"), u.get("verify_tls", True))
+            classic.known_clients()                            # what the runs read
+    except LoginError as err:
+        if err.status == 499:
+            rep.fail("UniFi: this account needs two-step login", "use a local-only admin")
+        else:
+            rep.fail("UniFi: username or password refused", "check UNIFI_USER and UNIFI_PASS")
+        return
+    except ApiError as err:
+        if err.status in (401, 403) and classic is not None and classic.api_key:
+            rep.fail("UniFi: API key refused for client names", "add a local-only admin (UNIFI_USER, UNIFI_PASS)")
+        elif err.status in (401, 403) and classic is not None and classic.logged_in:
+            rep.fail("UniFi: the local admin can't read client names", "give it Site Admin on this site")
+        else:
+            rep.fail(f"UniFi: {err}", "check unifi.url and unifi.site")
+        return
+    how = "username/password" if classic.logged_in else "API key"
+    rep.ok(f"UniFi: client names readable (signed in with {how})")
+
+
+# --------------------------------------------------------------------------- setup
+
+ENV_NAMES = ("OPN_KEY", "OPN_SECRET", "UNIFI_API_KEY", "UNIFI_USER", "UNIFI_PASS", "NTFY_URL", "NTFY_TOKEN",
+             "HC_URL")
+ENV_BAD_RE = re.compile(r"[\s'\"\\$`;&|<>()]")      # breaks sync.env (sourced by sh on OPNsense)
+TRIES = 3
+
+
+class SetupFailed(Exception):
+    """The setup gave up before writing anything."""
+
+
+def on_opnsense() -> bool:
+    flag = os.environ.get("UNIFISYNC_ON_OPNSENSE")
+    if flag in ("0", "1"):
+        return flag == "1"
+    return os.path.isdir("/usr/local/opnsense")
+
+
+def _env_safe(value: str) -> bool:
+    if ENV_BAD_RE.search(value) or value.startswith("~"):
+        print("Not possible in sync.env: spaces, quotes or \\ $ ` ; & | < > ( ). Use another.")
+        return False
+    return True
+
+
+def ask(prompt: str, default: str = "", blank_ok: bool = False, env: bool = False) -> str:
+    """Asks until there is an answer; env = the answer goes into sync.env."""
+    shown = f"{prompt} [{default}]: " if default else f"{prompt}: "
+    while True:
+        answer = input(shown).strip() or default
+        if (answer or blank_ok) and (not env or _env_safe(answer)):
+            return answer
+
+
+def ask_secret(prompt: str, blank_ok: bool = False) -> str:
+    """Hidden on a terminal; read as a line when the answers are piped in."""
+    while True:
+        answer = (getpass.getpass(f"{prompt}: ") if sys.stdin.isatty() else input(f"{prompt}: ")).strip()
+        if (answer or blank_ok) and _env_safe(answer):
+            return answer
+
+
+def ask_yes(prompt: str, default: bool) -> bool:
+    while True:
+        answer = input(f"{prompt} [{'Y/n' if default else 'y/N'}]: ").strip().lower()
+        if not answer:
+            return default
+        if answer in ("y", "yes", "n", "no"):
+            return answer.startswith("y")
+
+
+def pick(prompt: str, items: list[str], default: list[int], several: bool) -> list[int]:
+    """Numbered list; returns the 0-based indexes picked ('1,3' when several)."""
+    for i, text in enumerate(items, 1):
+        print(f"  {i}  {text}")
+    shown = ",".join(str(i + 1) for i in default)
+    while True:
+        answer = ask(prompt, shown)
+        parts = [p.strip() for p in answer.split(",") if p.strip()]
+        if parts and all(p.isdigit() and 1 <= int(p) <= len(items) for p in parts) \
+                and (several or len(parts) == 1):
+            return sorted({int(p) - 1 for p in parts})
+
+
+def with_scheme(url: str) -> str:
+    url = url.strip().rstrip("/")
+    return url if re.match(r"https?://", url, re.IGNORECASE) else "https://" + url
+
+
+def _tried(tries: int, what: str) -> int:
+    """Counts a refused sign-in; gives up after TRIES."""
+    tries += 1
+    if tries >= TRIES:
+        raise SetupFailed(f"{what} refused {TRIES} times.")
+    print(f"{what} refused; try again.")
+    return tries
+
+
+def setup_opnsense() -> tuple[str, str, str, OPNsense]:
+    url = key = secret = ""
+    tries = 0
+    while True:
+        if not url:
+            url = with_scheme(ask("OPNsense address", "https://127.0.0.1" if on_opnsense() else ""))
+        if not key:
+            key = ask_secret("OPNsense API key")
+            secret = ask_secret("OPNsense API secret")
+        opn = OPNsense(url, key, secret, False)
+        try:
+            status = opn_status(opn, "GET", OPN_PROBES["vlans"][0])
+        except ApiError:
+            print(f"Cannot connect to {url}.")
+            url = ""
+            continue
+        if status == 401:
+            tries = _tried(tries, "Key or secret")
+            key = ""
+            continue
+        if status not in (200, 403):
+            print(f"{url} answered HTTP {status}; is it OPNsense?")
+            url = ""
+            continue
+        print("OPNsense: key accepted.")
+        return url, key, secret, opn
+
+
+def setup_unifi() -> dict[str, str]:
+    """Address, API key or local admin, site."""
+    url, key, user, password = "", None, "", ""
+    tries = 0
+    while True:
+        if not url:
+            url = with_scheme(ask("UniFi address"))
+        if key is None:
+            key = ask_secret("UniFi API key (blank = local admin login)", blank_ok=True)
+            if not key:
+                user = ask("UniFi local admin username", env=True)
+                password = ask_secret("UniFi password")
+        if key:
+            official = UniFiOfficial(url, key, "default", False)
+            try:
+                status, version = unifi_version(official)
+            except ApiError:
+                print(f"Cannot connect to {url}.")
+                url = ""
+                continue
+            if status in (401, 403):
+                tries = _tried(tries, "API key")
+                key = None
+                continue
+            if status != 200:
+                print(f"{url} answered HTTP {status}; is it UniFi OS?")
+                url = ""
+                continue
+            print(f"UniFi: API key accepted (Network {version}).")
+            sites = [(s.get("internalReference") or s.get("id") or "", s.get("name") or "")
+                     for s in official._paged("sites")]
+        else:
+            try:
+                classic = UniFiClassic(url, "default", None, user, password, "auto", False)
+                classic.login()
+            except LoginError as err:
+                if err.status == 499:
+                    print("This account needs two-step login; use a local-only admin.")
+                tries = _tried(tries, "Username or password")
+                key = None
+                continue
+            except ApiError:
+                print(f"Cannot connect to {url}.")
+                url = ""
+                continue
+            print("UniFi: signed in.")
+            status, _, data = classic.http.request("GET", f"{classic.prefix}/api/self/sites")
+            rows = data.get("data") if isinstance(data, dict) else None
+            if status != 200 or not isinstance(rows, list):
+                raise SetupFailed(f"UniFi: cannot list the sites (HTTP {status}).")
+            sites = [(s.get("name") or "", s.get("desc") or s.get("name") or "") for s in rows]
+        return {"url": url, "api_key": key, "username": user, "password": password, "site": pick_site(sites)}
+
+
+def setup_client_names(uni: dict[str, str]) -> None:
+    """With an API key: tests it on client names; if refused there, asks for a local admin."""
+    user, password, tries = "", "", 0
+    while True:
+        classic = UniFiClassic(uni["url"], uni["site"], None if user else uni["api_key"],
+                               user or None, password or None, "auto", False)
+        try:
+            classic.known_clients()
+        except LoginError as err:
+            if err.status == 499:
+                print("This account needs two-step login; use a local-only admin.")
+            tries = _tried(tries, "Username or password")
+        except ApiError as err:
+            if user or err.status not in (401, 403):
+                raise SetupFailed(f"UniFi: {err}") from err
+            print("UniFi: the API key can't read client names; a local-only admin is needed.")
+        else:
+            uni.update(username=user, password=password)
+            return
+        user = ask("UniFi local admin username", env=True)
+        password = ask_secret("UniFi password")
+
+
+def pick_site(sites: list[tuple[str, str]]) -> str:
+    """The short name of the one site, or of the one picked; sites are (short name, name)."""
+    sites = [s for s in sites if s[0]]
+    if not sites:
+        raise SetupFailed("UniFi: no sites found.")
+    if len(sites) == 1:
+        ref, name = sites[0]
+        print(f"UniFi site: {name} ({ref}).")
+        return ref
+    print("UniFi sites:")
+    return sites[pick("Site", [f"{name} ({ref})" for ref, name in sites], [0], False)[0]][0]
+
+
+def setup_parents(opn: OPNsense) -> list[str]:
+    """The OPNsense cards carrying the VLANs, picked from the VLAN form's list."""
+    try:
+        options = ((opn._call("GET", "interfaces/vlan_settings/get_item") or {}).get("vlan") or {}).get("if")
+    except ApiError:
+        options = None
+    cards = []
+    if isinstance(options, dict):
+        cards = [(k, (v.get("value") if isinstance(v, dict) else None) or k) for k, v in options.items() if k]
+    if not cards:
+        answer = ask("OPNsense card(s) carrying the VLANs, e.g. vtnet1")
+        return [p.strip() for p in answer.split(",") if p.strip()]
+    print("OPNsense cards:")
+    lan = [i for i, (_, text) in enumerate(cards) if "[LAN]" in text]
+    return [cards[i][0] for i in pick("Cards carrying the VLANs (e.g. 1,2)", [t for _, t in cards], lan, True)]
+
+
+def config_text(a: dict[str, Any]) -> str:
+    """config.toml from the setup's answers, laid out like config.example.toml; secrets as env: refs.
+
+    Keys of a: opn_url, unifi_url, site, api_key, login (bools: an API key / a username+password),
+    vlans, names, aliases (bools), parents (list), ntfy, hc (bools)."""
+    def q(v: Any) -> str:
+        if isinstance(v, bool):
+            return "true" if v else "false"
+        if isinstance(v, list):
+            return "[" + ", ".join(q(x) for x in v) + "]"
+        return json.dumps(v)          # a valid TOML basic string
+
+    def kv(key: str, value: Any, comment: str = "", on: bool = True) -> str:
+        line = f"{'' if on else '# '}{key} = {q(value)}"
+        return f"{line.ljust(36)} # {comment}" if comment else line
+
+    login_note = "# Only needed if the API key is refused on the classic API (client names) or there is no key:"
+    return "\n".join([
+        "# unifi-opnsense-sync config, written by --setup; config.example.toml explains every key.",
+        '# Values written as "env:NAME" are read from environment variables: the secrets are in sync.env.',
+        "",
+        "max_deletes = 10          # safety brake: stop if a run would delete more than this",
+        ("max_changes = 50          # safety brake: stop if a run would make more changes than this "
+         "(--force to allow)"),
+        "",
+        "[opnsense]",
+        kv("url", a["opn_url"], "OPNsense web page"),
+        kv("key", "env:OPN_KEY", "System > Access > Users > (user) > API keys"),
+        kv("secret", "env:OPN_SECRET"),
+        kv("verify_tls", False, "true, false, or a path to a CA file"),
+        "",
+        "[unifi]",
+        kv("url", a["unifi_url"], "UniFi OS Server (port 11443); a console is https://<address>"),
+        kv("site", a["site"], "the site's short name"),
+        kv("api_key", "env:UNIFI_API_KEY" if a["api_key"] else "",
+           "UniFi Network > Settings > Control Plane > Integrations > Create API Key"),
+        login_note,
+        kv("username", "env:UNIFI_USER", "a local-only admin (Site Admin), no two-step login", on=a["login"]),
+        kv("password", "env:UNIFI_PASS", on=a["login"]),
+        kv("verify_tls", False),
+        "",
+        "[vlans]".ljust(36) + " # OPNsense -> UniFi Third-party Gateway networks",
+        kv("enabled", a["vlans"]),
+        kv("parents", a["parents"], "OPNsense LAN card(s) carrying the VLANs (keeps WAN VLANs out)"),
+        kv("exclude_tags", [], "e.g. [99] for a VLAN UniFi should never see"),
+        kv("rename", True, "keep UniFi network names equal to the OPNsense VLAN description"),
+        kv("dhcp_guard", "", 'e.g. "10.20.{vlan}.1": only OPNsense may hand out addresses (official API only)'),
+        "",
+        "[names]".ljust(36) + " # device names",
+        kv("enabled", a["names"]),
+        kv("direction", "opnsense_to_unifi", "OPNsense owns the names (Hosts entries -> UniFi client names)"),
+        " " * 37 + '# "unifi_to_opnsense" = the old direction; "both" is not built yet',
+        kv("name_from", "host", '"host" (the Hosts entry\'s host name) or "description" (falls back to host)'),
+        kv("create_missing", True, "add devices UniFi hasn't seen yet, so they show up already named"),
+        "# A Hosts entry whose description contains #nounifi is not copied.",
+        '# Settings used only by direction = "unifi_to_opnsense":',
+        kv("domain", "home.arpa"),
+        kv("reserve_ip", True),
+        kv("require_tag", ""),
+        kv("prune", True),
+        "",
+        "[aliases]".ljust(36) + " # UniFi client note #tags -> OPNsense MAC aliases (optional)",
+        kv("enabled", a["aliases"]),
+        kv("prefix", "unifi_", "#cam -> alias unifi_cam"),
+        kv("ignore_tag", "#dns", "tags that are switches, not groups"),
+        "",
+        "[alerts]".ljust(36) + " # optional",
+        kv("ntfy_url", "env:NTFY_URL", "full topic address, e.g. https://ntfy.sh/<topic>", on=a["ntfy"]),
+        kv("ntfy_token", "env:NTFY_TOKEN", "only for a protected topic", on=False),
+        kv("healthchecks_url", "env:HC_URL", 'healthchecks.io ping address; "/fail" is added when a run fails',
+           on=a["hc"]),
+        "",
+    ])
+
+
+def env_text(values: dict[str, str]) -> str:
+    """sync.env: SYNC_ARGS first, then the secrets; names not used stay as comments."""
+    lines = ["SYNC_ARGS=",
+             "# Above: empty = dry runs (the plan only); SYNC_ARGS=--apply once the plan looks right.",
+             "# Secrets for unifi-opnsense-sync, written by --setup. Keep this file private (chmod 600):",
+             "# no quotes, no spaces around \"=\", no spaces inside a value.",
+             ""]
+    lines += [f"{name}={values[name]}" if values.get(name) else f"# {name}=" for name in ENV_NAMES]
+    return "\n".join(lines) + "\n"
+
+
+def free_name(path: str) -> str:
+    """path.bak, or path.bak.1, .2 ... when that exists too."""
+    bak, n = path + ".bak", 0
+    while os.path.lexists(bak):
+        n += 1
+        bak = f"{path}.bak.{n}"
+    return bak
+
+
+def write_file(path: str, text: str, mode: int) -> None:
+    """Writes path with mode; an old file is renamed to a free .bak name first, never deleted."""
+    if os.path.lexists(path):
+        bak = free_name(path)
+        os.rename(path, bak)
+        print(f"Kept the old one as {bak}")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        os.fchmod(f.fileno(), mode)            # not narrowed by the umask
+        f.write(text)
+
+
+def setup_ask(config_path: str, env_path: str) -> tuple[str, dict[str, str]]:
+    """Asks everything, testing each sign-in; returns the config text and the sync.env values."""
+    print("Guided setup. Ctrl-C stops it without writing anything.")
+    existing = [p for p in (config_path, env_path) if os.path.lexists(p)]
+    if existing and not ask_yes(f"Replace {' and '.join(existing)}? (the old ones are kept as .bak)", False):
+        raise SetupFailed("Kept the files as they are.")
+    opn_url, key, secret, opn = setup_opnsense()
+    uni = setup_unifi()
+    vlans = ask_yes("Sync OPNsense VLANs to UniFi networks?", True)
+    names = ask_yes("Copy OPNsense host names to UniFi?", True)
+    aliases = ask_yes("Make OPNsense MAC aliases from UniFi note #tags?", False)
+    if (names or aliases) and uni["api_key"]:
+        setup_client_names(uni)
+    parents = setup_parents(opn) if vlans else []
+    ntfy = ask("ntfy topic address for failed runs (blank = none)", blank_ok=True, env=True)
+    hc = ask("healthchecks.io ping address (blank = none)", blank_ok=True, env=True)
+    env = {"OPN_KEY": key, "OPN_SECRET": secret, "UNIFI_API_KEY": uni["api_key"] or "",
+           "UNIFI_USER": uni["username"], "UNIFI_PASS": uni["password"], "NTFY_URL": ntfy, "HC_URL": hc}
+    text = config_text({"opn_url": opn_url, "unifi_url": uni["url"], "site": uni["site"],
+                        "api_key": bool(uni["api_key"]), "login": bool(uni["username"]),
+                        "vlans": vlans, "names": names, "aliases": aliases, "parents": parents,
+                        "ntfy": bool(ntfy), "hc": bool(hc)})
+    return text, {k: v for k, v in env.items() if v}
+
+
+def setup(config_path: str, env_path: str) -> int:
+    """Guided setup: writes config.toml and sync.env, then runs the checks and one dry run (no alerts).
+
+    0 = written and the checks passed; 1 = otherwise; 130 = stopped (Ctrl-C, end of input)."""
+    config_path, env_path = os.path.abspath(config_path), os.path.abspath(env_path)
+    try:
+        text, env = setup_ask(config_path, env_path)
+    except (KeyboardInterrupt, EOFError):
+        print("\nSetup stopped; nothing written.")
+        return 130
+    except (SetupFailed, ApiError) as err:
+        print(f"{err} Nothing written.")
+        return 1
+    try:
+        os.makedirs(os.path.dirname(env_path), exist_ok=True)
+        os.makedirs(os.path.dirname(config_path), exist_ok=True)
+        write_file(env_path, env_text(env), 0o600)
+        write_file(config_path, text, 0o644)
+    except OSError as err:
+        print(f"error: cannot write: {err}", file=sys.stderr)
+        return 1
+    print(f"Wrote {config_path}\nWrote {env_path}")
+    os.environ.update(env)
+    try:
+        cfg = load_config(config_path)
+        print("\nChecking:")
+        if check(cfg, list(JOBS)):
+            print("Fix the FAIL lines, then run --check again.")
+            return 1
+        print("\nDry run:")
+        if run(cfg, list(JOBS), False, False):
+            print("The dry run stopped (see above); the runs are not started.")
+            return 1
+    except (ApiError, ConfigError) as err:
+        print(f"error: {err}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("\nStopped; the files are written.")
+        return 130
+    return 0
+
+
 # --------------------------------------------------------------------------- main
 
 def load_config(path: str) -> dict:
     with open(path, "rb") as f:
         return tomllib.load(f)
+
+
+def check_jobs(jobs: list[str]) -> None:
+    unknown = [j for j in jobs if j not in JOBS]
+    if unknown:
+        raise ConfigError(f"unknown job(s): {', '.join(unknown)}")
 
 
 def job_enabled(cfg: dict, job: str) -> bool:
@@ -845,9 +1464,7 @@ def run(cfg: dict, jobs: list[str], do_apply: bool, force: bool,
         stops.append(msg)
         return 2
 
-    unknown = [j for j in jobs if j not in ("vlans", "names", "aliases")]
-    if unknown:
-        raise ConfigError(f"unknown job(s): {', '.join(unknown)}")
+    check_jobs(jobs)
     off = [j for j in jobs if not job_enabled(cfg, j)]
     if off and explicit_jobs:
         print(f"note: switched off in the config, skipped: {', '.join(off)}")
@@ -925,15 +1542,41 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("-c", "--config", default=os.environ.get("UNIFI_OPN_SYNC_CONFIG", "config.toml"))
     ap.add_argument("--only", default=DEFAULT_JOBS,
                     help="comma-separated jobs to run (vlans,names,aliases); switched-off jobs are skipped")
-    ap.add_argument("--apply", action="store_true", help="make the changes (default: dry run)")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--apply", action="store_true", help="make the changes (default: dry run)")
+    mode.add_argument("--check", action="store_true",
+                      help="check the sign-ins and privileges; changes nothing, sends no alerts")
+    mode.add_argument("--setup", action="store_true",
+                      help="guided setup: writes the config and the env file, then checks and dry-runs")
     ap.add_argument("--force", action="store_true", help="allow more deletions/changes than the limits")
+    ap.add_argument("--env-file", metavar="PATH",
+                    help="read KEY=value lines (sync.env) into unset variables; "
+                         "with --setup, where to write them (default: sync.env next to the config)")
     args = ap.parse_args(argv)
     jobs = [j.strip() for j in args.only.split(",") if j.strip()]
+    if args.setup:
+        env_file = args.env_file or os.path.join(os.path.dirname(os.path.abspath(args.config)), "sync.env")
+        return setup(args.config, env_file)
+    if args.env_file:
+        try:
+            load_env_file(args.env_file)
+        except OSError as err:
+            print(f"error: cannot read env file {args.env_file}: {err}", file=sys.stderr)
+            return 1
+        except ConfigError as err:
+            print(f"error: {err}", file=sys.stderr)
+            return 1
     try:
         cfg = load_config(args.config)
     except (OSError, tomllib.TOMLDecodeError) as err:
         print(f"error: cannot read config {args.config}: {err}", file=sys.stderr)
         return 1
+    if args.check:
+        try:
+            return check(cfg, jobs)
+        except (ApiError, ConfigError, OSError) as err:       # OSError: e.g. a missing CA file
+            print(f"error: {err}", file=sys.stderr)
+            return 1
     stops: list[str] = []
     try:
         rc = run(cfg, jobs, args.apply, args.force, stops, explicit_jobs=args.only != DEFAULT_JOBS)

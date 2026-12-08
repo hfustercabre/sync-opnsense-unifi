@@ -8,11 +8,13 @@ import json
 import os
 import tempfile
 import threading
+import tomllib
 import unittest
 import uuid as uuidlib
 from contextlib import redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import ClassVar
+from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
 import unifi_opnsense_sync as s
@@ -289,15 +291,20 @@ class FakeOPNsense(Quiet):
     state: ClassVar[dict] = {}
     calls: ClassVar[list] = []
     fail_paths: ClassVar[set] = set()          # paths that answer {"result": "failed"}
+    deny: ClassVar[set] = set()                # paths the API user lacks the privilege for (403)
 
     def _handle(self, method):
         expected = "Basic " + base64.b64encode(b"k:s").decode()
         if self.headers.get("Authorization") != expected:
             return self._send({"status": 401}, 401)
         raw = self._body()
+        if method == "POST" and not raw:
+            return self._send({"errorMessage": "Invalid JSON syntax"}, 400)    # as the real one
         body = json.loads(raw) if raw else None
         path = self.path.split("?")[0].removeprefix("/api/")
         FakeOPNsense.calls.append((method, path))
+        if path in FakeOPNsense.deny:
+            return self._send({"status": 403, "message": "Forbidden"}, 403)
         if path in FakeOPNsense.fail_paths:
             return self._send({"result": "failed", "validations": {"alias.name": "made to fail"}})
         st = self.state
@@ -324,6 +331,13 @@ class FakeOPNsense(Quiet):
             return self._send({"result": "deleted"})
         if path == "firewall/alias/search_item":
             return self._send({"rows": [dict(a, content=a["content"].replace("\n", ",")) for a in st["aliases"]]})
+        if path == "interfaces/vlan_settings/get_item":
+            return self._send({"vlan": {"if": {
+                "": {"value": "none", "selected": 1},
+                "vtnet0": {"value": "vtnet0 (00:11:22:33:44:00) [WAN]", "selected": 0},
+                "vtnet1": {"value": "vtnet1 (00:11:22:33:44:01) [LAN]", "selected": 0}}, "tag": ""}})
+        if path == "firewall/alias/add_item" and "alias" not in (body or {}):
+            return self._send({"result": "failed"})                    # the no-op write probe
         if path == "firewall/alias/add_item":
             st["aliases"].append(dict(body["alias"], uuid=str(uuidlib.uuid4())))
             return self._send({"result": "saved"})
@@ -352,6 +366,8 @@ class FakeUniFi(Quiet):
     state: ClassVar[dict] = {}
     mode = "os"
     key_on_classic = True
+    classic_deny: ClassVar[set] = set()        # classic paths refused even when signed in
+    login_status: int | None = None            # e.g. 499: a cloud account with two-step login
     SITE = "11111111-2222-3333-4444-555555555555"
 
     def _classic_authed(self, write):
@@ -377,6 +393,8 @@ class FakeUniFi(Quiet):
                                "message": "Missing credentials"}, 401)
         st = self.state
         FakeUniFi.official_calls.append((method, path))
+        if path == "info" and method == "GET":
+            return self._send({"applicationVersion": "10.0.160"})
         if path == "sites" and method == "GET":
             return self._page([{"id": self.SITE, "internalReference": "default", "name": "Default"}], query)
         base = f"sites/{self.SITE}/networks"
@@ -414,6 +432,8 @@ class FakeUniFi(Quiet):
             if path == "/" and method == "GET":
                 return self._send({})
             if path == "/api/auth/login":
+                if self.login_status:
+                    return self._send({"error": "MFA required"}, self.login_status)
                 if (body or {}).get("password") != "p":
                     return self._send({"error": "bad"}, 401)
                 return self._send({}, headers=[("Set-Cookie", "TOKEN=sess; Path=/"), ("X-CSRF-Token", "tok")])
@@ -445,6 +465,12 @@ class FakeUniFi(Quiet):
         if not self._classic_authed(method != "GET"):
             return self._send({"meta": {"rc": "error", "msg": "api.err.LoginRequired"}}, 401)
         FakeUniFi.classic_calls.append((method, path))
+        if path in self.classic_deny:
+            return self._send({"meta": {"rc": "error", "msg": "api.err.NoPermission"}}, 403)
+        if path == "/api/s/default/self" and method == "GET":
+            return self._ok([{"name": "admin"}])
+        if path == "/api/self/sites" and method == "GET":
+            return self._ok([{"name": "default", "desc": "Default"}])
         if path == "/api/s/default/rest/networkconf":
             if method == "GET":
                 return self._ok(st["nets"])
@@ -505,7 +531,9 @@ def serve(handler):
     return srv, f"http://127.0.0.1:{srv.server_port}"
 
 
-class EndToEnd(unittest.TestCase):
+class FakeServers(unittest.TestCase):
+    """Starts fake OPNsense, UniFi and alert servers; self.cfg points at them."""
+
     def setUp(self):
         FakeOPNsense.state = {
             "vlans": [{"uuid": "v1", "if": "vtnet1", "tag": "10", "descr": "IoT", "vlanif": "vlan0.10"},
@@ -519,9 +547,10 @@ class EndToEnd(unittest.TestCase):
                        "descr": ""}],
             "aliases": [],
         }
-        FakeOPNsense.calls, FakeOPNsense.fail_paths = [], set()
-        FakeUniFi.mode, FakeUniFi.key_on_classic = "os", True
+        FakeOPNsense.calls, FakeOPNsense.fail_paths, FakeOPNsense.deny = [], set(), set()
+        FakeUniFi.mode, FakeUniFi.key_on_classic, FakeUniFi.login_status = "os", True, None
         FakeUniFi.official_calls, FakeUniFi.classic_calls = [], []
+        FakeUniFi.classic_deny = set()
         FakeUniFi.state = {
             "nets": [{"_id": "lan", "name": "Default", "purpose": "corporate"},
                      {"_id": "n10", "name": "iot", "purpose": "vlan-only", "vlan_enabled": True, "vlan": "10",
@@ -550,6 +579,23 @@ class EndToEnd(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def run_main(self, cfg, *args):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "config.toml")
+            with open(path, "w") as f:
+                f.write(to_toml(cfg))
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                rc = s.main(["-c", path, *args])
+        return rc, out.getvalue(), err.getvalue()
+
+    def with_alerts(self):
+        os.environ["TEST_NTFY_URL"] = self.a_url + "/homelab-topic"
+        self.addCleanup(os.environ.pop, "TEST_NTFY_URL", None)
+        return dict(self.cfg, alerts={"ntfy_url": "env:TEST_NTFY_URL", "healthchecks_url": self.a_url + "/hc"})
+
+
+class EndToEnd(FakeServers):
     def run_sync(self, apply=True, jobs=("vlans", "names", "aliases"), force=False):
         out = io.StringIO()
         with redirect_stdout(out):
@@ -718,21 +764,6 @@ class EndToEnd(unittest.TestCase):
 
     # ---- main(): config file, exit codes, alerts
 
-    def run_main(self, cfg, *args):
-        with tempfile.TemporaryDirectory() as d:
-            path = os.path.join(d, "config.toml")
-            with open(path, "w") as f:
-                f.write(to_toml(cfg))
-            out, err = io.StringIO(), io.StringIO()
-            with redirect_stdout(out), redirect_stderr(err):
-                rc = s.main(["-c", path, *args])
-        return rc, out.getvalue(), err.getvalue()
-
-    def with_alerts(self):
-        os.environ["TEST_NTFY_URL"] = self.a_url + "/homelab-topic"
-        self.addCleanup(os.environ.pop, "TEST_NTFY_URL", None)
-        return dict(self.cfg, alerts={"ntfy_url": "env:TEST_NTFY_URL", "healthchecks_url": self.a_url + "/hc"})
-
     def test_main_success_pings_healthchecks_only(self):
         rc, out, err = self.run_main(self.with_alerts(), "--apply")
         self.assertEqual(rc, 0, out + err)
@@ -796,6 +827,372 @@ def to_toml(cfg, prefix=""):
         out.append(f"\n[{name}]")
         out.append(to_toml(v, prefix=name + ".").strip())
     return "\n".join(out) + "\n"
+
+
+# ------------------------------------------------------------------ --env-file, --check, --setup
+
+class EnvFile(unittest.TestCase):
+    def write(self, text):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        path = os.path.join(d.name, "sync.env")
+        with open(path, "w") as f:
+            f.write(text)
+        return path
+
+    def test_parsing(self):
+        path = self.write("# comment\n\nSYNC_ARGS=\nOPN_KEY=abc+/=\n  # indented comment\nT_SET=from-file\n")
+        with mock.patch.dict(os.environ, {"T_SET": "already"}):
+            os.environ.pop("OPN_KEY", None)
+            os.environ.pop("SYNC_ARGS", None)
+            s.load_env_file(path)
+            self.assertEqual(os.environ["SYNC_ARGS"], "")                 # empty value kept
+            self.assertEqual(os.environ["OPN_KEY"], "abc+/=")             # '=' inside the value
+            self.assertEqual(os.environ["T_SET"], "already")              # set before: wins
+
+    def test_quotes_removed_like_systemd_and_compose(self):
+        path = self.write("A=\"x\"\nB='y'\nC=\"open\nD=\"\"\n")
+        self.assertEqual(s.read_env_file(path), {"A": "x", "B": "y", "C": "\"open", "D": ""})
+
+    def test_refuses_what_the_runs_would_misread(self):
+        # sh fails on a byte-order mark (OPNsense); systemd ignores 'export' lines (LXC).
+        for text, msg in (("\ufeffA=1\n", "byte-order mark"), ("A=1\nexport B=2\n", "line 2: no 'export'")):
+            with self.subTest(text=text):
+                with self.assertRaises(s.ConfigError) as ctx:
+                    s.read_env_file(self.write(text))
+                self.assertIn(msg, str(ctx.exception))
+
+    def test_not_utf8_is_an_error_not_a_traceback(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        path = os.path.join(d.name, "sync.env")
+        with open(path, "wb") as f:
+            f.write(b"A=\xe9\n")
+        with self.assertRaises(s.ConfigError) as ctx:
+            s.read_env_file(path)
+        self.assertIn("not UTF-8", str(ctx.exception))
+
+    def test_bad_line(self):
+        path = self.write("# ok\nA=1\nno equals sign\n")
+        with self.assertRaises(s.ConfigError) as ctx:
+            s.read_env_file(path)
+        self.assertIn("line 3", str(ctx.exception))
+
+    def test_missing_file_is_an_error(self):
+        err = io.StringIO()
+        with redirect_stdout(io.StringIO()), redirect_stderr(err):
+            rc = s.main(["--env-file", "/nonexistent/sync.env", "-c", "/nonexistent/config.toml"])
+        self.assertEqual(rc, 1)
+        self.assertIn("cannot read env file", err.getvalue())
+
+
+class Check(FakeServers):
+    def check(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = s.check(self.cfg, list(s.JOBS))
+        return rc, out.getvalue()
+
+    def test_all_ok(self):
+        self.cfg["aliases"] = {"enabled": True}
+        rc, out = self.check()
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("FAIL", out)
+        for line in ("ok    OPNsense: key accepted", "ok    OPNsense: VLANs readable (2 on vtnet1)",
+                     "ok    OPNsense: Dnsmasq hosts readable", "ok    OPNsense: can edit aliases",
+                     "ok    UniFi: API key accepted (Network 10.0.160)", "ok    UniFi: site 'default' found",
+                     "signed in with API key", "note  UniFi: write rights are not checked"):
+            self.assertIn(line, out)
+        self.assertIn(("POST", "firewall/alias/add_item"), FakeOPNsense.calls)
+        self.assertEqual(FakeOPNsense.state["aliases"], [])               # the probe saved nothing
+        self.assertFalse(any(m in ("POST", "PUT") for m, _ in FakeUniFi.official_calls + FakeUniFi.classic_calls))
+
+    def test_wrong_key(self):
+        self.cfg["opnsense"]["secret"] = "wrong"
+        rc, out = self.check()
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL  OPNsense: wrong key or secret ->", out)
+        self.assertNotIn("ok    OPNsense", out)
+
+    def test_cannot_connect(self):
+        self.cfg["opnsense"]["url"] = "http://127.0.0.1:9"
+        rc, out = self.check()
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL  OPNsense: cannot connect to http://127.0.0.1:9", out)
+
+    def test_missing_privilege_per_job(self):
+        self.cfg["aliases"] = {"enabled": True}
+        for path, privilege in (("interfaces/vlan_settings/search_item", "Interfaces: VLAN"),
+                                ("dnsmasq/settings/search_host", "Services: Dnsmasq DNS/DHCP: Settings"),
+                                ("firewall/alias/search_item", "Firewall: Aliases"),
+                                ("firewall/alias/add_item", "Firewall: Alias: Edit")):
+            with self.subTest(path=path):
+                FakeOPNsense.deny = {path}
+                rc, out = self.check()
+                self.assertEqual(rc, 1, out)
+                self.assertIn(f'FAIL  OPNsense: the API user lacks "{privilege}" ->', out)
+                self.assertEqual(out.count("FAIL"), 1, out)
+
+    def test_wrong_site_lists_sites(self):
+        self.cfg["unifi"]["site"] = "nope"
+        rc, out = self.check()
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL  UniFi: no site 'nope' (found: Default (default)) -> set unifi.site", out)
+
+    def test_switched_off_job_not_checked(self):
+        self.cfg["vlans"]["enabled"] = False                              # aliases are off by default
+        rc, out = self.check()
+        self.assertEqual(rc, 0, out)
+        paths = {p for _, p in FakeOPNsense.calls}
+        self.assertFalse(any(p.startswith(("interfaces/", "firewall/")) for p in paths), paths)
+        self.assertIn("dnsmasq/settings/search_host", paths)
+
+    def test_key_refused_on_classic(self):
+        FakeUniFi.key_on_classic = False
+        rc, out = self.check()
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL  UniFi: API key refused for client names", out)
+        self.cfg["unifi"].update(username="u", password="p")
+        rc, out = self.check()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("signed in with username/password", out)
+
+    def test_local_admin_without_rights_on_the_site(self):
+        self.cfg["unifi"] = {"url": self.u_url, "username": "u", "password": "p"}
+        FakeUniFi.mode = "legacy"
+        FakeUniFi.classic_deny = {"/api/s/default/rest/user"}
+        rc, out = self.check()
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL  UniFi: the local admin can't read client names -> give it Site Admin", out)
+
+    def test_two_step_login(self):
+        self.cfg["unifi"] = {"url": self.u_url, "username": "u", "password": "p"}
+        FakeUniFi.login_status = 499
+        rc, out = self.check()
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL  UniFi: this account needs two-step login -> use a local-only admin", out)
+
+    def test_reads_client_names_as_the_run_does(self):
+        rc, out = self.check()
+        self.assertEqual(rc, 0, out)
+        self.assertIn(("GET", "/api/s/default/rest/user"), FakeUniFi.classic_calls)
+
+    def test_bad_ca_file_is_an_error_not_a_traceback(self):
+        cfg = dict(self.cfg, opnsense=dict(self.cfg["opnsense"], url="https://127.0.0.1:9",
+                                           verify_tls="/nonexistent/ca.pem"))
+        rc, out, err = self.run_main(cfg, "--check")
+        self.assertEqual(rc, 1, out + err)
+        self.assertIn("error:", err)
+
+    def test_main_check_sends_no_alerts(self):
+        cfg = self.with_alerts()
+        cfg["opnsense"] = dict(cfg["opnsense"], key="env:T_OPN_KEY")
+        with tempfile.TemporaryDirectory() as d:
+            env = os.path.join(d, "sync.env")
+            with open(env, "w") as f:
+                f.write("T_OPN_KEY=wrong\n")
+            with mock.patch.dict(os.environ):
+                os.environ.pop("T_OPN_KEY", None)
+                rc, out, err = self.run_main(cfg, "--check", "--env-file", env)
+        self.assertEqual(rc, 1, out + err)
+        self.assertIn("wrong key or secret", out)
+        self.assertEqual(FakeAlerts.got, [])
+
+
+class Answers:
+    """Feeds scripted answers to input() and getpass(); then end of input (EOFError)."""
+
+    def __init__(self, *answers):
+        self.answers = list(answers)
+        self.prompts = []
+
+    def __call__(self, prompt=""):
+        self.prompts.append(prompt)
+        if not self.answers:
+            raise EOFError
+        return self.answers.pop(0)
+
+
+class Setup(FakeServers):
+    def setUp(self):
+        super().setUp()
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.config = os.path.join(self.dir.name, "config.toml")
+        self.env = os.path.join(self.dir.name, "sync.env")
+        patcher = mock.patch.dict(os.environ, {"UNIFISYNC_ON_OPNSENSE": "0"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.clear_env()
+
+    def clear_env(self):
+        for name in s.ENV_NAMES:
+            os.environ.pop(name, None)
+
+    def setup(self, *answers):
+        feed = Answers(*answers)
+        out = io.StringIO()
+        with mock.patch("builtins.input", feed), mock.patch("getpass.getpass", feed), \
+                redirect_stdout(out), redirect_stderr(out):
+            rc = s.main(["--setup", "-c", self.config, "--env-file", self.env])
+        return rc, out.getvalue(), feed
+
+    def happy(self):
+        return (self.o_url_answer(), "k", "s",                  # OPNsense address, key, secret
+                self.u_url, "key",                              # UniFi address, API key (one site: no question)
+                "", "", "y",                                    # vlans, names, aliases
+                "",                                             # cards: the [LAN] one
+                self.a_url + "/topic", "")                      # ntfy, healthchecks
+
+    def o_url_answer(self):
+        return self.cfg["opnsense"]["url"]
+
+    def test_happy_path(self):
+        rc, out, feed = self.setup(*self.happy())
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(os.stat(self.config).st_mode & 0o777, 0o644)
+        self.assertEqual(os.stat(self.env).st_mode & 0o777, 0o600)
+        with open(self.env) as f:
+            env = f.read()
+        self.assertTrue(env.startswith("SYNC_ARGS=\n"), env)
+        self.assertEqual(s.read_env_file(self.env), {"SYNC_ARGS": "", "OPN_KEY": "k", "OPN_SECRET": "s",
+                                                      "UNIFI_API_KEY": "key", "NTFY_URL": self.a_url + "/topic"})
+        with open(self.config, "rb") as f:
+            cfg = tomllib.load(f)
+        self.assertEqual(cfg["opnsense"], {"url": self.cfg["opnsense"]["url"], "key": "env:OPN_KEY",
+                                           "secret": "env:OPN_SECRET", "verify_tls": False})
+        self.assertEqual(cfg["unifi"]["api_key"], "env:UNIFI_API_KEY")
+        self.assertEqual(cfg["unifi"]["site"], "default")
+        self.assertNotIn("username", cfg["unifi"])
+        self.assertEqual(cfg["vlans"]["parents"], ["vtnet1"])
+        self.assertTrue(cfg["aliases"]["enabled"])
+        self.assertEqual(cfg["alerts"], {"ntfy_url": "env:NTFY_URL"})
+        self.assertIn("Cards carrying the VLANs (e.g. 1,2) [2]: ", feed.prompts)
+        self.assertIn("UniFi site: Default (default).", out)
+        self.assertIn("ok    OPNsense: can edit aliases", out)
+        self.assertIn("Dry run. Re-run with --apply", out)
+        self.assertEqual(FakeAlerts.got, [])
+        self.assertEqual(len(FakeUniFi.state["onets"]), 2)                 # nothing changed
+        # The script then runs with what was written.
+        out2, err2 = io.StringIO(), io.StringIO()
+        self.clear_env()
+        with redirect_stdout(out2), redirect_stderr(err2):
+            rc = s.main(["-c", self.config, "--env-file", self.env])
+        self.assertEqual(rc, 0, out2.getvalue() + err2.getvalue())
+
+    def test_wrong_key_asked_again(self):
+        answers = list(self.happy())
+        answers[1:1] = ["bad", "bad"]
+        rc, out, _ = self.setup(*answers)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Key or secret refused; try again.", out)
+        self.assertEqual(s.read_env_file(self.env)["OPN_KEY"], "k")
+
+    def test_wrong_key_three_times_writes_nothing(self):
+        rc, out, _ = self.setup(self.o_url_answer(), "a", "a", "b", "b", "c", "c")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("refused 3 times. Nothing written.", out)
+        self.assertEqual(os.listdir(self.dir.name), [])
+
+    def test_existing_files_kept_as_bak(self):
+        for path in (self.config, self.config + ".bak", self.env):
+            with open(path, "w") as f:
+                f.write("old " + os.path.basename(path))
+        rc, out, _ = self.setup("y", *self.happy())
+        self.assertEqual(rc, 0, out)
+        with open(self.config + ".bak.1") as f:
+            self.assertEqual(f.read(), "old config.toml")
+        with open(self.config + ".bak") as f:
+            self.assertEqual(f.read(), "old config.toml.bak")
+        with open(self.env + ".bak") as f:
+            self.assertEqual(f.read(), "old sync.env")
+        self.assertIn("SYNC_ARGS", s.read_env_file(self.env))
+
+    def test_existing_files_not_replaced(self):
+        with open(self.config, "w") as f:
+            f.write("old")
+        rc, out, _ = self.setup("n")
+        self.assertEqual(rc, 1)
+        self.assertIn("Kept the files as they are. Nothing written.", out)
+        self.assertEqual(sorted(os.listdir(self.dir.name)), ["config.toml"])
+        with open(self.config) as f:
+            self.assertEqual(f.read(), "old")
+
+    def test_end_of_input_writes_nothing(self):
+        rc, out, _ = self.setup(self.o_url_answer(), "k", "s", self.u_url)
+        self.assertEqual(rc, 130)
+        self.assertIn("Setup stopped; nothing written.", out)
+        self.assertEqual(os.listdir(self.dir.name), [])
+
+    def test_on_opnsense_default_address(self):
+        os.environ["UNIFISYNC_ON_OPNSENSE"] = "1"
+        rc, _, feed = self.setup()
+        self.assertEqual(rc, 130)
+        self.assertEqual(feed.prompts[0], "OPNsense address [https://127.0.0.1]: ")
+        os.environ["UNIFISYNC_ON_OPNSENSE"] = "0"
+        rc, _, feed = self.setup()
+        self.assertEqual(feed.prompts[0], "OPNsense address: ")
+
+    def test_key_refused_for_client_names_asks_local_admin(self):
+        FakeUniFi.key_on_classic = False
+        answers = list(self.happy())
+        answers[8:8] = ["u", "p"]                           # after the jobs: username, password
+        rc, out, _ = self.setup(*answers)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("UniFi: the API key can't read client names; a local-only admin is needed.", out)
+        with open(self.config, "rb") as f:
+            cfg = tomllib.load(f)
+        self.assertEqual((cfg["unifi"]["api_key"], cfg["unifi"]["username"], cfg["unifi"]["password"]),
+                         ("env:UNIFI_API_KEY", "env:UNIFI_USER", "env:UNIFI_PASS"))
+        self.assertEqual(s.read_env_file(self.env)["UNIFI_USER"], "u")
+        self.assertIn("signed in with username/password", out)
+
+    def test_dry_run_safety_stop_fails_the_setup(self):
+        with mock.patch.object(s, "run", return_value=2):
+            rc, out, _ = self.setup(*self.happy())
+        self.assertEqual(rc, 1, out)
+        self.assertIn("The dry run stopped (see above); the runs are not started.", out)
+
+    def test_local_admin_login(self):
+        answers = list(self.happy())
+        answers[4:5] = ["", "u", "p"]                       # no API key: username, password
+        rc, out, _ = self.setup(*answers)
+        self.assertEqual(rc, 0, out)
+        with open(self.config, "rb") as f:
+            cfg = tomllib.load(f)
+        self.assertEqual((cfg["unifi"]["api_key"], cfg["unifi"]["username"], cfg["unifi"]["password"]),
+                         ("", "env:UNIFI_USER", "env:UNIFI_PASS"))
+        self.assertEqual(s.read_env_file(self.env)["UNIFI_PASS"], "p")
+        self.assertIn("signed in with username/password", out)
+
+
+class ConfigText(FakeServers):
+    answers: ClassVar[dict] = {"site": "default", "api_key": True, "login": False, "vlans": True, "names": True,
+                               "aliases": True, "parents": ["vtnet1"], "ntfy": False, "hc": True}
+
+    def text(self):
+        return s.config_text(dict(self.answers, opn_url=self.cfg["opnsense"]["url"], unifi_url=self.u_url))
+
+    def test_has_every_key_of_the_example(self):
+        def keys(d, prefix=""):
+            out = set()
+            for k, v in d.items():
+                out.add(prefix + k)
+                if isinstance(v, dict):
+                    out |= keys(v, prefix + k + ".")
+            return out
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.example.toml"), "rb") as f:
+            example = tomllib.load(f)
+        self.assertEqual(keys(example) - keys(tomllib.loads(self.text())), set())
+
+    def test_runs_against_the_fakes(self):
+        cfg = tomllib.loads(self.text())
+        self.assertEqual(cfg["alerts"], {"healthchecks_url": "env:HC_URL"})
+        with mock.patch.dict(os.environ, {"OPN_KEY": "k", "OPN_SECRET": "s", "UNIFI_API_KEY": "key"}), \
+                redirect_stdout(io.StringIO()) as out:
+            rc = s.run(cfg, list(s.JOBS), False, False)
+        self.assertEqual(rc, 0, out.getvalue())
+        self.assertIn("Dry run", out.getvalue())
 
 
 if __name__ == "__main__":
