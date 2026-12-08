@@ -185,8 +185,9 @@ class Http:
                 raw = resp.read()
                 status, resp_headers = resp.status, {k.lower(): v for k, v in resp.headers.items()}
         except urllib.error.HTTPError as err:
-            raw = err.read()
-            status, resp_headers = err.code, {k.lower(): v for k, v in err.headers.items()}
+            with err:                                   # an error is a response: read, then close
+                raw = err.read()
+                status, resp_headers = err.code, {k.lower(): v for k, v in err.headers.items()}
         except (urllib.error.URLError, OSError) as err:
             raise ApiError(f"{method} {self.base}{path}: cannot connect: {err}") from err
         try:
@@ -270,6 +271,9 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+SELF_HOSTED_MARK = re.compile(rb"<base\s+href=[\"']/manage/[\"']", re.IGNORECASE)
+
+
 class UniFiClassic:
     """The UniFi Network 'classic' API (the one the web page uses; undocumented).
 
@@ -304,7 +308,9 @@ class UniFiClassic:
         no_redirect = urllib.request.build_opener(*handlers)
         try:
             with no_redirect.open(urllib.request.Request(self.http.base + "/"), timeout=10) as r:
-                return r.status == 200
+                # While it starts, the self-hosted app answers every path with a status page
+                # (200) under /manage/; UniFi OS's page has no such marker (as aiounifi checks).
+                return r.status == 200 and not SELF_HOSTED_MARK.search(r.read(65536))
         except urllib.error.HTTPError as err:
             err.close()
             return False
@@ -826,6 +832,9 @@ def _post(url: str, text: str, headers: dict[str, str]) -> None:
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:
             resp.read()
+    except urllib.error.HTTPError as err:
+        err.close()
+        print(f"warning: alert to {urllib.parse.urlsplit(url).netloc} failed: {err}", file=sys.stderr)
     except (urllib.error.URLError, OSError) as err:
         print(f"warning: alert to {urllib.parse.urlsplit(url).netloc} failed: {err}", file=sys.stderr)
 
@@ -1428,6 +1437,16 @@ def load_config(path: str) -> dict:
         return tomllib.load(f)
 
 
+def check_config(cfg: dict) -> None:
+    """The sections and keys every run needs, named when missing (not a bare KeyError)."""
+    for section, keys in (("opnsense", ("url", "key", "secret")), ("unifi", ("url",))):
+        if not isinstance(cfg.get(section), dict):
+            raise ConfigError(f"config has no [{section}] section")
+        missing = [k for k in keys if not cfg[section].get(k)]
+        if missing:
+            raise ConfigError(f"config: [{section}] has no {', '.join(missing)}")
+
+
 def check_jobs(jobs: list[str]) -> None:
     unknown = [j for j in jobs if j not in JOBS]
     if unknown:
@@ -1570,6 +1589,13 @@ def main(argv: list[str] | None = None) -> int:
         cfg = load_config(args.config)
     except (OSError, tomllib.TOMLDecodeError) as err:
         print(f"error: cannot read config {args.config}: {err}", file=sys.stderr)
+        return 1
+    try:
+        check_config(cfg)
+    except ConfigError as err:
+        print(f"error: {err}", file=sys.stderr)
+        if not args.check:                              # --check never alerts
+            send_alerts(cfg, False, f"error: {err}")
         return 1
     if args.check:
         try:
