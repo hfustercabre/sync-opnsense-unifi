@@ -53,10 +53,64 @@ only after reading the list of changes.
 In `[alerts]`: `ntfy_url` gets a message when a run fails or stops; `healthchecks_url` gets a
 ping after every run (`…/fail` when it failed), so a run that stops happening is noticed too.
 
-## Schedule
+## Where to run it
 
-Every 10 minutes is plenty. Where it runs every day is still open (Unraid User Scripts with the
-official Python image, or a timer inside the UniFi OS Server VM).
+Every 10 minutes is plenty. Three ready setups are in [`deploy/`](deploy/); each runs the same
+script with the same `config.toml` and the same secrets file, [`sync.env`](deploy/sync.env.example)
+(one `KEY=value` per line, readable by root only). `SYNC_ARGS=` empty means dry runs; set
+`SYNC_ARGS=--apply` once the logged plan looks right. Wherever it runs, it must reach the
+OPNsense and UniFi addresses in `config.toml` (routing, firewall rules, name resolution).
+
+| | Easiest when | Downside |
+|---|---|---|
+| [LXC](#lxc-systemd-timer) | a Proxmox VE host runs OPNsense and UniFi | one more small system to update |
+| [Docker](#docker) | a Docker host (e.g. Unraid) is always on | further from the network it syncs; a stopped loop is only noticed through healthchecks.io |
+| [OPNsense](#opnsense-cron-job) | no other always-on machine | not a supported OPNsense setup: a firmware upgrade can change its Python or remove the added files; puts UniFi secrets on the firewall |
+
+### LXC (systemd timer)
+
+A Debian container (Python 3 included). As root inside it:
+
+1. `useradd --system --no-create-home unifisync`
+2. Copy `unifi_opnsense_sync.py` to `/opt/unifi-opnsense-sync/`, and `config.toml` plus
+   `sync.env` to `/etc/unifi-opnsense-sync/`; then `chmod 600 /etc/unifi-opnsense-sync/sync.env`.
+3. Copy [`deploy/lxc/`](deploy/lxc/)'s two files to `/etc/systemd/system/`, then
+   `systemctl daemon-reload && systemctl enable --now unifi-opnsense-sync.timer`.
+4. Read the runs: `journalctl -u unifi-opnsense-sync`. Run one now:
+   `systemctl start unifi-opnsense-sync`.
+
+### Docker
+
+The official `python:3.13-slim` image, nothing to build; the container runs the sync, waits
+`SYNC_INTERVAL` seconds (default 600) and repeats.
+
+1. Put [`deploy/docker/compose.yaml`](deploy/docker/compose.yaml), `unifi_opnsense_sync.py`,
+   `config.toml` and `sync.env` in one folder (on Unraid, for example
+   `/mnt/user/appdata/unifi-opnsense-sync/`). The script and `config.toml` must be readable by
+   everyone (the container runs as `nobody`).
+2. `docker compose up -d` in that folder (on Unraid: the Docker Compose Manager plugin).
+3. Read the runs: `docker compose logs -f`. After changing `sync.env`:
+   `docker compose up -d --force-recreate`.
+
+### OPNsense (cron job)
+
+OPNsense's own Python runs the script from a cron job, through a custom configd action. As root
+on OPNsense (Diagnostics → Command Prompt, or SSH):
+
+1. Check `/usr/local/bin/python3 --version` says 3.11 or newer.
+2. Copy `unifi_opnsense_sync.py`, `config.toml`, `sync.env` and
+   [`deploy/opnsense/run.sh`](deploy/opnsense/run.sh) to `/usr/local/etc/unifi-opnsense-sync/`;
+   then `chmod 600 sync.env` and `chmod 755 run.sh` there. In `config.toml`, OPNsense's own
+   address can be `https://127.0.0.1`.
+3. Copy [`deploy/opnsense/actions_unifisync.conf`](deploy/opnsense/actions_unifisync.conf) to
+   `/usr/local/opnsense/service/conf/actions.d/`, then `service configd restart`.
+4. Try it: `configctl unifisync run`, then read System → Log Files → General (filter
+   `unifi-opnsense-sync`).
+5. System → Settings → Cron → **+**: minutes `*/10`, command "Sync OPNsense and UniFi".
+
+After a firmware upgrade, check step 1 and that the files from steps 2 and 3 are still there:
+the cron job itself is kept in OPNsense's configuration, the files are not. Not yet tried on a
+real OPNsense: that the action shows in the cron list comes from its `description` line.
 
 ## Tests
 

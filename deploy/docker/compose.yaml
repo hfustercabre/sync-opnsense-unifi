@@ -1,0 +1,22 @@
+# unifi-opnsense-sync in Docker: the official Python image as it is, no image to build.
+# The container runs the sync, waits SYNC_INTERVAL seconds (default 600), and repeats.
+# Install: see "Where to run it > Docker" in README.md.
+services:
+  unifi-opnsense-sync:
+    image: python:3.13-slim
+    restart: unless-stopped
+    env_file: ./sync.env
+    environment:
+      PYTHONUNBUFFERED: "1"
+    volumes:
+      - ./unifi_opnsense_sync.py:/app/unifi_opnsense_sync.py:ro
+      - ./config.toml:/app/config.toml:ro
+    # $$ keeps the variables for the container's shell instead of Compose.
+    command:
+      - sh
+      - -c
+      - while :; do python /app/unifi_opnsense_sync.py -c /app/config.toml $$SYNC_ARGS; sleep $${SYNC_INTERVAL:-600}; done
+    user: "65534:65534"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
