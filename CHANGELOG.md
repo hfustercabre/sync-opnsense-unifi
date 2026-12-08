@@ -5,6 +5,8 @@ versions: [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-08
+
 First release. Tested against fake servers only, not yet against a real OPNsense or UniFi.
 
 ### Added
@@ -22,4 +24,5 @@ First release. Tested against fake servers only, not yet against a real OPNsense
 - `install.sh`: installs a release, checked against `SHA256SUMS`, as an LXC systemd timer, a
   Docker Compose service, or an OPNsense cron job.
 
-[Unreleased]: https://github.com/hfustercabre/sync-opnsense-unifi/commits/main
+[Unreleased]: https://github.com/hfustercabre/sync-opnsense-unifi/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/hfustercabre/sync-opnsense-unifi/releases/tag/v0.1.0
