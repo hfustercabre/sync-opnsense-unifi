@@ -1,6 +1,6 @@
 # unifi-opnsense-sync in Docker: the official Python image as it is, no image to build.
 # The container runs the sync, waits SYNC_INTERVAL seconds (default 600), and repeats.
-# Install: see "Where to run it > Docker" in README.md.
+# Install: see "Where to run it > Install" in README.md.
 services:
   unifi-opnsense-sync:
     image: python:3.15-slim

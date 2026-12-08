@@ -43,11 +43,13 @@ import argparse
 import base64
 import contextlib
 import getpass
+import http.client
 import http.cookiejar
 import io
 import json
 import os
 import re
+import socket
 import ssl
 import sys
 import tomllib
@@ -62,6 +64,23 @@ HOST_MARK = "unifi-sync:"          # dnsmasq host descr = "unifi-sync:<mac>" (un
 ALIAS_MARK = "managed by unifi-sync"
 SKIP_TAG = "#nounifi"              # in an OPNsense Hosts description: don't copy this name to UniFi
 TAG_RE = re.compile(r"#([A-Za-z0-9_]+)")
+# OPNsense's alias names (core, Firewall/FieldTypes/AliasNameField.php): a letter or one
+# underscore first, then letters, digits and underscores, at most 31 characters.
+ALIAS_NAME_RE = re.compile(r"[a-zA-Z]|([_a-zA-Z][a-zA-Z0-9]|[a-zA-Z][_a-zA-Z0-9])[_a-zA-Z0-9]{0,29}")
+# pf keywords OPNsense reserves (AliasNameField.php $reservedWords, those an alias name can
+# match); it also refuses service and protocol names (getservbyname, getprotobyname).
+PF_RESERVED = frozenset({
+    "all", "altq", "anchor", "antispoof", "any", "bandwidth", "binat", "bitmask", "block", "buckets", "cbq",
+    "code", "codelq", "debug", "dnpipe", "dnqueue", "drop", "ether", "fairq", "fastroute", "file",
+    "fingerprints", "flags", "floating", "flush", "for", "fragment", "from", "global", "group", "hfsc",
+    "hogs", "hostid", "in", "include", "inet", "inet6", "interval", "keep", "keepcounters", "l3", "label",
+    "limit", "linkshare", "load", "log", "loginterface", "match", "matches", "max", "modulate", "nat", "no",
+    "on", "optimization", "os", "out", "overload", "pass", "pflow", "port", "prio", "priority", "priq",
+    "probability", "proto", "qlimit", "queue", "quick", "random", "rdr", "realtime", "reassemble", "return",
+    "ridentifier", "route", "rtable", "rule", "scrub", "set", "skip", "sloppy", "state", "syncookies",
+    "synproxy", "table", "tag", "tagged", "target", "tbrsize", "timeout", "to", "tos", "ttl", "upperlimit",
+    "user",
+})
 DIRECTIONS = ("opnsense_to_unifi", "unifi_to_opnsense")
 JOBS = ("vlans", "names", "aliases")
 DEFAULT_JOBS = ",".join(JOBS)
@@ -146,6 +165,14 @@ class ConfigError(RuntimeError):
     pass
 
 
+class Redirected(ApiError):
+    """The server answered a redirect, which Http does not follow."""
+
+    def __init__(self, msg: str, status: int, location: str):
+        super().__init__(msg, status)
+        self.location = location
+
+
 # --------------------------------------------------------------------------- HTTP
 
 class Http:
@@ -167,7 +194,8 @@ class Http:
         handlers: list[Any] = [urllib.request.HTTPCookieProcessor(self.cookies)]
         if ctx is not None:
             handlers.append(urllib.request.HTTPSHandler(context=ctx))
-        self.opener = urllib.request.build_opener(*handlers)
+        # A redirect is not followed: urllib would send the key headers to wherever it points.
+        self.opener = urllib.request.build_opener(_NoRedirect(), *handlers)
         self.headers: dict[str, str] = {"Accept": "application/json"}
 
     def request(self, method: str, path: str, body: Any = None,
@@ -179,8 +207,8 @@ class Http:
         if body is not None:
             data = json.dumps(body).encode()
             hdrs["Content-Type"] = "application/json"
-        req = urllib.request.Request(self.base + path, data=data, method=method, headers=hdrs)
         try:
+            req = urllib.request.Request(self.base + path, data=data, method=method, headers=hdrs)
             with self.opener.open(req, timeout=self.timeout) as resp:
                 raw = resp.read()
                 status, resp_headers = resp.status, {k.lower(): v for k, v in resp.headers.items()}
@@ -188,11 +216,16 @@ class Http:
             with err:                                   # an error is a response: read, then close
                 raw = err.read()
                 status, resp_headers = err.code, {k.lower(): v for k, v in err.headers.items()}
-        except (urllib.error.URLError, OSError) as err:
+        except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as err:
+            # ValueError: a URL urllib can't use; HTTPException: a bad port, a cut-off answer.
             raise ApiError(f"{method} {self.base}{path}: cannot connect: {err}") from err
+        if 300 <= status < 400:
+            raise Redirected(f"{method} {self.base}{path}: HTTP {status}, redirect to "
+                             f"{resp_headers.get('location')} not followed: use the final address as url", status,
+                             resp_headers.get("location") or "")
         try:
             parsed = json.loads(raw) if raw else None
-        except json.JSONDecodeError:
+        except ValueError:                              # not JSON, or not UTF-8
             parsed = raw.decode(errors="replace")
         return status, resp_headers, parsed
 
@@ -245,8 +278,25 @@ class OPNsense:
     def del_host(self, uuid: str) -> None:
         self._call("POST", f"dnsmasq/settings/del_host/{uuid}", {})
 
+    def _reconfigure(self, path: str, messages_warn: bool = False) -> None:
+        # Both answer {"status": "ok"}. Dnsmasq's, for a service that fails to start or reload:
+        # HTTP 200 {"status": "failed", "status_msg": ...} (core, Base/ApiMutableServiceControllerBase.php
+        # reconfigureAction). The aliases' throws a UserException, {"errorMessage": ...}, when
+        # "filter refresh_aliases" reports messages (Firewall/Api/AliasController.php reconfigureAction).
+        status, _, data = self.http.request("POST", "/api/" + path, {})
+        if messages_warn and isinstance(data, dict) and data.get("errorMessage") and data.get("errorTitle"):
+            # A UserException (only it has a title, api.php error_output): messages about any alias,
+            # also ones made by hand; the changes are already saved. A PHP error is a failed reload.
+            print(f"warning: OPNsense alias reload: {data['errorMessage']}", file=sys.stderr)
+            return
+        if status >= 400:
+            raise ApiError(f"OPNsense POST {path}: HTTP {status}: {data}", status)
+        if not isinstance(data, dict) or str(data.get("status", "")).lower() != "ok":
+            msg = data.get("status_msg") if isinstance(data, dict) else None
+            raise ApiError(f"OPNsense POST {path} failed: {msg or str(data)[:200]}")
+
     def apply_dnsmasq(self) -> None:
-        self._call("POST", "dnsmasq/service/reconfigure", {})
+        self._reconfigure("dnsmasq/service/reconfigure")
 
     # Firewall aliases (Firewall > Aliases)
     def aliases(self) -> list[dict[str, Any]]:
@@ -259,7 +309,7 @@ class OPNsense:
         self._call("POST", f"firewall/alias/set_item/{uuid}", {"alias": alias})
 
     def apply_aliases(self) -> None:
-        self._call("POST", "firewall/alias/reconfigure", {})
+        self._reconfigure("firewall/alias/reconfigure", messages_warn=True)
 
 
 # --------------------------------------------------------------------------- UniFi
@@ -314,7 +364,7 @@ class UniFiClassic:
         except urllib.error.HTTPError as err:
             err.close()
             return False
-        except (urllib.error.URLError, OSError) as err:
+        except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as err:
             raise ApiError(f"UniFi {self.http.base}: cannot connect: {err}") from err
 
     def can_login(self) -> bool:
@@ -519,10 +569,19 @@ def plan_vlans(opn_vlans: list[dict], unifi_nets: list[dict], cfg: dict,
             by_tag[net["vlan"]] = net
     taken: dict[str, str] = {n.get("name", "").lower(): n.get("id", "") for n in unifi_nets}
 
-    wanted_tags = set()
+    cards: dict[int, set[str]] = {}
+    for v in opn_vlans:
+        tag = int(v.get("tag") or 0)
+        if tag and tag not in exclude and (not parents or v.get("if") in parents):
+            cards.setdefault(tag, set()).add(str(v.get("if") or ""))
+    # One tag on two cards would be two UniFi networks with one VLAN number: neither is synced.
+    shared = {t for t, c in cards.items() if len(c) > 1}
+    for tag in sorted(shared):
+        plan.notes.append(f"VLAN {tag} is on two cards ({', '.join(sorted(cards[tag]))}); skipped")
+    wanted_tags = set(shared)        # no "no matching OPNsense VLAN" note for them
     for v in sorted(opn_vlans, key=lambda r: int(r.get("tag") or 0)):
         tag = int(v.get("tag") or 0)
-        if not tag or tag in exclude or (parents and v.get("if") not in parents):
+        if not tag or tag in exclude or (parents and v.get("if") not in parents) or tag in shared:
             continue
         wanted_tags.add(tag)
         name = (v.get("descr") or "").strip() or f"VLAN{tag}"
@@ -719,6 +778,22 @@ def plan_names_to_opnsense(clients: list[dict], leases: list[dict], hosts: list[
 plan_names = plan_names_to_opnsense
 
 
+def alias_name_reserved(name: str) -> bool:
+    """A pf keyword, or a service or protocol name (this machine's list, close to OPNsense's)."""
+    if name in PF_RESERVED:
+        return True
+    try:
+        socket.getservbyname(name)
+        return True
+    except OSError:
+        pass
+    try:
+        socket.getprotobyname(name)
+        return True
+    except OSError:
+        return False
+
+
 def plan_aliases(clients: list[dict], aliases: list[dict], cfg: dict) -> Plan:
     plan = Plan()
     prefix = cfg.get("prefix", "unifi_")
@@ -732,16 +807,26 @@ def plan_aliases(clients: list[dict], aliases: list[dict], cfg: dict) -> Plan:
                 members.setdefault(t, set()).add(mac)
 
     by_name = {a.get("name", ""): a for a in aliases}
-    desired_names = set()
+    desired_names: dict[str, str] = {}
     for tag, macs in sorted(members.items()):
-        name = (prefix + tag)[:32]
-        desired_names.add(name)
+        name = (prefix + tag)[:31]
+        if not ALIAS_NAME_RE.fullmatch(name):
+            plan.notes.append(f"#{tag}: '{name}' is not a name OPNsense accepts for an alias; skipped")
+            continue
+        if alias_name_reserved(name):
+            plan.notes.append(f"#{tag}: '{name}' is a name OPNsense reserves; skipped")
+            continue
+        if name in desired_names:
+            plan.notes.append(f"#{tag}: alias name {name} is already used by #{desired_names[name]}; skipped")
+            continue
+        desired_names[name] = tag
         content = sorted(macs)
-        payload = {"enabled": "1", "name": name, "type": "mac", "content": "\n".join(content),
-                   "description": ALIAS_MARK}
+        # No "enabled" in an update: an alias the user switched off stays off.
+        payload = {"name": name, "type": "mac", "content": "\n".join(content), "description": ALIAS_MARK}
         have = by_name.get(name)
         if have is None:
-            plan.actions.append(Action("aliases", "create", f"OPNsense: create MAC alias {name} ({len(content)} devices)", payload))
+            plan.actions.append(Action("aliases", "create", f"OPNsense: create MAC alias {name} ({len(content)} devices)",
+                                       dict(payload, enabled="1")))
         elif have.get("description") != ALIAS_MARK:
             plan.notes.append(f"Alias {name} exists but was not made by this script; left alone")
         elif sorted(norm_mac(m) for m in split_multi(have.get("content"))) != content:
@@ -751,7 +836,7 @@ def plan_aliases(clients: list[dict], aliases: list[dict], cfg: dict) -> Plan:
     # Keep stale managed aliases (rules may reference them) but empty them.
     for a in aliases:
         if a.get("description") == ALIAS_MARK and a.get("name") not in desired_names and split_multi(a.get("content")):
-            payload = {"enabled": "1", "name": a["name"], "type": "mac", "content": "", "description": ALIAS_MARK}
+            payload = {"name": a["name"], "type": "mac", "content": "", "description": ALIAS_MARK}
             plan.actions.append(Action("aliases", "update", f"OPNsense: empty MAC alias {a['name']} (tag no longer used)",
                                        payload, ref=a.get("uuid")))
     return plan
@@ -768,6 +853,7 @@ def _ref(a: Action) -> str:
 
 def apply(plan: Plan, opn: OPNsense, classic: UniFiClassic, nets_api: Any, direction: str) -> None:
     touched = set()
+    first: BaseException | None = None
     try:
         for a in plan.actions:
             print(f"  applying: {a.summary}")
@@ -782,28 +868,41 @@ def apply(plan: Plan, opn: OPNsense, classic: UniFiClassic, nets_api: Any, direc
                 elif a.op == "update":
                     classic.set_client_name(_ref(a), a.payload["name"])
             elif a.job == "names":
+                ref = _ref(a) if a.op != "create" else ""
+                touched.add("dnsmasq")       # before the write: OPNsense may save it and the answer be lost
                 if a.op == "create":
                     opn.add_host(a.payload)
                 elif a.op == "update":
-                    opn.set_host(_ref(a), a.payload)
+                    opn.set_host(ref, a.payload)
                 elif a.op == "delete":
-                    opn.del_host(_ref(a))
-                touched.add("dnsmasq")
+                    opn.del_host(ref)
             elif a.job == "aliases":
+                ref = _ref(a) if a.op != "create" else ""
+                touched.add("aliases")
                 if a.op == "create":
                     opn.add_alias(a.payload)
                 else:
-                    opn.set_alias(_ref(a), a.payload)
-                touched.add("aliases")
+                    opn.set_alias(ref, a.payload)
+    except BaseException as exc:
+        first = exc
+        raise
     finally:
         # Also when a later change failed: OPNsense has already saved the earlier ones, and
         # the next run sees nothing left to do for them, so it would never make them live.
-        if "dnsmasq" in touched:
-            opn.apply_dnsmasq()
-            print("  applied Dnsmasq changes")
-        if "aliases" in touched:
-            opn.apply_aliases()
-            print("  reloaded firewall aliases")
+        errors = []
+        for job, reload, done in (("dnsmasq", opn.apply_dnsmasq, "applied Dnsmasq changes"),
+                                  ("aliases", opn.apply_aliases, "reloaded firewall aliases")):
+            if job in touched:
+                try:
+                    reload()
+                    print(f"  {done}")
+                except ApiError as reload_err:
+                    errors.append(str(reload_err))
+        if errors and (first is None or isinstance(first, ApiError)):
+            # One error that names the failed change too, not only the reload after it.
+            raise ApiError("; then ".join(([str(first)] if first is not None else []) + errors)) from first
+        for e in errors:                 # Ctrl-C or a bug: it goes on; the reload errors are printed
+            print(f"error: {e}", file=sys.stderr)
 
 
 # --------------------------------------------------------------------------- alerts
@@ -828,14 +927,15 @@ def send_alerts(cfg: dict, ok: bool, message: str) -> None:
 
 
 def _post(url: str, text: str, headers: dict[str, str]) -> None:
-    req = urllib.request.Request(url, data=text.encode(), method="POST", headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        req = urllib.request.Request(url, data=text.encode(), method="POST", headers=headers)
+        # Not followed: urllib would send the token to wherever the redirect points.
+        with urllib.request.build_opener(_NoRedirect()).open(req, timeout=10) as resp:
             resp.read()
     except urllib.error.HTTPError as err:
         err.close()
         print(f"warning: alert to {urllib.parse.urlsplit(url).netloc} failed: {err}", file=sys.stderr)
-    except (urllib.error.URLError, OSError) as err:
+    except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as err:
         print(f"warning: alert to {urllib.parse.urlsplit(url).netloc} failed: {err}", file=sys.stderr)
 
 
@@ -847,8 +947,8 @@ ENV_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 def read_env_file(path: str) -> dict[str, str]:
     """sync.env: KEY=value lines, '#' comments and blank lines skipped; value may be empty.
     One pair of matching quotes around a value is removed, as systemd and Compose do. Refused, so
-    that a check fails where the real runs would: a byte-order mark (sh fails on it) and 'export'
-    (systemd ignores the line)."""
+    that a check fails where the real runs would: a byte-order mark (so the file reads the same
+    everywhere) and 'export' (systemd ignores the line)."""
     values: dict[str, str] = {}
     try:
         with open(path, encoding="utf-8") as f:
@@ -940,8 +1040,8 @@ def check_opnsense(cfg: dict, jobs: list[str], rep: Report) -> None:
     opn = OPNsense(o["url"], resolve_secret(o["key"]), resolve_secret(o["secret"]), o.get("verify_tls", True))
     try:
         first = opn_status(opn, "GET", OPN_PROBES[jobs[0]][0])
-    except ApiError:
-        rep.fail(f"OPNsense: cannot connect to {o['url']}", "check opnsense.url")
+    except ApiError as err:
+        rep.fail(f"OPNsense: {err}", "check opnsense.url")
         return
     if first == 401:
         rep.fail("OPNsense: wrong key or secret", "check OPN_KEY and OPN_SECRET")
@@ -989,8 +1089,12 @@ def check_unifi(cfg: dict, jobs: list[str], rep: Report) -> None:
         return
     try:
         Http(url, verify).request("GET", "/")
-    except ApiError:
-        rep.fail(f"UniFi: cannot connect to {url}", "check unifi.url")
+    except Redirected as err:                          # the self-hosted app sends / to /manage
+        if not urllib.parse.urlsplit(err.location).path.startswith("/manage"):
+            rep.fail(f"UniFi: {err}", "check unifi.url")
+            return
+    except ApiError as err:
+        rep.fail(f"UniFi: {err}", "check unifi.url")
         return
     if api_key:
         official = UniFiOfficial(url, api_key, site, verify)
@@ -1046,7 +1150,7 @@ def check_unifi_classic(cfg: dict, api_key: str | None, username: str | None, pa
 
 ENV_NAMES = ("OPN_KEY", "OPN_SECRET", "UNIFI_API_KEY", "UNIFI_USER", "UNIFI_PASS", "NTFY_URL", "NTFY_TOKEN",
              "HC_URL")
-ENV_BAD_RE = re.compile(r"[\s'\"\\$`;&|<>()]")      # breaks sync.env (sourced by sh on OPNsense)
+ENV_BAD_RE = re.compile(r"[\s'\"\\$`;&|<>()]")      # kept out of sync.env (README; systemd, Compose read ' " \ $)
 TRIES = 3
 
 
@@ -1061,6 +1165,16 @@ def on_opnsense() -> bool:
     return os.path.isdir("/usr/local/opnsense")
 
 
+def _text_ok(value: str) -> bool:
+    """False for text no UTF-8 file can hold (a C locale passes undecodable bytes on as surrogates)."""
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        print("Not valid text in this terminal. Type it again.")
+        return False
+    return True
+
+
 def _env_safe(value: str) -> bool:
     if ENV_BAD_RE.search(value) or value.startswith("~"):
         print("Not possible in sync.env: spaces, quotes or \\ $ ` ; & | < > ( ). Use another.")
@@ -1073,7 +1187,7 @@ def ask(prompt: str, default: str = "", blank_ok: bool = False, env: bool = Fals
     shown = f"{prompt} [{default}]: " if default else f"{prompt}: "
     while True:
         answer = input(shown).strip() or default
-        if (answer or blank_ok) and (not env or _env_safe(answer)):
+        if (answer or blank_ok) and _text_ok(answer) and (not env or _env_safe(answer)):
             return answer
 
 
@@ -1081,7 +1195,7 @@ def ask_secret(prompt: str, blank_ok: bool = False) -> str:
     """Hidden on a terminal; read as a line when the answers are piped in."""
     while True:
         answer = (getpass.getpass(f"{prompt}: ") if sys.stdin.isatty() else input(f"{prompt}: ")).strip()
-        if (answer or blank_ok) and _env_safe(answer):
+        if (answer or blank_ok) and _text_ok(answer) and _env_safe(answer):
             return answer
 
 
@@ -1133,8 +1247,8 @@ def setup_opnsense() -> tuple[str, str, str, OPNsense]:
         opn = OPNsense(url, key, secret, False)
         try:
             status = opn_status(opn, "GET", OPN_PROBES["vlans"][0])
-        except ApiError:
-            print(f"Cannot connect to {url}.")
+        except ApiError as err:
+            print(f"Cannot connect to {url}: {err}")
             url = ""
             continue
         if status == 401:
@@ -1161,12 +1275,16 @@ def setup_unifi() -> dict[str, str]:
             if not key:
                 user = ask("UniFi local admin username", env=True)
                 password = ask_secret("UniFi password")
+        if key and not key.isascii():                    # it goes in a header: a pasted "…" can't
+            print("An API key has only plain letters and digits; type it again.")
+            key = None
+            continue
         if key:
             official = UniFiOfficial(url, key, "default", False)
             try:
                 status, version = unifi_version(official)
-            except ApiError:
-                print(f"Cannot connect to {url}.")
+            except ApiError as err:
+                print(f"Cannot connect to {url}: {err}")
                 url = ""
                 continue
             if status in (401, 403):
@@ -1190,8 +1308,8 @@ def setup_unifi() -> dict[str, str]:
                 tries = _tried(tries, "Username or password")
                 key = None
                 continue
-            except ApiError:
-                print(f"Cannot connect to {url}.")
+            except ApiError as err:
+                print(f"Cannot connect to {url}: {err}")
                 url = ""
                 continue
             print("UniFi: signed in.")
@@ -1266,7 +1384,9 @@ def config_text(a: dict[str, Any]) -> str:
             return "true" if v else "false"
         if isinstance(v, list):
             return "[" + ", ".join(q(x) for x in v) + "]"
-        return json.dumps(v)          # a valid TOML basic string
+        # A TOML basic string: JSON escapes control characters as TOML does, but ensure_ascii's surrogate
+        # pairs and a raw U+007F aren't valid TOML.
+        return json.dumps(v, ensure_ascii=False).replace("\x7f", "\\u007f")
 
     def kv(key: str, value: Any, comment: str = "", on: bool = True) -> str:
         line = f"{'' if on else '# '}{key} = {q(value)}"
@@ -1277,7 +1397,7 @@ def config_text(a: dict[str, Any]) -> str:
         "# unifi-opnsense-sync config, written by --setup; config.example.toml explains every key.",
         '# Values written as "env:NAME" are read from environment variables: the secrets are in sync.env.',
         "",
-        "max_deletes = 10          # safety brake: stop if a run would delete more than this",
+        "max_deletes = 10          # safety brake: stop if a run would delete or empty more than this",
         ("max_changes = 50          # safety brake: stop if a run would make more changes than this "
          "(--force to allow)"),
         "",
@@ -1336,7 +1456,7 @@ def env_text(values: dict[str, str]) -> str:
     lines = ["SYNC_ARGS=",
              "# Above: empty = dry runs (the plan only); SYNC_ARGS=--apply once the plan looks right.",
              "# Secrets for unifi-opnsense-sync, written by --setup. Keep this file private (chmod 600):",
-             "# no quotes, no spaces around \"=\", no spaces inside a value.",
+             "# no quotes, no spaces around \"=\", no spaces inside a value (but between SYNC_ARGS options).",
              ""]
     lines += [f"{name}={values[name]}" if values.get(name) else f"# {name}=" for name in ENV_NAMES]
     return "\n".join(lines) + "\n"
@@ -1379,6 +1499,7 @@ def setup_ask(config_path: str, env_path: str) -> tuple[str, dict[str, str]]:
     parents = setup_parents(opn) if vlans else []
     ntfy = ask("ntfy topic address for failed runs (blank = none)", blank_ok=True, env=True)
     hc = ask("healthchecks.io ping address (blank = none)", blank_ok=True, env=True)
+    ntfy, hc = (with_scheme(u) if u else "" for u in (ntfy, hc))
     env = {"OPN_KEY": key, "OPN_SECRET": secret, "UNIFI_API_KEY": uni["api_key"] or "",
            "UNIFI_USER": uni["username"], "UNIFI_PASS": uni["password"], "NTFY_URL": ntfy, "HC_URL": hc}
     text = config_text({"opn_url": opn_url, "unifi_url": uni["url"], "site": uni["site"],
@@ -1400,6 +1521,14 @@ def setup(config_path: str, env_path: str) -> int:
         return 130
     except (SetupFailed, ApiError) as err:
         print(f"{err} Nothing written.")
+        return 1
+    except UnicodeEncodeError:              # printing a name from a server that isn't valid text
+        print("OPNsense or UniFi sent a name this terminal can't show. Nothing written.")
+        return 1
+    try:                                    # the same in a name only written, never printed
+        text.encode("utf-8"), env_text(env).encode("utf-8")
+    except UnicodeEncodeError:
+        print("OPNsense or UniFi sent a name that is not valid text. Nothing written.")
         return 1
     try:
         os.makedirs(os.path.dirname(env_path), exist_ok=True)
@@ -1509,8 +1638,11 @@ def run(cfg: dict, jobs: list[str], do_apply: bool, force: bool,
             return stop("UniFi returned no clients at all; refusing to continue. Check unifi.site.")
 
     if "vlans" in jobs:
-        total.add(plan_vlans(opn.vlans(), nets_api.networks(), cfg.get("vlans", {}),
-                             supports_guard=official is not None))
+        nets = nets_api.networks()
+        if not nets:
+            # A real site always has its default network: as with clients, a bad answer.
+            return stop("UniFi returned no networks at all; refusing to continue. Check unifi.site.")
+        total.add(plan_vlans(opn.vlans(), nets, cfg.get("vlans", {}), supports_guard=official is not None))
 
     if "names" in jobs and direction == "opnsense_to_unifi":
         hosts = opn.hosts()
@@ -1540,11 +1672,14 @@ def run(cfg: dict, jobs: list[str], do_apply: bool, force: bool,
     for a in total.actions:
         print(f"  - {a.summary}")
 
-    deletes = sum(1 for a in total.actions if a.op == "delete")
+    # Emptying a managed alias counts as a delete: its rules then match no device.
+    deletes = sum(1 for a in total.actions
+                  if a.op == "delete" or (a.job == "aliases" and a.op == "update" and not a.payload.get("content")))
     max_deletes = int(cfg.get("max_deletes", 10))
     max_changes = int(cfg.get("max_changes", 50))
     if deletes > max_deletes and not force:
-        return stop(f"Plan deletes {deletes} entries (limit {max_deletes}). Re-run with --force if that is intended.")
+        return stop(f"Plan deletes or empties {deletes} entries (limit {max_deletes}). Re-run with --force if "
+                    "that is intended.")
     if len(total.actions) > max_changes and not force:
         return stop(f"Plan makes {len(total.actions)} changes (limit {max_changes}). Check the list, then re-run "
                     "with --force if that is intended.")

@@ -1,5 +1,5 @@
 # One run of unifi-opnsense-sync; started by unifi-opnsense-sync.timer.
-# Install: see "Where to run it > LXC" in README.md.
+# Install: see "Where to run it > Install" in README.md.
 [Unit]
 Description=Sync OPNsense and UniFi (one run)
 Wants=network-online.target

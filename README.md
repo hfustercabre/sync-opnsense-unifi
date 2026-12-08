@@ -1,8 +1,8 @@
 # opnsense-unifi-sync
 
 One Python file, no extra packages (Python 3.11+), that keeps OPNsense and a UniFi Network
-server (UniFi OS Server or a console) in step. Homelab prototype: tested against fake servers
-only, not yet against a real OPNsense or UniFi.
+server (UniFi OS Server, a console, or a self-hosted Network Application) in step. Homelab
+prototype: tested against fake servers only, not yet against a real OPNsense or UniFi.
 
 | Job | Direction | What happens |
 |---|---|---|
@@ -28,11 +28,13 @@ Without an API key everything goes through the classic API with a username + pas
 ## Requirements
 
 - OPNsense with **Dnsmasq** as DHCP server (default since 25.7).
-- An OPNsense API key: System → Access → Users → a dedicated user (for example `synccab`) with
-  only the privileges it needs (Dnsmasq settings, VLAN interfaces, plus firewall aliases if that
-  job is on), then **API keys → +**.
+- An OPNsense API key: System → Access → Users → a dedicated user (for example `unifisync`) with
+  only the privileges it needs (**Services: Dnsmasq DNS/DHCP: Settings**, **Interfaces: VLAN**,
+  plus **Firewall: Alias: Edit** if the aliases job is on), then **API keys → +**.
 - A UniFi API key: UniFi Network → Settings → Control Plane → **Integrations** → Create API Key.
   Only if the key is refused for client names: a local-only admin (Site Admin, no two-step login).
+- Self-hosted Network Application (`https://<address>:8443`): no API key; a local admin
+  (username + password). DHCP Guarding is not available.
 
 ## Run
 
@@ -105,7 +107,7 @@ Notes:
   `configctl unifisync run` every 10 minutes. To stop it, remove `unifisync.inc` and run
   `configctl cron restart`.
 - `sync.env`: one `KEY=value` per line (no `export`), UTF-8 without a byte-order mark; values
-  can't hold spaces, quotes or `` \ $ ` ; & | < > ( ) ``.
+  can't hold spaces (but `SYNC_ARGS=--apply --only vlans` works), quotes or `` \ $ ` ; & | < > ( ) ``.
 
 The setup files are in [`deploy/`](deploy/) for installing by hand.
 
