@@ -56,7 +56,7 @@ class PlanVlans(unittest.TestCase):
     opn: ClassVar[list[dict]] = [
         {"if": "vtnet1", "tag": "10", "descr": "IoT"},
         {"if": "vtnet1", "tag": "20", "descr": "Guests"},
-        {"if": "vtnet0", "tag": "20", "descr": "Movistar Internet"},   # WAN VLAN, must be ignored
+        {"if": "vtnet0", "tag": "20", "descr": "ISP Internet"},        # WAN VLAN, must be ignored
         {"if": "vtnet1", "tag": "30", "descr": "Cameras"},
     ]
 
@@ -108,9 +108,28 @@ class PlanVlans(unittest.TestCase):
         self.assertTrue(any("not a Third-party Gateway" in n for n in p.notes))
 
     def test_name_collision(self):
-        unifi = official([{"id": "x", "name": "Cameras", "management": "GATEWAY", "vlanId": 5, "enabled": True}])
-        p = s.plan_vlans([self.opn[3]], unifi, {"parents": ["vtnet1"]})
+        nets = [{"id": "x", "name": "Cameras", "management": "GATEWAY", "vlanId": 5, "enabled": True}]
+        p = s.plan_vlans([self.opn[3]], official(nets), {"parents": ["vtnet1"]})
         self.assertEqual(p.actions[0].payload["name"], "Cameras (VLAN 30)")
+        # Second pass on the state the first one made: no rename onto the GATEWAY network's name.
+        for a in p.actions:
+            nets.append({"id": "new", "name": a.payload["name"], "management": "UNMANAGED",
+                         "vlanId": a.payload["vlan"], "enabled": True})
+        p = s.plan_vlans([self.opn[3]], official(nets), {"parents": ["vtnet1"]})
+        self.assertEqual(p.actions, [])
+        self.assertEqual(len([n for n in p.notes if "not renaming" in n]), 1, p.notes)
+
+    def test_tag_on_two_parents_is_skipped(self):
+        opn = [{"if": "igb0", "tag": "10", "descr": "ISP"},
+               {"if": "vtnet1", "tag": "10", "descr": "IoT"},
+               {"if": "vtnet1", "tag": "30", "descr": "Cameras"}]
+        unifi = official([{"id": "a", "name": "IoT", "management": "UNMANAGED", "vlanId": 10, "enabled": True}])
+        for parents in ([], ["igb0", "vtnet1"]):
+            with self.subTest(parents=parents):
+                p = s.plan_vlans(opn, unifi, {"parents": parents})
+                self.assertEqual([(a.op, a.payload["vlan"]) for a in p.actions], [("create", 30)])
+                self.assertTrue(any("VLAN 10" in n and "igb0" in n and "vtnet1" in n for n in p.notes), p.notes)
+                self.assertFalse(any("no matching" in n for n in p.notes), p.notes)
 
     def test_empty_parents_warns(self):
         p = s.plan_vlans(self.opn, [], {})
@@ -243,6 +262,28 @@ class PlanAliases(unittest.TestCase):
             ("update", "unifi_old", ""),
         })
         self.assertTrue(any("unifi_kids" in n for n in p.notes))
+        # Only a new alias is created enabled; an update keeps the user's choice.
+        self.assertEqual({a.payload["name"] for a in p.actions if "enabled" in a.payload}, {"unifi_iot"})
+
+    def test_alias_names_opnsense_accepts(self):
+        long_a, long_b = "x" * 26 + "_one", "x" * 26 + "_two"    # the same first 31 characters
+        clients = [{"mac": "aa:aa:aa:aa:aa:01", "note": f"#{long_a} #{long_b}"}]
+        p = s.plan_aliases(clients, [], {"prefix": "unifi_"})
+        self.assertEqual([a.payload["name"] for a in p.actions], [("unifi_" + long_a)[:31]])
+        self.assertTrue(any(long_b in n for n in p.notes), p.notes)
+        clients = [{"mac": "aa:aa:aa:aa:aa:01", "note": "#2g #_ #cam"}]
+        p = s.plan_aliases(clients, [], {"prefix": ""})
+        self.assertEqual([a.payload["name"] for a in p.actions], ["cam"])
+        self.assertTrue(any("'2g'" in n for n in p.notes), p.notes)
+        self.assertTrue(any("'_'" in n for n in p.notes), p.notes)
+
+    def test_alias_names_opnsense_reserves(self):
+        # AliasNameField also refuses pf keywords and service or protocol names.
+        clients = [{"mac": "aa:aa:aa:aa:aa:01", "note": "#any #user #ssh #tcp #cam"}]
+        p = s.plan_aliases(clients, [], {"prefix": ""})
+        self.assertEqual([a.payload["name"] for a in p.actions], ["cam"])
+        for word in ("any", "user", "ssh", "tcp"):
+            self.assertTrue(any(f"'{word}'" in n for n in p.notes), (word, p.notes))
 
 
 class ApplyWithoutId(unittest.TestCase):
@@ -266,6 +307,56 @@ class ApplyWithoutId(unittest.TestCase):
                     s.apply(plan, Recorder(), Recorder(), None, direction)
                 self.assertIn("no id", str(ctx.exception))
                 self.assertEqual(calls, [])
+
+
+class ApplyReloads(unittest.TestCase):
+    def opn(self, fail):
+        calls: list = []
+
+        class Opn:
+            def __getattr__(self, name):
+                def call(*args):
+                    calls.append(name)
+                    if name in fail:
+                        raise s.ApiError(fail[name])
+                return call
+        return Opn(), calls
+
+    def test_write_with_lost_answer_still_reloads(self):
+        # OPNsense may have saved it; the next run would see nothing to do and never reload.
+        opn, calls = self.opn({"add_alias": "cannot connect: timed out"})
+        plan = s.Plan([s.Action("aliases", "create", "create a", {"name": "a"})])
+        with redirect_stdout(io.StringIO()), self.assertRaises(s.ApiError):
+            s.apply(plan, opn, None, None, "opnsense_to_unifi")
+        self.assertEqual(calls, ["add_alias", "apply_aliases"])
+
+    def test_failed_reload_does_not_hide_the_write_error(self):
+        opn, calls = self.opn({"set_alias": "set_item failed: invalid", "apply_dnsmasq": "dnsmasq HTTP 500",
+                               "apply_aliases": "alias HTTP 500"})
+        plan = s.Plan([s.Action("names", "create", "add host", {"host": "h"}),
+                       s.Action("aliases", "update", "set a", {"name": "a"}, ref="a1")])
+        with redirect_stdout(io.StringIO()), self.assertRaises(s.ApiError) as ctx:
+            s.apply(plan, opn, None, None, "unifi_to_opnsense")
+        for text in ("set_item failed", "dnsmasq HTTP 500", "alias HTTP 500"):
+            self.assertIn(text, str(ctx.exception))
+        self.assertEqual(calls, ["add_host", "set_alias", "apply_dnsmasq", "apply_aliases"])
+
+    def test_unexpected_write_error_keeps_its_type(self):
+        # A bug in a write is not an ApiError: main must still report it as "unexpected KeyError".
+        class Opn:
+            def add_alias(self, payload):
+                raise KeyError("x")
+
+            def apply_dnsmasq(self):
+                pass
+
+            def apply_aliases(self):
+                raise s.ApiError("alias HTTP 500")
+        plan = s.Plan([s.Action("aliases", "create", "create a", {"name": "a"})])
+        err = io.StringIO()
+        with redirect_stdout(io.StringIO()), redirect_stderr(err), self.assertRaises(KeyError):
+            s.apply(plan, Opn(), None, None, "opnsense_to_unifi")
+        self.assertIn("alias HTTP 500", err.getvalue())
 
 
 # ------------------------------------------------------------------ fake servers
@@ -294,6 +385,8 @@ class FakeOPNsense(Quiet):
     calls: ClassVar[list] = []
     fail_paths: ClassVar[set] = set()          # paths that answer {"result": "failed"}
     deny: ClassVar[set] = set()                # paths the API user lacks the privilege for (403)
+    reload_answer: ClassVar[dict] = {"status": "ok"}
+    reload_code: ClassVar[int] = 200
 
     def _handle(self, method):
         expected = "Basic " + base64.b64encode(b"k:s").decode()
@@ -350,7 +443,7 @@ class FakeOPNsense(Quiet):
                     a.update(body["alias"])
             return self._send({"result": "saved"})
         if path in ("dnsmasq/service/reconfigure", "firewall/alias/reconfigure"):
-            return self._send({"status": "ok"})
+            return self._send(FakeOPNsense.reload_answer, FakeOPNsense.reload_code)
         return self._send({"errorMessage": "Endpoint not found"}, 404)
 
     def do_GET(self):
@@ -535,6 +628,28 @@ class FakeAlerts(Quiet):
         FakeAlerts.got.append((self.path, dict(self.headers), self._body().decode()))
         self._send({"ok": True})
 
+    def do_GET(self):                    # what a followed POST redirect turns into
+        FakeAlerts.got.append((self.path, dict(self.headers), ""))
+        self._send({"ok": True})
+
+
+class FakeOdd(Quiet):
+    """Answers every request with the class's status, headers and raw body."""
+    code: ClassVar[int] = 200
+    reply_headers: ClassVar[list] = []
+    raw: ClassVar[bytes] = b""
+
+    def _answer(self):
+        self._body()
+        self.send_response(self.code)
+        for k, v in self.reply_headers:
+            self.send_header(k, v)
+        self.send_header("Content-Length", str(len(self.raw)))
+        self.end_headers()
+        self.wfile.write(self.raw)
+
+    do_GET = do_POST = _answer
+
 
 def serve(handler):
     srv = ThreadingHTTPServer(("127.0.0.1", 0), handler)
@@ -559,6 +674,7 @@ class FakeServers(unittest.TestCase):
             "aliases": [],
         }
         FakeOPNsense.calls, FakeOPNsense.fail_paths, FakeOPNsense.deny = [], set(), set()
+        FakeOPNsense.reload_answer, FakeOPNsense.reload_code = {"status": "ok"}, 200
         FakeUniFi.mode, FakeUniFi.key_on_classic, FakeUniFi.login_status = "os", True, None
         FakeUniFi.official_calls, FakeUniFi.classic_calls = [], []
         FakeUniFi.classic_deny, FakeUniFi.starting = set(), False
@@ -717,6 +833,54 @@ class EndToEnd(FakeServers):
             self.run_sync(jobs=["aliases"])
         self.assertEqual(FakeOPNsense.state["aliases"][1]["name"], "unifi_cam")
         self.assertIn(("POST", "firewall/alias/reconfigure"), FakeOPNsense.calls)
+
+    def test_failed_reload_is_an_error(self):
+        self.cfg["aliases"] = {"enabled": True, "prefix": "unifi_"}
+        FakeOPNsense.reload_answer = {"status": "failed", "status_msg": 'Service "x" failed to reload.'}
+        with self.assertRaises(s.ApiError) as ctx:
+            self.run_sync(jobs=["aliases"])
+        self.assertIn('Service "x" failed to reload.', str(ctx.exception))
+
+    def test_alias_reload_message_is_a_warning(self):
+        # OPNsense reports problems of any alias here, also ones made by hand; the changes are saved.
+        self.cfg["aliases"] = {"enabled": True, "prefix": "unifi_"}
+        for code in (200, 500):
+            with self.subTest(code=code):
+                FakeOPNsense.state["aliases"] = []                    # something to create, so a reload
+                FakeOPNsense.reload_answer = {"errorMessage": "Alias hand_made: download failed",
+                                              "errorTitle": "Alias"}
+                FakeOPNsense.reload_code = code
+                err = io.StringIO()
+                with redirect_stderr(err):
+                    rc, out = self.run_sync(jobs=["aliases"])
+                self.assertEqual(rc, 0, out + err.getvalue())
+                self.assertIn("warning: OPNsense alias reload: Alias hand_made: download failed", err.getvalue())
+        # A PHP error or a missing endpoint is no message about an alias: the reload failed (api.php).
+        for code, answer in ((500, {"errorMessage": "Unexpected error, check log for details"}),
+                             (404, {"errorMessage": "Endpoint not found"})):
+            with self.subTest(code=code):
+                FakeOPNsense.state["aliases"] = []
+                FakeOPNsense.reload_answer, FakeOPNsense.reload_code = answer, code
+                with redirect_stderr(io.StringIO()), self.assertRaises(s.ApiError) as ctx:
+                    self.run_sync(jobs=["aliases"])
+                self.assertIn(answer["errorMessage"], str(ctx.exception))
+
+    def test_emptied_alias_counts_as_a_delete(self):
+        self.cfg["aliases"] = {"enabled": True, "prefix": "unifi_"}
+        self.cfg["max_deletes"] = 0
+        FakeOPNsense.state["aliases"] = [{"uuid": "a1", "name": "unifi_old", "type": "mac",
+                                          "content": "aa:aa:aa:aa:aa:09", "description": s.ALIAS_MARK}]
+        rc, out = self.run_sync(jobs=["aliases"])
+        self.assertEqual(rc, 2, out)
+        self.assertIn("limit 0", out)
+        self.assertEqual(FakeOPNsense.state["aliases"][0]["content"], "aa:aa:aa:aa:aa:09")
+
+    def test_refuses_on_no_unifi_networks(self):
+        FakeUniFi.state["onets"] = []
+        rc, out = self.run_sync(jobs=["vlans"])
+        self.assertEqual(rc, 2, out)
+        self.assertIn("no networks", out)
+        self.assertEqual(FakeUniFi.state["onets"], [])
 
     def test_explicitly_requested_but_switched_off_job_is_reported(self):
         out = io.StringIO()
@@ -929,7 +1093,16 @@ class Check(FakeServers):
         self.cfg["opnsense"]["url"] = "http://127.0.0.1:9"
         rc, out = self.check()
         self.assertEqual(rc, 1)
-        self.assertIn("FAIL  OPNsense: cannot connect to http://127.0.0.1:9", out)
+        self.assertIn("FAIL  OPNsense: GET http://127.0.0.1:9/api/", out)
+        self.assertIn("cannot connect: <urlopen error [Errno", out)               # the reason, not only a hint
+        self.assertIn("-> check opnsense.url", out)
+        self.cfg["opnsense"]["url"] = "http://127.0.0.1:abc"                       # a bad port
+        rc, out = self.check()
+        self.assertEqual(rc, 1)
+        self.assertIn("cannot connect: nonnumeric port: 'abc' -> check opnsense.url", out)
+        self.cfg["unifi"]["url"] = "http://127.0.0.1:9"
+        rc, out = self.check()
+        self.assertIn("FAIL  UniFi: GET http://127.0.0.1:9/: cannot connect: <urlopen error [Errno", out)
 
     def test_missing_privilege_per_job(self):
         self.cfg["aliases"] = {"enabled": True}
@@ -1021,6 +1194,69 @@ class Robustness(FakeServers):
             gc.collect()
         self.assertEqual(status, 401)
         self.assertEqual([str(w.message) for w in caught if w.category is ResourceWarning], [])
+
+    def odd_server(self, code, headers=(), raw=b""):
+        FakeOdd.code, FakeOdd.reply_headers, FakeOdd.raw = code, list(headers), raw
+        srv, url = serve(FakeOdd)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return url
+
+    def test_redirect_is_not_followed(self):
+        url = self.odd_server(307, [("Location", self.a_url + "/api/dnsmasq/settings/add_host")])
+        with self.assertRaises(s.ApiError) as ctx:
+            s.OPNsense(url, "k", "s").add_host({"host": "x"})
+        self.assertIn(f"HTTP 307, redirect to {self.a_url}/api/dnsmasq/settings/add_host not followed",
+                      str(ctx.exception))
+        self.assertEqual(FakeAlerts.got, [])                       # the key went nowhere else
+
+    def test_answer_not_utf8(self):
+        url = self.odd_server(200, [("Content-Type", "text/html")], b"<html>caf\xe9</html>")
+        status, _, data = s.Http(url).request("GET", "/")
+        self.assertEqual((status, data), (200, "<html>caf\ufffd</html>"))
+        with self.assertRaises(s.ApiError):                         # an unexpected answer, as for bad JSON
+            s.OPNsense(url, "k", "s").vlans()
+
+    def test_bad_port_classic_login(self):
+        # The self-hosted check before a username/password login has its own opener.
+        with self.assertRaises(s.ApiError) as ctx:
+            s.UniFiClassic("http://127.0.0.1:abc", "default", None, "u", "p", "auto", False).login()
+        self.assertIn("cannot connect", str(ctx.exception))
+
+    def test_url_urllib_cannot_use(self):
+        for url in ("http://127.0.0.1:abc", "opnsense.lan"):
+            with self.subTest(url=url), self.assertRaises(s.ApiError) as ctx:
+                s.Http(url).request("GET", "/x")
+            self.assertIn("cannot connect", str(ctx.exception))
+
+    def test_bad_alert_url_is_a_warning(self):
+        for url, headers in (("hc-ping.com/uuid", {}), ("http://127.0.0.1:abc/hc", {}),
+                             (self.a_url + "/topic", {"Authorization": "Bearer \u20ac"})):
+            with self.subTest(url=url):
+                err = io.StringIO()
+                with redirect_stderr(err):
+                    s._post(url, "t", headers)
+                self.assertIn("warning: alert to", err.getvalue())
+        rc, out, err = self.run_main(dict(self.cfg, alerts={"healthchecks_url": "hc-ping.com/uuid"}))
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("unknown url type", err)
+
+    def test_alert_redirect_is_not_followed(self):
+        url = self.odd_server(302, [("Location", self.a_url + "/topic")])
+        err = io.StringIO()
+        with redirect_stderr(err):
+            s._post(url + "/topic", "t", {"Authorization": "Bearer tok"})
+        self.assertIn("warning: alert to", err.getvalue())
+        self.assertEqual(FakeAlerts.got, [])                       # the token went nowhere else
+
+    def test_check_unifi_redirect_elsewhere_is_a_fail(self):
+        for location, failed in (("/manage", False), ("/manage/", False), ("https://other.example/", True)):
+            with self.subTest(location=location):
+                url = self.odd_server(302, [("Location", location)])
+                rep, out = s.Report(), io.StringIO()
+                with redirect_stdout(out):
+                    s.check_unifi({"unifi": {"url": url, "username": "u", "password": "p"}}, ["vlans"], rep)
+                self.assertEqual("FAIL  UniFi: GET" in out.getvalue(), failed, out.getvalue())
 
     def test_missing_section_is_a_clear_error(self):
         for args, alerted in (((), True), (("--check",), False)):     # --check never alerts
@@ -1124,6 +1360,55 @@ class Setup(FakeServers):
             rc = s.main(["-c", self.config, "--env-file", self.env])
         self.assertEqual(rc, 0, out2.getvalue() + err2.getvalue())
 
+    def test_redirecting_address_says_why(self):
+        FakeOdd.code, FakeOdd.reply_headers, FakeOdd.raw = 302, [("Location", "https://opnsense.home.arpa/")], b""
+        srv, odd = serve(FakeOdd)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        happy = self.happy()
+        answers = [odd, "k", "s", self.o_url_answer(), *happy[3:]]   # then the right address; the key is kept
+        rc, out, _ = self.setup(*answers)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("redirect to https://opnsense.home.arpa/ not followed", out)
+
+    def test_unifi_key_with_odd_characters_asked_again(self):
+        answers = list(self.happy())
+        answers[4:4] = ["key\u2026"]                         # pasted with an ellipsis
+        rc, out, _ = self.setup(*answers)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("API key", out)
+        self.assertEqual(s.read_env_file(self.env)["UNIFI_API_KEY"], "key")
+
+    def test_server_label_that_is_not_utf8_is_a_clear_error(self):
+        # Printed before the guard: a UTF-8 terminal refuses a lone surrogate.
+        call = s.OPNsense._call
+
+        def odd_cards(opn, method, path, body=None):
+            if path == "interfaces/vlan_settings/get_item":
+                return {"vlan": {"if": {"vtnet1": {"value": "vtnet1 [LAN\udcff]", "selected": 0}}}}
+            return call(opn, method, path, body)
+        out = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")          # strict, as a UTF-8 terminal
+        feed = Answers(*self.happy())
+        with mock.patch.object(s.OPNsense, "_call", odd_cards), mock.patch("builtins.input", feed), \
+                mock.patch("getpass.getpass", feed), redirect_stdout(out), redirect_stderr(out):
+            rc = s.main(["--setup", "-c", self.config, "--env-file", self.env])
+        out.seek(0)
+        self.assertEqual(rc, 1, out.read())
+        self.assertFalse(os.path.exists(self.config) or os.path.exists(self.env))
+
+    def test_server_text_that_is_not_utf8_writes_nothing(self):
+        call = s.OPNsense._call
+
+        def odd_cards(opn, method, path, body=None):     # a lone surrogate, as an escaped "\udcff" decodes
+            if path == "interfaces/vlan_settings/get_item":
+                return {"vlan": {"if": {"vtnet\udcff1": {"value": "vtnet1 [LAN]", "selected": 0}}}}
+            return call(opn, method, path, body)
+        with mock.patch.object(s.OPNsense, "_call", odd_cards):
+            rc, out, _ = self.setup(*self.happy())
+        self.assertEqual(rc, 1, out)
+        self.assertIn("Nothing written.", out)
+        self.assertFalse(os.path.exists(self.config) or os.path.exists(self.env))
+
     def test_wrong_key_asked_again(self):
         answers = list(self.happy())
         answers[1:1] = ["bad", "bad"]
@@ -1197,6 +1482,15 @@ class Setup(FakeServers):
         self.assertEqual(rc, 1, out)
         self.assertIn("The dry run stopped (see above); the runs are not started.", out)
 
+    def test_alert_addresses_get_a_scheme(self):
+        answers = list(self.happy())
+        answers[-2:] = ["ntfy.example/topic", "hc.example/ping/u-u-i-d/"]
+        rc, out, _ = self.setup(*answers)
+        self.assertEqual(rc, 0, out)
+        env = s.read_env_file(self.env)
+        self.assertEqual((env["NTFY_URL"], env["HC_URL"]),
+                         ("https://ntfy.example/topic", "https://hc.example/ping/u-u-i-d"))
+
     def test_local_admin_login(self):
         answers = list(self.happy())
         answers[4:5] = ["", "u", "p"]                       # no API key: username, password
@@ -1228,6 +1522,17 @@ class ConfigText(FakeServers):
         with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.example.toml"), "rb") as f:
             example = tomllib.load(f)
         self.assertEqual(keys(example) - keys(tomllib.loads(self.text())), set())
+
+    def test_ask_refuses_text_that_is_not_utf8(self):
+        # A C locale hands undecodable bytes over as lone surrogates, which no UTF-8 file can hold.
+        with mock.patch("builtins.input", side_effect=["igb\udcff0", "igb0"]), redirect_stdout(io.StringIO()):
+            self.assertEqual(s.ask("Card"), "igb0")
+
+    def test_any_typed_text_reads_back(self):
+        typed = "https://h\U0001F600st/\u00e9\x7f\x01\t\\\"x"
+        cfg = tomllib.loads(s.config_text(dict(self.answers, opn_url=typed, unifi_url=self.u_url,
+                                               parents=["igb\x7f0"])))
+        self.assertEqual((cfg["opnsense"]["url"], cfg["vlans"]["parents"]), (typed, ["igb\x7f0"]))
 
     def test_runs_against_the_fakes(self):
         cfg = tomllib.loads(self.text())

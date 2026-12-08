@@ -61,6 +61,21 @@ done
 exit "${{STUB_SETUP_RC:-0}}"
 """
 
+# FreeBSD fetch as install.sh uses it: -v prints each redirect it follows
+# (libfetch http.c), -A follows none; curl does the transfer.
+FETCH_STUB = """#!/bin/sh
+v= a= out=
+while [ $# -gt 1 ]; do
+  case $1 in -v) v=1;; -A) a=1;; -T) shift;; -o) shift; out=$1;; esac
+  shift
+done
+if [ -n "$v" ] && [ -z "$a" ]; then
+  loc=$(/usr/bin/curl -sS -o /dev/null -w '%{redirect_url}' "$1")
+  [ -z "$loc" ] || echo "302 redirect to $loc" >&2
+fi
+exec /usr/bin/curl -fsSL -o "$out" "$1"
+"""
+
 
 def write_sums(folder: Path) -> None:
     lines = []
@@ -99,6 +114,11 @@ class FakeGitHub(http.server.BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         srv = self.server
         base = f"http://127.0.0.1:{srv.server_address[1]}"
+        if self.path == "/releases/latest" and srv.latest_status:
+            self.send_response(srv.latest_status)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if self.path == "/releases/latest":
             where = f"/releases/tag/{srv.latest}" if srv.latest else "/releases"
             self.send_response(302)
@@ -126,6 +146,7 @@ class FakeGitHub(http.server.BaseHTTPRequestHandler):
 
 class GitHubServer(http.server.ThreadingHTTPServer):
     latest: str | None = None
+    latest_status = 0                                 # else /releases/latest answers this
     releases: dict[str, Path]
 
 
@@ -157,6 +178,7 @@ class InstallTest(unittest.TestCase):
 
     def setUp(self) -> None:
         self.server.latest = TAG
+        self.server.latest_status = 0
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name)
@@ -456,6 +478,47 @@ class InstallTest(unittest.TestCase):
                 self.assertIn("No release yet", r.stderr)
                 self.assertEqual(self.calls(), [])
 
+    def test_github_error_is_not_no_release(self) -> None:
+        for status in (503, 429):
+            self.server.latest_status = status
+            for shell in SHELLS:
+                with self.subTest(status=status, shell=shell):
+                    self.reset()
+                    self.py_stub("usr/bin/python3")
+                    r = self.run_install("lxc", shell=shell)
+                    self.assertEqual(r.returncode, 1)
+                    self.assertIn("Download failed: ", r.stderr)
+                    self.assertIn(f"(HTTP {status})", r.stderr)
+                    self.assertEqual(self.calls(), [])
+
+    def no_curl_path(self) -> str:
+        """A PATH of the stubs and the system's commands, without curl and wget."""
+        sysbin = self.tmp / "sys"
+        sysbin.mkdir()
+        for d in SYS_PATH.split(":"):
+            if not os.path.isdir(d):
+                continue
+            for name in os.listdir(d):
+                if name not in ("curl", "wget", "fetch") and not (sysbin / name).exists():
+                    (sysbin / name).symlink_to(os.path.join(d, name))
+        return f"{self.bin}:{sysbin}"
+
+    def test_wget_failure_is_reported(self) -> None:
+        write_exe(self.bin / "wget", '#!/bin/sh\necho "failed: Connection refused." >&2\nexit 4\n')
+        self.py_stub("usr/bin/python3")
+        r = self.run_install("lxc", env={"PATH": self.no_curl_path()})
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("Cannot reach", r.stderr)
+        self.assertEqual(self.calls(), [])
+
+    def test_fetch_finds_the_latest_release(self) -> None:
+        self.opnsense()
+        write_exe(self.bin / "fetch", FETCH_STUB)
+        r = self.run_install("opnsense", env={"PATH": self.no_curl_path()})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"Release {TAG}", r.stdout)
+        self.assertTrue((self.root / "usr/local/etc/unifi-opnsense-sync/run.sh").is_file())
+
     def test_missing_asset(self) -> None:
         self.py_stub("usr/bin/python3")
         r = self.run_install("lxc", "--version", "v0.0.1")
@@ -478,6 +541,59 @@ class InstallTest(unittest.TestCase):
                     self.assertEqual(tree(self.root), before)
                     self.assertEqual(self.calls(), [])
                     self.assertFalse(d.exists())
+
+    # ---- OPNsense run.sh ----
+
+    def run_sh(self, env_file: str, shell: str, rc: int = 0, logger_rc: int = 0) -> subprocess.CompletedProcess[str]:
+        """deploy/opnsense/run.sh with its paths moved under self.tmp: a stub Python (the real one
+        reads sync.env) that logs its arguments and environment, and a stub logger."""
+        app = self.tmp / "app"
+        app.mkdir(exist_ok=True)
+        shutil.copy(HERE / "unifi_opnsense_sync.py", app)
+        (app / "sync.env").write_text(env_file)
+        py, logger = self.tmp / "py", self.tmp / "logger"
+        write_exe(py, f'#!/bin/sh\ncase $1 in -I) exec "{sys.executable}" "$@";; esac\n'
+                      'for a in "$@"; do echo "$a"; done > args\nenv > env\n'
+                      'echo "sync out"; echo "sync err" >&2; exit "$STUB_RC"\n')
+        write_exe(logger, '#!/bin/sh\n{ echo "logger $*"; cat; } > logged\nexit "$STUB_LOGGER_RC"\n')
+        text = (HERE / "deploy/opnsense/run.sh").read_text()
+        for real, fake in (("/usr/local/etc/unifi-opnsense-sync", app), ("/usr/local/bin/python3", py),
+                           ("/usr/bin/logger", logger)):
+            self.assertEqual(text.count(real), 1, real)
+            text = text.replace(real, str(fake))
+        write_exe(self.tmp / "run.sh", text)
+        for name in ("args", "env", "logged"):
+            (self.tmp / name).unlink(missing_ok=True)
+        return subprocess.run([shell, str(self.tmp / "run.sh")], check=False, capture_output=True, text=True,
+                              timeout=30, cwd=self.tmp, env={"PATH": SYS_PATH, "STUB_RC": str(rc),
+                                                                     "STUB_LOGGER_RC": str(logger_rc)})
+
+    def test_run_sh_reads_sync_env_as_check_does(self) -> None:
+        app = self.tmp / "app"
+        base = ["-c", f"{app}/config.toml", "--env-file", f"{app}/sync.env"]
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                r = self.run_sh("SYNC_ARGS=--apply --only vlans\nUNIFI_PASS=x:~;$$\n", shell)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                args = (self.tmp / "args").read_text().splitlines()
+                self.assertEqual(args, [str(app / "unifi_opnsense_sync.py"), *base, "--apply", "--only", "vlans"])
+                self.assertNotIn("UNIFI_PASS", (self.tmp / "env").read_text())  # the script reads the file
+                self.assertEqual((self.tmp / "logged").read_text(),
+                                 "logger -t unifi-opnsense-sync\nsync out\nsync err\n")
+                # A file the reader refuses: the run still starts, and its error goes to the log.
+                self.run_sh("export SYNC_ARGS=--apply\n", shell, rc=1)
+                self.assertEqual((self.tmp / "args").read_text().splitlines()[1:], base)
+
+    def test_run_sh_returns_the_sync_status(self) -> None:
+        for shell in SHELLS:
+            for rc in (0, 1, 2):
+                with self.subTest(shell=shell, rc=rc):
+                    r = self.run_sh("SYNC_ARGS=\n", shell, rc)
+                    self.assertEqual(r.returncode, rc, r.stderr)
+                    self.assertEqual(r.stdout, "")
+                with self.subTest(shell=shell, rc=rc, logger="fails"):
+                    r = self.run_sh("SYNC_ARGS=\n", shell, rc, logger_rc=1)    # the sync's status still
+                    self.assertEqual(r.returncode, rc, r.stderr)
 
     # ---- release assets and the OPNsense hook ----
 

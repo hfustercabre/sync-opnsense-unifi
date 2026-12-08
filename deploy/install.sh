@@ -86,19 +86,21 @@ pick_tools() {
 download() {
     case $DL in
         # shellcheck disable=SC2086 # CURL_OPTS: zero or two words
-        curl) curl -fsSL $CURL_OPTS -o "$2" "$1" ;;
-        wget) wget -q -O "$2" "$1" ;;
-        fetch) fetch -q -o "$2" "$1" ;;
+        curl) curl -fsSL $CURL_OPTS --connect-timeout 15 --max-time 120 -o "$2" "$1" ;;
+        wget) wget -q -T 30 -t 2 -O "$2" "$1" ;;
+        fetch) fetch -q -T 30 -o "$2" "$1" ;;
     esac
 }
 
-# Prints the response headers of URL, redirects not followed.
+# Prints the response headers of URL, redirects not followed (curl, wget).
+# fetch -A prints no redirect, so fetch follows it: -v prints "302 redirect
+# to URL" (FreeBSD lib/libfetch/http.c, http_request_body: hdr_location).
 headers() {
     case $DL in
         # shellcheck disable=SC2086
-        curl) curl -sS $CURL_OPTS -o /dev/null -D - "$1" ;;
-        wget) wget -S --max-redirect=0 -O /dev/null "$1" 2>&1 ;;
-        fetch) fetch -v -A -o /dev/null "$1" 2>&1 ;;
+        curl) curl -sS $CURL_OPTS --connect-timeout 15 --max-time 120 -o /dev/null -D - "$1" ;;
+        wget) wget -S -T 30 -t 2 --max-redirect=0 -O /dev/null "$1" 2>&1 ;;
+        fetch) fetch -v -T 30 -o /dev/null "$1" 2>&1 ;;
     esac
 }
 
@@ -114,14 +116,22 @@ sha256_of() {
 resolve_tag() {
     if [ -n "$VERSION" ]; then TAG=$VERSION; return 0; fi
     rt_url=$BASE_URL/releases/latest
-    # wget and fetch may fail on the redirect they don't follow: only curl's
-    # failure means no answer.
-    if rt_out=$(headers "$rt_url"); then :
-    elif [ "$DL" = curl ]; then die "Cannot reach $rt_url"
-    fi
-    TAG=$(printf '%s\n' "$rt_out" | tr -d '\r' \
+    rt_rc=0
+    rt_out=$(headers "$rt_url") || rt_rc=$?
+    rt_out=$(printf '%s\n' "$rt_out" | tr -d '\r')
+    # curl and wget: the last status line (after a proxy's) must be a redirect.
+    rt_code=$(printf '%s\n' "$rt_out" \
+        | sed -n 's#^ *HTTP/[0-9.]* \([0-9][0-9][0-9]\).*#\1#p' | tail -n 1)
+    case $rt_code in
+        '' | 3??) ;;
+        *) die "Download failed: $rt_url (HTTP $rt_code)" ;;
+    esac
+    TAG=$(printf '%s\n' "$rt_out" \
         | sed -n 's#.*/releases/tag/\([A-Za-z0-9._-][A-Za-z0-9._-]*\).*#\1#p' | head -n 1)
-    [ -n "$TAG" ] || die "No release yet: $rt_url leads to none."
+    if [ -n "$TAG" ]; then return 0; fi
+    # wget fails on the redirect it doesn't follow: only no status means no answer.
+    if [ -z "$rt_code" ] && [ "$rt_rc" != 0 ]; then die "Cannot reach $rt_url"; fi
+    die "No release yet: $rt_url leads to none."
 }
 
 # Downloads SHA256SUMS and the named assets of release TAG into TMP and

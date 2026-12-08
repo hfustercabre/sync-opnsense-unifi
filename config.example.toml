@@ -1,8 +1,8 @@
 # unifi-opnsense-sync config. Copy to config.toml and adjust (config.toml stays out of git).
 # Values written as "env:NAME" are read from environment variables, so secrets can live
-# in 1Password / an .env file / an Unraid template instead of here.
+# in a password manager / an .env file / an Unraid template instead of here.
 
-max_deletes = 10          # safety brake: stop if a run would delete more than this
+max_deletes = 10          # safety brake: stop if a run would delete or empty more than this
 max_changes = 50          # safety brake: stop if a run would make more changes than this (--force to allow)
 
 [opnsense]
@@ -12,7 +12,8 @@ secret = "env:OPN_SECRET"
 verify_tls = false                   # true, false, or a path to a CA file
 
 [unifi]
-url = "https://unifcab:11443"        # UniFi OS Server (port 11443); a console is https://<address>
+url = "https://unifi.home.arpa:11443"  # UniFi OS Server (port 11443); a console is https://<address>;
+                                     # a self-hosted Network Application is https://<address>:8443
 site = "default"                     # the site's short name ("default" unless you made more sites)
 api_key = "env:UNIFI_API_KEY"        # UniFi Network > Settings > Control Plane > Integrations > Create API Key
 # Only needed if the API key is refused on the classic API (client names) or there is no key:
@@ -22,7 +23,7 @@ verify_tls = false
 
 [vlans]                              # OPNsense -> UniFi Third-party Gateway networks
 enabled = true
-parents = ["vtnet1"]                 # OPNsense LAN card(s) carrying the VLANs. Keeps Movistar WAN VLANs out.
+parents = ["vtnet1"]                 # OPNsense LAN card(s) carrying the VLANs. Keeps your ISP's WAN VLANs out.
 exclude_tags = []                    # e.g. [99] for a VLAN UniFi should never see
 rename = true                        # keep UniFi network names equal to the OPNsense VLAN description
 dhcp_guard = ""                      # e.g. "10.20.{vlan}.1": only OPNsense may hand out addresses (official API only)
@@ -46,6 +47,6 @@ prefix = "unifi_"                    # #cam -> alias unifi_cam
 ignore_tag = "#dns"                  # tags that are switches, not groups
 
 [alerts]                             # optional
-# ntfy_url = "env:NTFY_URL"           # full topic address, e.g. https://ntfy.sh/<topic> (topic in 1Password)
+# ntfy_url = "env:NTFY_URL"           # full topic address, e.g. https://ntfy.sh/<topic>
 # ntfy_token = "env:NTFY_TOKEN"       # only for a protected topic
 # healthchecks_url = "env:HC_URL"     # healthchecks.io ping address; "/fail" is added when a run fails
