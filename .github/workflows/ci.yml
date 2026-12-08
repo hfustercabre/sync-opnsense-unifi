@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# The token reads the code only; a job that needs more asks for it itself.
+permissions:
+  contents: read
+
+# A newer push to the same pull request cancels its older run; on the
+# default branch every commit keeps its run (a release waits on that run).
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    name: Test, lint (Python ${{ matrix.python }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest supported version and the newest.
+        python: ["3.11", "3.15"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Install the checkers
+        # The same versions as on the development Mac (Homebrew).
+        run: python -m pip install --disable-pip-version-check ruff==0.17.6 mypy==2.4.1
+
+      - name: Test
+        run: python -m unittest -v test_sync.py
+
+      - name: Lint
+        run: ruff check --no-cache .
+
+      - name: Types
+        run: mypy --no-incremental --cache-dir=/dev/null unifi_opnsense_sync.py
