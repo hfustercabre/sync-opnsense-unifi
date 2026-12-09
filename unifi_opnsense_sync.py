@@ -52,6 +52,7 @@ import re
 import signal
 import socket
 import ssl
+import stat
 import sys
 import tomllib
 import unicodedata
@@ -129,11 +130,13 @@ def split_multi(value: Any) -> list[str]:
     return [v.strip() for v in re.split(r"[,\n]", str(value)) if v.strip()]
 
 
-CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+# Control characters, line and paragraph separators, bidi overrides and isolates, lone surrogates.
+CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069\ud800-\udfff]")
 
 
 def printable(text: Any) -> str:
-    """Text from a server for the terminal, the log or an alert: control characters (line breaks, ESC) as '?'."""
+    """Text from a server for the terminal, the log or an alert: control characters (line breaks, ESC),
+    bidi overrides and characters that can't be printed (lone surrogates) as '?'."""
     return CONTROL_RE.sub("?", str(text))
 
 
@@ -204,7 +207,10 @@ class Http:
             ctx.check_hostname = False
             ctx.verify_mode = ssl.CERT_NONE
         elif isinstance(verify_tls, str):
-            ctx = ssl.create_default_context(cafile=verify_tls)
+            try:
+                ctx = ssl.create_default_context(cafile=verify_tls)
+            except OSError as err:                  # ssl.SSLError too: not a PEM file
+                raise ConfigError(f"verify_tls: cannot read CA file {verify_tls}: {err.strerror or err}") from err
         else:
             ctx = ssl.create_default_context()
         self.ctx = ctx
@@ -970,6 +976,10 @@ def send_alerts(cfg: dict, ok: bool, message: str) -> None:
 
 
 def _post(url: str, text: str, headers: dict[str, str]) -> None:
+    if not url.lower().startswith(("https://", "http://")):
+        # urllib's error would hold the whole URL, and its topic or ping UUID is a secret.
+        print("warning: alert not sent: its address doesn't start with http(s)://", file=sys.stderr)
+        return
     try:
         req = urllib.request.Request(url, data=text.encode(), method="POST", headers=headers)
         # Not followed: urllib would send the token to wherever the redirect points.
@@ -1525,10 +1535,11 @@ def free_name(path: str, suffix: str = ".bak") -> str:
 
 def write_files(files: list[tuple[str, str, int]]) -> list[str]:
     """Writes each (path, text, mode): all to free .new names first, then swaps them in; an old file
-    is renamed to a free .bak name, never deleted (returned). On a failure nothing is replaced."""
+    is renamed to a free .bak name, never deleted (returned), no more readable than the new file.
+    On a failure nothing is replaced."""
     new: list[str] = []
     done: list[tuple[str, str]] = []           # renames made, undone on a failure
-    kept: list[str] = []
+    kept: list[tuple[str, int]] = []
     try:
         for path, text, mode in files:
             tmp = free_name(path, ".new")
@@ -1537,12 +1548,12 @@ def write_files(files: list[tuple[str, str, int]]) -> list[str]:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 os.fchmod(f.fileno(), mode)    # not narrowed by the umask
                 f.write(text)
-        for (path, _, _), tmp in zip(files, new):
+        for (path, _, mode), tmp in zip(files, new):
             if os.path.lexists(path):
                 bak = free_name(path)
                 done.append((path, bak))       # noted first: undoing a rename not made only fails
                 os.rename(path, bak)
-                kept.append(bak)
+                kept.append((bak, mode))
             done.append((tmp, path))
             os.rename(tmp, path)
     except BaseException:
@@ -1553,7 +1564,12 @@ def write_files(files: list[tuple[str, str, int]]) -> list[str]:
             with contextlib.suppress(OSError):
                 os.remove(tmp)
         raise
-    return kept
+    for bak, mode in kept:                     # old secrets no more readable than the new file
+        with contextlib.suppress(OSError):
+            st = os.lstat(bak)
+            if not stat.S_ISLNK(st.st_mode):
+                os.chmod(bak, stat.S_IMODE(st.st_mode) & mode)
+    return [bak for bak, _ in kept]
 
 
 def setup_ask(config_path: str, env_path: str) -> tuple[str, dict[str, str]]:
@@ -1657,9 +1673,23 @@ def check_config(cfg: dict) -> None:
         if not isinstance(sec, dict) or key not in sec or isinstance(sec[key], kind):
             continue
         raise ConfigError(f"config: {section}.{key} must be " + ("a list" if kind is list else "true or false"))
+    vlans = cfg.get("vlans")
+    if isinstance(vlans, dict) and not all(isinstance(p, str) for p in vlans.get("parents") or []):
+        raise ConfigError("config: vlans.parents must be a list of card names")
     unifi_os = cfg["unifi"].get("unifi_os", "auto")
     if not isinstance(unifi_os, bool) and unifi_os != "auto":
         raise ConfigError('config: unifi.unifi_os must be true, false or "auto"')
+    for section in ("opnsense", "unifi"):
+        if not isinstance(cfg[section].get("verify_tls", True), (bool, str)):
+            raise ConfigError(f"config: {section}.verify_tls must be true, false or a CA file's full path")
+    alerts = cfg.get("alerts")
+    for key in ("healthchecks_url", "ntfy_url"):
+        try:
+            url = resolve_secret(alerts.get(key)) if isinstance(alerts, dict) else None
+        except ConfigError:                         # a variable not set: the run's alerts warn of it
+            continue
+        if url and not str(url).lower().startswith(("https://", "http://")):
+            raise ConfigError(f"config: alerts.{key} must start with https:// or http://")
 
 
 def check_settings(cfg: dict, jobs: list[str]) -> None:
@@ -1856,12 +1886,16 @@ def main(argv: list[str] | None = None) -> int:
     try:
         try:
             rc = run(cfg, jobs, args.apply, args.force, stops, explicit_jobs=args.only != DEFAULT_JOBS)
-        finally:
-            signal.signal(signal.SIGTERM, old_term)
+        finally:                    # after a SIGTERM, a second one must not stop the alert below
+            stopping = isinstance(sys.exc_info()[1], Terminated)
+            signal.signal(signal.SIGTERM, signal.SIG_IGN if stopping else old_term)
     except Terminated as term:
         msg = "stopped by SIGTERM (time limit or stop)" + (f"; {term}" if str(term) else "")
-        print(f"error: {msg}", file=sys.stderr)
-        send_alerts(cfg, False, msg)
+        try:
+            print(f"error: {msg}", file=sys.stderr)
+            send_alerts(cfg, False, msg)
+        finally:
+            signal.signal(signal.SIGTERM, old_term)
         return 143
     except (ApiError, ConfigError) as err:
         print(f"error: {err}", file=sys.stderr)

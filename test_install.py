@@ -377,8 +377,12 @@ class InstallTest(unittest.TestCase):
                 r = self.run_install("lxc", env={"STUB_USER_EXISTS": "1"})
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertNotIn("systemctl enable --now unifi-opnsense-sync.timer", self.calls())
-                self.assertIn("verify_tls: use a full path outside /home, /root, /tmp, /var/tmp and /run/user, "
-                              f"e.g. {etc}/ca.pem; then: sh install.sh lxc", r.stdout)
+                self.assertIn("verify_tls: use a full path outside /home, /root, /tmp, /var/tmp and /run/user "
+                              f"(symlinks too), e.g. {etc}/ca.pem; then: sh install.sh lxc", r.stdout)
+                self.assertNotIn("Runs set up before fail", r.stdout)
+        r = self.run_install("lxc", env={"STUB_USER_EXISTS": "1", "STUB_ENABLED": "1"})
+        self.assertIn("(symlinks too), e.g. ", r.stdout)
+        self.assertIn("Runs set up before fail until then.\n", r.stdout)
 
     def test_lxc_setup_at_a_terminal(self) -> None:
         self.py_stub("usr/bin/python3")
@@ -735,10 +739,11 @@ class InstallTest(unittest.TestCase):
     # ---- OPNsense run.sh ----
 
     def run_sh(self, env_file: str, shell: str, rc: int = 0, logger_rc: int = 0,
-               locked: bool = False) -> subprocess.CompletedProcess[str]:
+               locked: bool = False, timed_out: bool = False) -> subprocess.CompletedProcess[str]:
         """deploy/opnsense/run.sh with its paths moved under self.tmp: a stub Python (the real one
         reads sync.env) that logs its arguments and environment, a stub logger, and a stub lockf
-        that logs its arguments and runs the command, or finds the lock held (locked)."""
+        that logs its arguments and runs the command, or finds the lock held (locked), and a stub
+        timeout that runs it, or ends it as timeout(1) does at the time limit (timed_out)."""
         app = self.tmp / "app"
         app.mkdir(exist_ok=True)
         shutil.copy(HERE / "unifi_opnsense_sync.py", app)
@@ -751,9 +756,12 @@ class InstallTest(unittest.TestCase):
         lockf = self.tmp / "lockf"
         write_exe(lockf, '#!/bin/sh\necho "$*" > lockf_args\n[ -z "$STUB_LOCKED" ] || exit 75\n'
                          'shift 4\nexec "$@"\n')
+        timeout = self.tmp / "timeout"
+        write_exe(timeout, '#!/bin/sh\n[ -z "$STUB_TIMED_OUT" ] || exit 124\nshift 3\nexec "$@"\n')
         text = (HERE / "deploy/opnsense/run.sh").read_text()
         for real, fake in (("/usr/local/etc/unifi-opnsense-sync", app), ("/usr/local/bin/python3", py),
-                           ("/usr/bin/logger", logger), ("/usr/bin/lockf", lockf)):
+                           ("/usr/bin/logger", logger), ("/usr/bin/lockf", lockf),
+                           ("/usr/bin/timeout", timeout)):
             self.assertEqual(text.count(real), 1, real)
             text = text.replace(real, str(fake))
         write_exe(self.tmp / "run.sh", text)
@@ -762,7 +770,8 @@ class InstallTest(unittest.TestCase):
         return subprocess.run([shell, str(self.tmp / "run.sh")], check=False, capture_output=True, text=True,
                               timeout=30, cwd=self.tmp, env={"PATH": SYS_PATH, "STUB_RC": str(rc),
                                                                      "STUB_LOGGER_RC": str(logger_rc),
-                                                                     "STUB_LOCKED": "1" if locked else ""})
+                                                                     "STUB_LOCKED": "1" if locked else "",
+                                                                     "STUB_TIMED_OUT": "1" if timed_out else ""})
 
     def test_run_sh_runs_one_at_a_time(self) -> None:
         for shell in SHELLS:
@@ -770,7 +779,8 @@ class InstallTest(unittest.TestCase):
                 r = self.run_sh("SYNC_ARGS=\n", shell)
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertEqual((self.tmp / "lockf_args").read_text(),
-                                 f"-s -t 0 /var/run/unifi-opnsense-sync.lock {self.tmp / 'py'} "
+                                 f"-s -t 0 /var/run/unifi-opnsense-sync.lock {self.tmp / 'timeout'} -k 90 300 "
+                                 f"{self.tmp / 'py'} "
                                  f"{self.tmp / 'app/unifi_opnsense_sync.py'} -c {self.tmp / 'app/config.toml'} "
                                  f"--env-file {self.tmp / 'app/sync.env'}\n")
                 # The last run still holds the lock: this one says so and ends as done.
@@ -779,6 +789,15 @@ class InstallTest(unittest.TestCase):
                 self.assertFalse((self.tmp / "args").exists())
                 self.assertEqual((self.tmp / "logged").read_text(),
                                  "logger -t unifi-opnsense-sync\nskipped: the last run is still going\n")
+
+    def test_run_sh_stops_a_run_after_5_minutes(self) -> None:
+        # A hung run would hold the lock: every later run skipped, no alert. Stopped as on LXC.
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                r = self.run_sh("SYNC_ARGS=\n", shell, timed_out=True)
+                self.assertEqual(r.returncode, 124, r.stderr)
+                self.assertEqual((self.tmp / "logged").read_text(),
+                                 "logger -t unifi-opnsense-sync\nstopped: the run took over 5 minutes\n")
 
     def test_run_sh_reads_sync_env_as_check_does(self) -> None:
         app = self.tmp / "app"
@@ -900,7 +919,9 @@ class InstallTest(unittest.TestCase):
                     "deploy/opnsense/unifisync.inc"):
             (repo / src).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(HERE / src, repo / src)
-        env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+        # No inherited GIT_DIR and the like (a hook's): git must act on this repo only.
+        env = {**{k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+               "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
                "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
                "GIT_COMMITTER_EMAIL": "t@t"}
 

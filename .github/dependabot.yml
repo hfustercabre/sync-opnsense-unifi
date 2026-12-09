@@ -16,3 +16,5 @@ updates:
     ignore:
       - dependency-name: ruff
       - dependency-name: mypy
+      - dependency-name: ast-serialize     # mypy needs < 1.0
+        update-types: ["version-update:semver-major"]

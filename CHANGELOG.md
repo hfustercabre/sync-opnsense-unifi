@@ -7,23 +7,26 @@ versions: [Semantic Versioning](https://semver.org/).
 
 ### Added
 
-- `install.sh --release vX.Y.Z` picks a release (`--version vX.Y.Z` still works).
 - A run stopped by SIGTERM (systemd's time limit, a container stop) still reloads OPNsense,
   then alerts and exits 143. Docker passes the stop to the run and waits up to 90 s.
-- On OPNsense, a run that starts while the last one is still going is skipped and logged.
+- On OPNsense, a run that starts while the last one is still going is skipped and logged; one
+  that takes over 5 minutes is stopped, as on LXC.
 - The systemd service runs sandboxed (read-only system, no home folders, no capabilities).
 
 ### Changed
 
-- `--check` refuses what a run would refuse: a wrong value type (`"false"` in quotes, a
-  `parents` that isn't a list), an unknown names direction or field, a bad `max_*` number.
-  One failing job no longer hides the checks of the others.
+- `install.sh --version` is now `--release vX.Y.Z` (`--version` still works).
+- Runs and `--check` refuse a value of the wrong type (`"false"` in quotes, a `parents` that
+  isn't a list of card names, a `max_*`, `unifi_os` or `verify_tls` of the wrong kind) and an
+  alert address without `https://` or `http://`. `--check` also refuses a bad
+  `names.direction` or `names.name_from`, as runs did. One failing job no longer hides the
+  checks of the others.
 - `--setup` replaces `config.toml` and `sync.env` only when both are written; on an error
   nothing is replaced. After "is it UniFi OS?" it asks for the API key again too.
 - The installer refuses a Docker folder others can write, and checks that the service user
   can read a CA file the config names (a full path the sandboxed service can see).
-- Control characters in names and server answers are shown as `?`; server answers in
-  errors and alerts are cut to 200 characters.
+- Control characters, bidi overrides and characters that can't be printed in names and server
+  answers are shown as `?`; server answers in errors and alerts are cut to 200 characters.
 
 ### Fixed
 
@@ -33,6 +36,10 @@ versions: [Semantic Versioning](https://semver.org/).
   instead of showing up in errors and alerts.
 - The old names direction stops when OPNsense's host model is empty.
 - The setup asks for the VLAN cards by hand when OPNsense's answer is malformed.
+- A name with a character that can't be printed no longer stops every run.
+- A CA file that can't be read is named in the error.
+- A bad alert address no longer shows up whole (with its topic or ping key) in the log.
+- The setup's kept `sync.env.bak` is no more readable than the new `sync.env`.
 
 ## [0.1.0] - 2026-12-08
 

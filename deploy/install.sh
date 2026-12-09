@@ -282,7 +282,10 @@ install_lxc() {
             run systemctl enable --now "$NAME.timer"
         elif [ "$READ_RC" = 3 ]; then
             READY=0 NO_READ=1
-            say "verify_tls: use a full path outside /home, /root, /tmp, /var/tmp and /run/user, e.g. $ETC/ca.pem; then: sh install.sh lxc"
+            say "verify_tls: use a full path outside /home, /root, /tmp, /var/tmp and /run/user (symlinks too), e.g. $ETC/ca.pem; then: sh install.sh lxc"
+            if systemctl is-enabled --quiet "$NAME.timer" 2>/dev/null; then
+                say "Runs set up before fail until then."
+            fi
         else
             READY=0 NO_READ=1
             say "User unifisync can't read $CONFIG or a CA file it names: chmod 644 them, then: sh install.sh lxc"
