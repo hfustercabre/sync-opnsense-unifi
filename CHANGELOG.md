@@ -5,6 +5,8 @@ versions: [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-09
+
 ### Added
 
 - A run stopped by SIGTERM (systemd's time limit, a container stop) still reloads OPNsense,
@@ -60,5 +62,6 @@ First release. Tested against fake servers only, not yet against a real OPNsense
 - `install.sh`: installs a release, checked against `SHA256SUMS`, as an LXC systemd timer, a
   Docker Compose service, or an OPNsense cron job.
 
-[Unreleased]: https://github.com/hfustercabre/sync-opnsense-unifi/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/hfustercabre/sync-opnsense-unifi/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/hfustercabre/sync-opnsense-unifi/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/hfustercabre/sync-opnsense-unifi/releases/tag/v0.1.0
