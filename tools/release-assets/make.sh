@@ -10,7 +10,7 @@ set -eu
 die() { printf 'make.sh: %s\n' "$*" >&2; exit 1; }
 
 main() {
-    [ $# -ge 1 ] && [ $# -le 2 ] || die "Usage: sh tools/release-assets/make.sh OUT [vX.Y.Z]"
+    if [ $# -lt 1 ] || [ $# -gt 2 ]; then die "Usage: sh tools/release-assets/make.sh OUT [vX.Y.Z]"; fi
     out=${1%/}
     tag=${2:-vX.Y.Z}
     repo=$(cd "$(dirname "$0")/../.." && pwd)
