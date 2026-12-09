@@ -113,7 +113,7 @@ def norm_mac(mac: str | None) -> str:
 
 
 def slug_hostname(name: str) -> str:
-    """'Héctor's iPhone 15' -> 'hectors-iphone-15' (RFC 1123 label, max 63 chars)."""
+    """'Zoë's iPhone 15' -> 'zoes-iphone-15' (RFC 1123 label, max 63 chars)."""
     ascii_name = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode()
     ascii_name = ascii_name.lower().replace("'", "")
     label = re.sub(r"[^a-z0-9]+", "-", ascii_name).strip("-")

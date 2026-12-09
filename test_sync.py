@@ -31,7 +31,7 @@ import unifi_opnsense_sync as s
 
 class Helpers(unittest.TestCase):
     def test_slug(self):
-        self.assertEqual(s.slug_hostname("Héctor's iPhone 15"), "hectors-iphone-15")
+        self.assertEqual(s.slug_hostname("Zoë's iPhone 15"), "zoes-iphone-15")
         self.assertEqual(s.slug_hostname("  Cam / Entrada  "), "cam-entrada")
         self.assertEqual(s.slug_hostname("✨"), "")
 
