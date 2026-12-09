@@ -5,6 +5,8 @@ versions: [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-09
+
 ### Fixed
 
 - A config section that isn't a table (`names = 1`) is named in the error instead of an
@@ -93,6 +95,7 @@ First release. Tested against fake servers only, not yet against a real OPNsense
 - `install.sh`: installs a release, checked against `SHA256SUMS`, as an LXC systemd timer, a
   Docker Compose service, or an OPNsense cron job.
 
-[Unreleased]: https://github.com/hfustercabre/sync-opnsense-unifi/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/hfustercabre/sync-opnsense-unifi/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/hfustercabre/sync-opnsense-unifi/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/hfustercabre/sync-opnsense-unifi/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/hfustercabre/sync-opnsense-unifi/releases/tag/v0.1.0
