@@ -112,8 +112,12 @@ Notes:
 - Docker needs Docker Compose (on Unraid: the Compose Manager Plus plugin). Without Python 3.11+
   on the host, the setup runs in a throwaway `python:3.15-slim` container.
 - OPNsense: run it over SSH or in the console's shell (option 8); the setup needs a terminal. The job runs
-  `configctl unifisync run` every 10 minutes. To stop it, remove `unifisync.inc` and run
+  `configctl unifisync run` every 10 minutes; a run is stopped after 5 minutes, and one that
+  starts while the last is still going is skipped. To stop it, remove `unifisync.inc` and run
   `configctl cron restart`.
+- LXC: the service runs sandboxed. It can't see `/home`, `/root`, `/tmp`, `/var/tmp` or
+  `/run/user`: put a `verify_tls` CA file in `/etc/unifi-opnsense-sync/`. On Proxmox, if runs
+  fail with status `226/NAMESPACE`, turn on the container's nesting (Options → Features).
 - `sync.env`: one `KEY=value` per line (no `export`), UTF-8 without a byte-order mark; values
   can't hold spaces (but `SYNC_ARGS=--apply --only vlans` works), quotes or `` \ $ ` ; & | < > ( ) ``.
 

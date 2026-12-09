@@ -12,6 +12,7 @@ import os
 import shutil
 import signal
 import ssl
+import stat
 import subprocess
 import tempfile
 import threading
@@ -1217,6 +1218,18 @@ class EndToEnd(FakeServers):
         s.send_alerts(self.with_alerts(), False, "error: a\nb\x1b")
         self.assertEqual({b for _, _, b in FakeAlerts.got}, {"error: a?b?"})
 
+    def test_odd_characters_from_a_server_show_as_question_marks(self):
+        # A lone surrogate can't be printed (every run would end in UnicodeEncodeError); bidi overrides
+        # and line separators change how a line reads. ZWJ (emoji, Indic names) stays.
+        name = json.loads('"cam\\ud800"') + "\u202ex\u2066y\u2028z\u2029\u200dok"
+        self.assertEqual(s.printable(name), "cam??x?y?z?\u200dok")
+        s.printable(name).encode("utf-8")
+        FakeOPNsense.state["hosts"][1]["host"] = name
+        rc, out = self.run_sync(apply=False, jobs=["names"])
+        self.assertEqual(rc, 0, out)
+        self.assertIn("'cam??x?y?z?\u200dok'", out)
+        out.encode("utf-8")
+
     def test_secret_with_a_line_break_is_refused_without_showing_it(self):
         # http.client refuses such a header and puts the whole value in its error, then the alert.
         cfg = self.with_alerts()
@@ -1274,6 +1287,64 @@ class EndToEnd(FakeServers):
         self.assertEqual(rc, 143, out + err)
         self.assertIn(("POST", "firewall/alias/reconfigure"), FakeOPNsense.calls)
         self.assertIn("reloaded firewall aliases", out)
+
+    def test_second_sigterm_during_the_alert_still_sends_it(self):
+        guard = self.sigterm_guard()
+        send = s.send_alerts
+
+        def term_then_send(cfg, ok, message):
+            signal.raise_signal(signal.SIGTERM)
+            send(cfg, ok, message)
+        with mock.patch.object(s, "run", lambda *a, **k: signal.raise_signal(signal.SIGTERM)), \
+                mock.patch.object(s, "send_alerts", term_then_send):
+            rc, out, err = self.run_main(self.with_alerts())
+        self.assertEqual(rc, 143, out + err)
+        self.assertIn("/homelab-topic", {p for p, _, _ in FakeAlerts.got})
+        self.assertIs(signal.getsignal(signal.SIGTERM), guard)
+
+    def test_second_sigterm_while_printing_the_stop_still_alerts(self):
+        guard = self.sigterm_guard()
+
+        class TermOnWrite(io.StringIO):
+            fired = False
+
+            def write(self, text):
+                if "stopped by SIGTERM" in text and not TermOnWrite.fired:
+                    TermOnWrite.fired = True
+                    signal.raise_signal(signal.SIGTERM)
+                return super().write(text)
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "config.toml")
+            with open(path, "w") as f:
+                f.write(to_toml(self.with_alerts()))
+            with mock.patch.object(s, "run", lambda *a, **k: signal.raise_signal(signal.SIGTERM)), \
+                    redirect_stdout(io.StringIO()), redirect_stderr(TermOnWrite()):
+                rc = s.main(["-c", path])
+        self.assertEqual(rc, 143)
+        self.assertTrue(TermOnWrite.fired)
+        self.assertIn("/homelab-topic", {p for p, _, _ in FakeAlerts.got})
+        self.assertIs(signal.getsignal(signal.SIGTERM), guard)
+
+    def test_sigterm_stays_ignored_until_the_alert_is_sent(self):
+        # The old handler (SIG_DFL in a real run) only comes back after the alert: in between, a
+        # second SIGTERM would kill the process before it alerts.
+        guard = self.sigterm_guard()
+        events, real_signal, send = [], signal.signal, s.send_alerts
+
+        def record(signum, handler):
+            if signum == signal.SIGTERM:
+                events.append(handler)
+            return real_signal(signum, handler)
+
+        def mark_send(*a):
+            events.append("alert")
+            send(*a)
+        with mock.patch.object(s, "run", lambda *a, **k: signal.raise_signal(signal.SIGTERM)), \
+                mock.patch.object(s, "send_alerts", mark_send), mock.patch.object(s.signal, "signal", record):
+            rc, out, err = self.run_main(self.with_alerts())
+        self.assertEqual(rc, 143, out + err)
+        self.assertEqual(events[events.index("alert"):], ["alert", guard])
+        self.assertNotIn(guard, events[:events.index("alert")])
 
     def test_sigterm_alert_names_a_failed_reload(self):
         self.sigterm_guard()
@@ -1496,11 +1567,28 @@ class Check(FakeServers):
         self.assertIn(("GET", "/api/s/default/rest/user"), FakeUniFi.classic_calls)
 
     def test_bad_ca_file_is_an_error_not_a_traceback(self):
-        cfg = dict(self.cfg, opnsense=dict(self.cfg["opnsense"], url="https://127.0.0.1:9",
-                                           verify_tls="/nonexistent/ca.pem"))
-        rc, out, err = self.run_main(cfg, "--check")
-        self.assertEqual(rc, 1, out + err)
-        self.assertIn("error:", err)
+        with tempfile.NamedTemporaryFile("w", suffix=".pem", delete=False) as f:
+            f.write("not a certificate\n")
+        self.addCleanup(os.remove, f.name)
+        for ca, text in (("/nonexistent/ca.pem", "verify_tls: cannot read CA file /nonexistent/ca.pem: "),
+                         (f.name, f"verify_tls: cannot read CA file {f.name}: ")):
+            for args in ((), ("--check",)):
+                with self.subTest(ca=ca, args=args):
+                    cfg = dict(self.cfg, opnsense=dict(self.cfg["opnsense"], url="https://127.0.0.1:9",
+                                                       verify_tls=ca))
+                    rc, out, err = self.run_main(cfg, *args)
+                    self.assertEqual(rc, 1, out + err)
+                    self.assertIn(f"error: {text}", err)
+
+    def test_verify_tls_of_another_type_is_refused(self):
+        for section in ("opnsense", "unifi"):
+            for args in ((), ("--check",)):
+                with self.subTest(section=section, args=args):
+                    cfg = dict(self.cfg, **{section: dict(self.cfg[section], verify_tls=1)})
+                    rc, out, err = self.run_main(cfg, *args)
+                    self.assertEqual(rc, 1, out + err)
+                    self.assertIn(f"error: config: {section}.verify_tls must be true, false or a CA file's "
+                                  "full path", err)
 
     def test_main_check_sends_no_alerts(self):
         cfg = self.with_alerts()
@@ -1564,16 +1652,31 @@ class Robustness(FakeServers):
             self.assertIn("cannot connect", str(ctx.exception))
 
     def test_bad_alert_url_is_a_warning(self):
-        for url, headers in (("hc-ping.com/uuid", {}), ("http://127.0.0.1:abc/hc", {}),
+        for url, headers in (("http://127.0.0.1:abc/hc", {}),
                              (self.a_url + "/topic", {"Authorization": "Bearer \u20ac"})):
             with self.subTest(url=url):
                 err = io.StringIO()
                 with redirect_stderr(err):
                     s._post(url, "t", headers)
                 self.assertIn("warning: alert to", err.getvalue())
-        rc, out, err = self.run_main(dict(self.cfg, alerts={"healthchecks_url": "hc-ping.com/uuid"}))
+
+    def test_alert_url_without_a_scheme_is_refused_without_showing_it(self):
+        # The topic or ping UUID in the URL is a secret: it must not go to the log.
+        err = io.StringIO()
+        with redirect_stderr(err):
+            s._post("hc-ping.com/SECRET-UUID", "t", {})
+        self.assertEqual(err.getvalue(), "warning: alert not sent: its address doesn't start with http(s)://\n")
+        for key in ("healthchecks_url", "ntfy_url"):
+            for args in ((), ("--check",)):
+                with self.subTest(key=key, args=args):
+                    rc, out, err = self.run_main(dict(self.cfg, alerts={key: "ntfy.sh/SECRET-TOPIC"}), *args)
+                    self.assertEqual(rc, 1, out + err)
+                    self.assertIn(f"error: config: alerts.{key} must start with https:// or http://", err)
+                    self.assertNotIn("SECRET", out + err)
+        # An env: value that isn't set stays a warning of the run's alerts, not a config error.
+        rc, out, err = self.run_main(dict(self.cfg, alerts={"ntfy_url": "env:T_UNSET_NTFY"}), "--only", "vlans")
         self.assertEqual(rc, 0, out + err)
-        self.assertIn("unknown url type", err)
+        s.check_config(dict(self.cfg, alerts={"ntfy_url": "HTTPS://ntfy.sh/t", "healthchecks_url": ""}))
 
     def test_alert_redirect_is_not_followed(self):
         url = self.odd_server(302, [("Location", self.a_url + "/topic")])
@@ -1607,10 +1710,13 @@ class Robustness(FakeServers):
         self.assertIn("error: config: [unifi] has no url", err)
 
     def test_wrong_value_type_is_a_clear_error(self):
+        bools = [("vlans", "enabled"), ("names", "enabled"), ("aliases", "enabled"), ("vlans", "rename"),
+                 ("names", "create_missing"), ("names", "reserve_ip"), ("names", "prune")]
+        self.assertEqual(set(bools), {(sec, key) for sec, key, kind in s.TYPED_KEYS if kind is bool})
         cases = [("vlans", "parents", "vtnet1", "config: vlans.parents must be a list"),
+                 ("vlans", "parents", ["vtnet1", 1], "config: vlans.parents must be a list of card names"),
                  ("vlans", "exclude_tags", 99, "config: vlans.exclude_tags must be a list")]
-        cases += [(sec, key, "false", f"config: {sec}.{key} must be true or false")
-                  for sec, key, kind in s.TYPED_KEYS if kind is bool]
+        cases += [(sec, key, "false", f"config: {sec}.{key} must be true or false") for sec, key in bools]
         cases += [("unifi", "unifi_os", v, 'config: unifi.unifi_os must be true, false or "auto"') for v in ("false", 1)]
         for section, key, value, text in cases:
             with self.subTest(key=f"{section}.{key}", value=value):
@@ -1620,6 +1726,9 @@ class Robustness(FakeServers):
                 self.assertEqual(rc, 1, out + err)
                 self.assertIn(f"error: {text}", err)
                 self.assertTrue(FakeAlerts.got)                       # a run alerts, as for a missing key
+                rc, out, err = self.run_main(cfg, "--check")
+                self.assertEqual(rc, 1, out + err)
+                self.assertIn(f"error: {text}", err)
         for value in (True, False, "auto"):
             s.check_config(dict(self.cfg, unifi=dict(self.cfg["unifi"], unifi_os=value)))
         with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.example.toml"), "rb") as f:
@@ -1840,8 +1949,8 @@ class Setup(FakeServers):
         self.assertIn("API key", out)
         self.assertEqual(s.read_env_file(self.env)["UNIFI_API_KEY"], "key")
 
-    def test_server_label_that_is_not_utf8_is_a_clear_error(self):
-        # Printed before the guard: a UTF-8 terminal refuses a lone surrogate.
+    def test_server_label_that_is_not_utf8_shows_a_question_mark(self):
+        # A UTF-8 terminal refuses a lone surrogate: it is shown as '?', as control characters are.
         call = s.OPNsense._call
 
         def odd_cards(opn, method, path, body=None):
@@ -1852,10 +1961,11 @@ class Setup(FakeServers):
         feed = Answers(*self.happy())
         with mock.patch.object(s.OPNsense, "_call", odd_cards), mock.patch("builtins.input", feed), \
                 mock.patch("getpass.getpass", feed), redirect_stdout(out), redirect_stderr(out):
-            rc = s.main(["--setup", "-c", self.config, "--env-file", self.env])
+            s.main(["--setup", "-c", self.config, "--env-file", self.env])
         out.seek(0)
-        self.assertEqual(rc, 1, out.read())
-        self.assertFalse(os.path.exists(self.config) or os.path.exists(self.env))
+        text = out.read()
+        self.assertIn("  1  vtnet1 [LAN?]\n", text)
+        self.assertNotIn("not valid text", text)
 
     def test_server_text_that_is_not_utf8_writes_nothing(self):
         call = s.OPNsense._call
@@ -1964,6 +2074,27 @@ class Setup(FakeServers):
         self.assertEqual(rc, 130, out)
         self.assertIn("Setup stopped; nothing written.", out)
         self.assert_old_files()
+
+    def test_kept_old_file_gets_the_new_files_mode(self):
+        # An old sync.env that others could read must not stay readable as sync.env.bak.
+        path = os.path.join(self.dir.name, "sync.env")
+        with open(path, "w") as f:
+            f.write("OPN_SECRET=old")
+        os.chmod(path, 0o644)
+        kept = s.write_files([(path, "OPN_SECRET=new", 0o600)])
+        self.assertEqual(kept, [path + ".bak"])
+        self.assertEqual(stat.S_IMODE(os.stat(path + ".bak").st_mode), 0o600)
+        config = os.path.join(self.dir.name, "config.toml")    # each .bak gets its own file's mode
+        for p in (path, config):
+            with open(p, "w") as f:
+                f.write("old")
+            os.chmod(p, 0o644)
+        kept = s.write_files([(path, "new", 0o600), (config, "new", 0o644)])
+        self.assertEqual([stat.S_IMODE(os.stat(k).st_mode) for k in kept], [0o600, 0o644])
+        os.chmod(path, 0o400)                                  # narrowed only, never widened
+        kept = s.write_files([(path, "x", 0o644)])
+        self.assertEqual(kept, [path + ".bak.2"])
+        self.assertEqual(stat.S_IMODE(os.stat(kept[0]).st_mode), 0o400)
 
     def test_write_files_prints_nothing(self):
         # The "Kept the old one" lines come after the swap, from setup, where a Ctrl-C can't misreport them.
@@ -2197,7 +2328,7 @@ class Version(unittest.TestCase):
 
     def test_help_names_the_config_default(self):
         out = io.StringIO()
-        with redirect_stdout(out), mock.patch.dict(os.environ, {"COLUMNS": "200"}), \
+        with redirect_stdout(out), mock.patch.dict(os.environ, {"COLUMNS": "200", "PYTHON_COLORS": "0"}), \
                 self.assertRaises(SystemExit):
             s.main(["--help"])
         self.assertIn("--config CONFIG config file (default: $UNIFI_OPN_SYNC_CONFIG, else ./config.toml)",
