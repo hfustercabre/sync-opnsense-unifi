@@ -1153,15 +1153,20 @@ class EndToEnd(FakeServers):
         self.assertEqual(paths["/homelab-topic"][0].get("Title"), "unifi-opnsense-sync failed")
         self.assertEqual(paths["/homelab-topic"][0].get("Authorization"), "Bearer t")
 
-    def test_main_alert_setting_unset_sends_none(self):
-        # One unset variable in [alerts] stops every alert, the healthchecks ping too.
-        cfg = dict(self.cfg, alerts={"ntfy_url": "env:SURELY_UNSET_43", "healthchecks_url": self.a_url + "/hc"})
-        cfg["unifi"] = dict(cfg["unifi"], api_key="nope")
+    def test_main_alert_setting_unset_skips_that_alert_only(self):
+        # One unset variable in [alerts] stops its own alert; the other still goes.
         os.environ.pop("SURELY_UNSET_43", None)
-        rc, out, err = self.run_main(cfg, "--only", "vlans")
-        self.assertEqual(rc, 1, out + err)
-        self.assertIn("warning: alerts not sent: config refers to environment variable SURELY_UNSET_43", err)
-        self.assertEqual(FakeAlerts.got, [])
+        for unset, other, name, sent in (("ntfy_url", "healthchecks_url", "ntfy", "/hc/fail"),
+                                         ("healthchecks_url", "ntfy_url", "healthchecks", "/hc")):
+            with self.subTest(unset=unset):
+                FakeAlerts.got = []
+                cfg = dict(self.cfg, alerts={unset: "env:SURELY_UNSET_43", other: self.a_url + "/hc"})
+                cfg["unifi"] = dict(cfg["unifi"], api_key="nope")
+                rc, out, err = self.run_main(cfg, "--only", "vlans")
+                self.assertEqual(rc, 1, out + err)
+                self.assertIn(f"warning: {name} alert not sent: config refers to environment variable "
+                              "SURELY_UNSET_43", err)
+                self.assertEqual([p for p, _, _ in FakeAlerts.got], [sent])
 
     def test_main_unexpected_error_alerts(self):
         with mock.patch.object(s, "run", side_effect=KeyError("x")):
@@ -1820,6 +1825,16 @@ class Robustness(FakeServers):
                 self.assertIn(var, err.getvalue())
                 self.assertNotIn("SECRETVAL", err.getvalue())
                 self.assertEqual([p for p, _, _ in FakeAlerts.got], ["/hc/fail"])
+
+    def test_ntfy_token_must_be_text(self):
+        for token in (123, True, ["tk"]):
+            with self.subTest(token=token):
+                for args in ((), ("--check",)):
+                    rc, out, err = self.run_main(dict(self.cfg, alerts={"ntfy_url": self.a_url + "/t",
+                                                                        "ntfy_token": token}), *args)
+                    self.assertEqual(rc, 1, out + err)
+                    self.assertIn("error: config: alerts.ntfy_token must be text", err)
+                self.assert_bad_token_skips_ntfy_only(token, "isn't text")
 
     def test_alert_address_turned_off_with_false_is_quiet(self):
         for value in (False, 0, [], ""):

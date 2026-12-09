@@ -15,9 +15,10 @@ versions: [Semantic Versioning](https://semver.org/).
   control character is refused, naming the key, as `env:` values already are.
 - An alert address with a space, a control character or a user part (`…@`) is refused, and a bad
   address is no longer quoted in the log (its topic or ping key is secret) or stops the run.
-- An ntfy token that isn't plain ASCII is refused, instead of a warning that blamed the address.
-  A bad or unset token skips only the ntfy alert: the healthchecks.io ping still goes.
-- An alert address that isn't text is skipped with a warning instead of a crash.
+- An ntfy token that isn't plain ASCII text is refused, instead of a warning that blamed the
+  address. A bad or unset token skips only the ntfy alert: the healthchecks.io ping still goes.
+- An unset alert address skips only its own alert (it stopped both); one that isn't text is
+  skipped with a warning instead of a crash.
 - Docker: the installer mounts a `ca.pem` next to `compose.yaml` for `verify_tls`, at each
   install and update.
 

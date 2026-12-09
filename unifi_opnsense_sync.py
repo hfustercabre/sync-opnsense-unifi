@@ -966,24 +966,26 @@ def send_alerts(cfg: dict, ok: bool, message: str) -> None:
     if not isinstance(a, dict):
         return
     message = printable(message)
-    try:
-        hc = resolve_secret(a.get("healthchecks_url"))
-        ntfy = resolve_secret(a.get("ntfy_url"))
-    except ConfigError as err:
-        print(f"warning: alerts not sent: {err}", file=sys.stderr)
-        return
-    for key, value in (("healthchecks_url", hc), ("ntfy_url", ntfy)):
-        if value and not isinstance(value, str):            # false or empty: turned off
+    urls: dict[str, str | None] = {}
+    for key, name in (("healthchecks_url", "healthchecks"), ("ntfy_url", "ntfy")):
+        try:                                                    # each on its own: one bad, the other goes
+            value = resolve_secret(a.get(key))
+        except ConfigError as err:                              # names the variable, not its value
+            print(f"warning: {name} alert not sent: {err}", file=sys.stderr)
+            value = None
+        if value and not isinstance(value, str):                # false or empty: turned off
             print(f"warning: alert not sent: alerts.{key} isn't text", file=sys.stderr)
-    hc = hc if isinstance(hc, str) else None
-    ntfy = ntfy if isinstance(ntfy, str) else None
+        urls[key] = value if isinstance(value, str) else None
+    hc, ntfy = urls["healthchecks_url"], urls["ntfy_url"]
     bad_token = None
     try:
         token = resolve_secret(a.get("ntfy_token"))
     except ConfigError as err:                                  # names the variable, not its value
         token, bad_token = None, str(err)
     else:
-        if isinstance(token, str) and CONTROL_RE.search(token):  # written in the config: its error would show it
+        if token and not isinstance(token, str):
+            bad_token = "alerts.ntfy_token isn't text"
+        elif isinstance(token, str) and CONTROL_RE.search(token):  # written in the config: its error would show it
             bad_token = "alerts.ntfy_token holds a line break or control character"
         elif isinstance(token, str) and not token.isascii():    # http.client can't send it
             bad_token = "alerts.ntfy_token must be plain ASCII"
@@ -1755,6 +1757,8 @@ def check_config(cfg: dict) -> None:
         token = resolve_secret(alerts.get("ntfy_token")) if isinstance(alerts, dict) else None
     except ConfigError:                             # a variable not set or bad: the run's alerts warn of it
         token = None
+    if token and not isinstance(token, str):
+        raise ConfigError("config: alerts.ntfy_token must be text")
     if isinstance(token, str) and not token.isascii():
         raise ConfigError("config: alerts.ntfy_token must be plain ASCII")
 
