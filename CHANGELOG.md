@@ -9,18 +9,32 @@ versions: [Semantic Versioning](https://semver.org/).
 
 - A config section that isn't a table (`names = 1`) is named in the error instead of an
   unexpected error or, with `--check`, a traceback.
-- `vlans.exclude_tags` takes VLAN numbers only (`99` or `"99"`): `--check` refuses a name, which
-  failed every run, and forms like `99.0` or `"+99"`.
-- A key, secret, user name, password or ntfy token written in `config.toml` with a line break or
-  control character is refused, naming the key, as `env:` values already are.
-- An alert address with a space, a control character or a user part (`…@`) is refused, and a bad
-  address is no longer quoted in the log (its topic or ping key is secret) or stops the run.
-- An ntfy token that isn't plain ASCII text is refused, instead of a warning that blamed the
-  address. A bad or unset token skips only the ntfy alert: the healthchecks.io ping still goes.
-- An unset alert address skips only its own alert (it stopped both); one that isn't text is
-  skipped with a warning instead of a crash.
-- Docker: the installer mounts a `ca.pem` next to `compose.yaml` for `verify_tls`, at each
-  install and update.
+- `vlans.exclude_tags` takes VLAN numbers only (`99` or `"99"`): runs and `--check` refuse a name
+  (which failed every run) and forms like `99.0` or `"+99"` (which worked).
+- A key, secret, user name, password or ntfy token that isn't text, or is written in
+  `config.toml` with a line break or control character, is refused, naming the key. A UniFi API
+  key or ntfy token that isn't plain ASCII is refused too (its error showed one of its
+  characters).
+- An error that quotes what OPNsense or UniFi answered hides the keys and password sent to them.
+- An alert address is refused, and runs stop with an error naming the key (it used to fail only
+  its alert), when it holds a space or control character (one around it, which worked for ntfy,
+  too), a user part (`…@`), a host that isn't ASCII (write it as `xn--…`), an IPv4 address in an
+  odd form (`192.168.001.010`), or a form Python would misread (`%` or `\` in the host, a bad
+  port). It is never contacted, and warnings name only its host (its topic or ping key is
+  secret). The guided setup asks again instead of writing it, also for a mistyped scheme
+  (`htps://`).
+- An `env:` alert address or ntfy token that is unset or holds a control character skips only
+  its own alert (it stopped both); with a bad token, the healthchecks.io ping still goes. An
+  alert address that isn't text is refused, and its alert skipped instead of a crash.
+- A trailing `/` is dropped from the ntfy address (it has no route for it), as it already was
+  from a healthchecks.io one, now also before a query (`…/?create=1`). A healthchecks.io address
+  with a query gets `/fail` on its path, not in the query, so a failed run is no longer reported
+  as a success.
+- Docker: the installer mounts a `ca.pem` next to `compose.yaml` as `/app/ca.pem` for
+  `verify_tls`, at each install and update (download `install.sh` again to get this), and warns
+  when it isn't a file or others can't read it.
+- When an update's check fails, the installer says which version the runs go on with (Docker:
+  the one before, until the container restarts).
 
 ## [0.1.1] - 2026-12-09
 

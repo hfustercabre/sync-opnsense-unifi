@@ -326,13 +326,13 @@ class InstallTest(unittest.TestCase):
         r = self.run_install("lxc", env={"STUB_USER_EXISTS": "1", "STUB_CHECK_RC": "1", "STUB_ENABLED": "1"})
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertFalse(any(c.startswith("systemctl enable") for c in self.calls()))
-        self.assertIn("Check failed: runs set up before keep going.", r.stdout)
+        self.assertIn("Check failed: runs set up before go on, with this version.", r.stdout)
         self.assertNotIn("Not started:", r.stdout)
 
         # No timer enabled before: nothing keeps going.
         r = self.run_install("lxc", env={"STUB_USER_EXISTS": "1", "STUB_CHECK_RC": "1"})
         self.assertIn("Not started:  fix what is reported above, then: sh install.sh lxc", r.stdout)
-        self.assertNotIn("keep going", r.stdout)
+        self.assertNotIn("Check failed", r.stdout)
 
         r = self.run_install("lxc", env={"STUB_USER_EXISTS": "1", "STUB_NO_READ": "1"})
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -534,7 +534,9 @@ class InstallTest(unittest.TestCase):
         d.mkdir()
         (d / "config.toml").write_text("x\n")
         (d / "sync.env").write_text("SYNC_ARGS=\n")
-        for running, line in (("1", "Check failed: runs set up before keep going."),
+        # The running container keeps the script it started with; a restart mounts the new one.
+        for running, line in (("1", ("Check failed: the running container keeps the version before; "
+                                     "a restart starts this one.")),
                               ("", "Not started:  fix what is reported above")):
             with self.subTest(running=running):
                 self.log.unlink(missing_ok=True)
@@ -590,7 +592,7 @@ class InstallTest(unittest.TestCase):
         inc.write_text("<?php // set up before\n")
         r = self.run_install("opnsense", env={"STUB_CHECK_RC": "1"})
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("Check failed: runs set up before keep going.", r.stdout)
+        self.assertIn("Check failed: runs set up before go on, with this version.", r.stdout)
         self.assertEqual(inc.read_text(), "<?php // set up before\n")
         self.assertFalse(any(str(inc) in c for c in self.calls()))
 
@@ -888,7 +890,8 @@ class InstallTest(unittest.TestCase):
     def test_compose_shows_how_to_mount_a_ca_file(self) -> None:
         # Only the script and config.toml are in the container: a verify_tls CA file needs its own mount.
         compose = (HERE / "deploy/docker/compose.yaml").read_text()
-        self.assertIn("      # - ./ca.pem:/app/ca.pem:ro          # on when ca.pem is here (install.sh)\n", compose)
+        self.assertIn("      # - ./ca.pem:/app/ca.pem:ro          # uncomment when ca.pem is here (install.sh does it)\n",
+                      compose)
         self.assertIn("Docker: a `verify_tls` CA file goes next to `compose.yaml` as `ca.pem`",
                       (HERE / "README.md").read_text())
 
@@ -911,6 +914,44 @@ class InstallTest(unittest.TestCase):
                     compose = (d / "compose.yaml").read_text()
                     self.assertIn("\n      - ./ca.pem:/app/ca.pem:ro\n", compose)
                     self.assertNotIn("# - ./ca.pem", compose)
+                    self.assertNotIn("readable", r.stderr)
+                (d / "compose.yaml").write_text("an older one\n")       # a dry run only says it
+                before, calls = tree(self.root), self.calls()
+                r = self.run_install("docker", "--dry-run", "--dir", str(d), shell=shell)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn(f"+ mount {d}/ca.pem as /app/ca.pem\n", r.stdout)
+                self.assertEqual((tree(self.root), self.calls()), (before, calls))
+
+    def test_docker_ca_pem_others_cant_read_warns(self) -> None:
+        # The container runs as user 65534: it reads the file as "others".
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                self.reset()
+                d = self.root / "appdata" / "sync"
+                d.mkdir(parents=True)
+                (d / "ca.pem").write_text("x\n")
+                (d / "ca.pem").chmod(0o600)
+                r = self.run_install("docker", "--dir", str(d), shell=shell)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn(f"install.sh: warning: {d}/ca.pem isn't readable by all: chmod 644 it.\n", r.stderr)
+                self.assertIn(f"+ mount {d}/ca.pem as /app/ca.pem\n", r.stdout)
+
+    def test_docker_ca_pem_that_isnt_a_file_warns(self) -> None:
+        for shell in SHELLS:
+            for kind in ("folder", "broken link"):
+                with self.subTest(shell=shell, kind=kind):
+                    self.reset()
+                    d = self.root / "appdata" / "sync"
+                    d.mkdir(parents=True)
+                    if kind == "folder":
+                        (d / "ca.pem").mkdir()
+                    else:
+                        (d / "ca.pem").symlink_to(self.tmp / "missing.pem")
+                    r = self.run_install("docker", "--dir", str(d), shell=shell)
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    self.assertIn(f"install.sh: warning: {d}/ca.pem isn't a file: not mounted.\n", r.stderr)
+                    self.assertNotIn("+ mount", r.stdout)
+                    self.assertIn("      # - ./ca.pem:", (d / "compose.yaml").read_text())
 
     def test_docker_ca_file_with_an_older_release_warns_and_installs(self) -> None:
         # Releases before the mount line: install them whole, say the file isn't mounted.

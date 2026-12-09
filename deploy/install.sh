@@ -234,7 +234,11 @@ next_steps() {
         say "  then:         sh install.sh $ns_mode (checks, then starts the runs)"
     elif [ "$READY" = 0 ] && [ "$DRY_RUN" = 0 ] && [ -z "$NO_READ" ]; then
         if "$@" >/dev/null 2>&1; then
-            say "  Check failed: runs set up before keep going."
+            # A running container keeps the script it started with; a restart mounts the new one.
+            case $ns_mode in
+                docker*) say "  Check failed: the running container keeps the version before; a restart starts this one." ;;
+                *) say "  Check failed: runs set up before go on, with this version." ;;
+            esac
             say "  Then:         fix the FAIL lines (Check below), then: sh install.sh $ns_mode"
         else
             say "  Not started:  fix what is reported above, then: sh install.sh $ns_mode"
@@ -325,9 +329,15 @@ install_docker() {
             sed "s|$ca_line.*\$|      - ./ca.pem:/app/ca.pem:ro|" "$TMP/compose.yaml" > "$TMP/compose.ca"
             mv -f "$TMP/compose.ca" "$TMP/compose.yaml"
             CA_MOUNT=1
+            # The container's user (65534) reads it as "others".
+            if [ -z "$(find -H "$DIR/ca.pem" -prune -perm -0004)" ]; then
+                warn "$DIR/ca.pem isn't readable by all: chmod 644 it."
+            fi
         else
             warn "$TAG can't mount $DIR/ca.pem: use a newer release."
         fi
+    elif [ -e "$DIR/ca.pem" ] || [ -L "$DIR/ca.pem" ]; then
+        warn "$DIR/ca.pem isn't a file: not mounted."
     fi
     put "$SCRIPT" "$DIR/$SCRIPT" 0644
     put compose.yaml "$DIR/compose.yaml" 0644
