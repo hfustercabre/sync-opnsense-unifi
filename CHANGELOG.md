@@ -5,6 +5,23 @@ versions: [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- A config section that isn't a table (`names = 1`) is named in the error instead of an
+  unexpected error or, with `--check`, a traceback.
+- `vlans.exclude_tags` takes VLAN numbers only (`99` or `"99"`): `--check` refuses a name, which
+  failed every run, and forms like `99.0` or `"+99"`.
+- A key, secret, user name, password or ntfy token written in `config.toml` with a line break or
+  control character is refused, naming the key, as `env:` values already are.
+- An alert address with a space, a control character or a user part (`…@`) is refused, and a bad
+  address is no longer quoted in the log (its topic or ping key is secret) or stops the run.
+- An ntfy token that isn't plain ASCII text is refused, instead of a warning that blamed the
+  address. A bad or unset token skips only the ntfy alert: the healthchecks.io ping still goes.
+- An unset alert address skips only its own alert (it stopped both); one that isn't text is
+  skipped with a warning instead of a crash.
+- Docker: the installer mounts a `ca.pem` next to `compose.yaml` for `verify_tls`, at each
+  install and update.
+
 ## [0.1.1] - 2026-12-09
 
 ### Added

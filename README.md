@@ -111,6 +111,8 @@ Notes:
 
 - Docker needs Docker Compose (on Unraid: the Compose Manager Plus plugin). Without Python 3.11+
   on the host, the setup runs in a throwaway `python:3.15-slim` container.
+- Docker: a `verify_tls` CA file goes next to `compose.yaml` as `ca.pem`, readable by all (chmod
+  644), with `verify_tls = "/app/ca.pem"`; then run the installer again: it mounts the file.
 - OPNsense: run it over SSH or in the console's shell (option 8); the setup needs a terminal. The job runs
   `configctl unifisync run` every 10 minutes; a run is stopped after 5 minutes, and one that
   starts while the last is still going is skipped. To stop it, remove `unifisync.inc` and run

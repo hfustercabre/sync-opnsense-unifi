@@ -24,6 +24,7 @@ MAKE = HERE / "tools" / "release-assets" / "make.sh"
 SHELLS = ["sh"] + (["/bin/dash"] if os.path.exists("/bin/dash") else [])
 SYS_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 TAG, OLD_TAG, BAD_TAG, NOSUM_TAG = "v9.9.9", "v1.2.3", "v6.6.6", "v5.5.5"
+NOCA_TAG = "v4.4.4"                                       # compose.yaml without the ca.pem line
 ASSETS = [
     "install.sh", "unifi_opnsense_sync.py", "config.example.toml",
     "sync.env.example", "unifi-opnsense-sync.service",
@@ -197,8 +198,13 @@ class InstallTest(unittest.TestCase):
         shutil.copytree(new, nosum)
         sums = (nosum / "SHA256SUMS").read_text().splitlines(keepends=True)
         (nosum / "SHA256SUMS").write_text("".join(ln for ln in sums if not ln.endswith("  run.sh\n")))
+        noca = top / NOCA_TAG
+        shutil.copytree(new, noca)
+        compose = (noca / "compose.yaml").read_text().splitlines(keepends=True)
+        (noca / "compose.yaml").write_text("".join(ln for ln in compose if "ca.pem" not in ln))
+        write_sums(noca)
         cls.server = GitHubServer(("127.0.0.1", 0), FakeGitHub)
-        cls.server.releases = {TAG: new, OLD_TAG: old, BAD_TAG: bad, NOSUM_TAG: nosum}
+        cls.server.releases = {TAG: new, OLD_TAG: old, BAD_TAG: bad, NOSUM_TAG: nosum, NOCA_TAG: noca}
         threading.Thread(target=cls.server.serve_forever, daemon=True).start()
 
     @classmethod
@@ -878,6 +884,50 @@ class InstallTest(unittest.TestCase):
                 self.assertLess(time.monotonic() - started, 3)
         # Time for a run's reloads, after the TERM.
         self.assertIn("    stop_grace_period: 90s\n", (HERE / "deploy/docker/compose.yaml").read_text())
+
+    def test_compose_shows_how_to_mount_a_ca_file(self) -> None:
+        # Only the script and config.toml are in the container: a verify_tls CA file needs its own mount.
+        compose = (HERE / "deploy/docker/compose.yaml").read_text()
+        self.assertIn("      # - ./ca.pem:/app/ca.pem:ro          # on when ca.pem is here (install.sh)\n", compose)
+        self.assertIn("Docker: a `verify_tls` CA file goes next to `compose.yaml` as `ca.pem`",
+                      (HERE / "README.md").read_text())
+
+    def test_docker_mounts_a_ca_file_on_every_install(self) -> None:
+        # The installer replaces compose.yaml on each update: it turns the mount on itself.
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                self.reset()
+                d = self.root / "appdata" / "sync"
+                d.mkdir(parents=True)
+                r = self.run_install("docker", "--dir", str(d), shell=shell)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn("      # - ./ca.pem:", (d / "compose.yaml").read_text())
+                self.assertNotIn("ca.pem as /app/ca.pem", r.stdout)
+                (d / "ca.pem").write_text("x\n")
+                for _ in range(2):                              # the install, then an update
+                    r = self.run_install("docker", "--dir", str(d), shell=shell)
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    self.assertIn(f"+ mount {d}/ca.pem as /app/ca.pem\n", r.stdout)
+                    compose = (d / "compose.yaml").read_text()
+                    self.assertIn("\n      - ./ca.pem:/app/ca.pem:ro\n", compose)
+                    self.assertNotIn("# - ./ca.pem", compose)
+
+    def test_docker_ca_file_with_an_older_release_warns_and_installs(self) -> None:
+        # Releases before the mount line: install them whole, say the file isn't mounted.
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                self.reset()
+                d = self.root / "appdata" / "sync"
+                d.mkdir(parents=True)
+                (d / "ca.pem").write_text("x\n")
+                r = self.run_install("docker", "--dir", str(d), "--release", NOCA_TAG, shell=shell)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn(f"install.sh: warning: {NOCA_TAG} can't mount {d}/ca.pem: "
+                              "use a newer release.\n", r.stderr)
+                self.assertNotIn("+ mount", r.stdout)
+                self.assertEqual(sorted(p.name for p in d.iterdir()),
+                                 ["ca.pem", "compose.yaml", "unifi_opnsense_sync.py"])
+                self.assertNotIn("ca.pem", (d / "compose.yaml").read_text())
 
     def test_unit_is_sandboxed(self) -> None:
         unit = (HERE / "deploy/lxc/unifi-opnsense-sync.service").read_text().splitlines()

@@ -11,6 +11,7 @@ services:
     volumes:
       - ./unifi_opnsense_sync.py:/app/unifi_opnsense_sync.py:ro
       - ./config.toml:/app/config.toml:ro
+      # - ./ca.pem:/app/ca.pem:ro          # on when ca.pem is here (install.sh)
     # $$ keeps the variables for the container's shell instead of Compose. A stop
     # (TERM) reaches a run in progress, which finishes its reloads first.
     command:

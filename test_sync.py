@@ -1153,15 +1153,20 @@ class EndToEnd(FakeServers):
         self.assertEqual(paths["/homelab-topic"][0].get("Title"), "unifi-opnsense-sync failed")
         self.assertEqual(paths["/homelab-topic"][0].get("Authorization"), "Bearer t")
 
-    def test_main_alert_setting_unset_sends_none(self):
-        # One unset variable in [alerts] stops every alert, the healthchecks ping too.
-        cfg = dict(self.cfg, alerts={"ntfy_url": "env:SURELY_UNSET_43", "healthchecks_url": self.a_url + "/hc"})
-        cfg["unifi"] = dict(cfg["unifi"], api_key="nope")
+    def test_main_alert_setting_unset_skips_that_alert_only(self):
+        # One unset variable in [alerts] stops its own alert; the other still goes.
         os.environ.pop("SURELY_UNSET_43", None)
-        rc, out, err = self.run_main(cfg, "--only", "vlans")
-        self.assertEqual(rc, 1, out + err)
-        self.assertIn("warning: alerts not sent: config refers to environment variable SURELY_UNSET_43", err)
-        self.assertEqual(FakeAlerts.got, [])
+        for unset, other, name, sent in (("ntfy_url", "healthchecks_url", "ntfy", "/hc/fail"),
+                                         ("healthchecks_url", "ntfy_url", "healthchecks", "/hc")):
+            with self.subTest(unset=unset):
+                FakeAlerts.got = []
+                cfg = dict(self.cfg, alerts={unset: "env:SURELY_UNSET_43", other: self.a_url + "/hc"})
+                cfg["unifi"] = dict(cfg["unifi"], api_key="nope")
+                rc, out, err = self.run_main(cfg, "--only", "vlans")
+                self.assertEqual(rc, 1, out + err)
+                self.assertIn(f"warning: {name} alert not sent: config refers to environment variable "
+                              "SURELY_UNSET_43", err)
+                self.assertEqual([p for p, _, _ in FakeAlerts.got], [sent])
 
     def test_main_unexpected_error_alerts(self):
         with mock.patch.object(s, "run", side_effect=KeyError("x")):
@@ -1247,8 +1252,9 @@ class EndToEnd(FakeServers):
         with mock.patch.dict(os.environ, {"T_NTFY_TOKEN": "TOKVALUE\n"}):
             rc, out, err = self.run_main(cfg, "--only", "vlans")
         self.assertEqual(rc, 1, out + err)
-        self.assertIn("alerts not sent: environment variable T_NTFY_TOKEN holds", err)
+        self.assertIn("ntfy alert not sent: environment variable T_NTFY_TOKEN holds", err)
         self.assertNotIn("TOKVALUE", out + err + repr(FakeAlerts.got))
+        self.assertEqual([p for p, _, _ in FakeAlerts.got], ["/hc/fail"])          # the ping still goes
 
     def sigterm_guard(self):
         # Without main's own handler, a SIGTERM fails the test instead of killing the test run.
@@ -1735,6 +1741,161 @@ class Robustness(FakeServers):
             example = tomllib.load(f)
         s.check_config(example)                                    # the documented config passes
         s.check_settings(example, list(s.JOBS))
+
+    def test_section_that_is_not_a_table_is_a_clear_error(self):
+        for section in ("vlans", "names", "aliases", "alerts"):
+            for args in ((), ("--check",)):
+                with self.subTest(section=section, args=args):
+                    rc, out, err = self.run_main(dict(self.cfg, **{section: 1}), *args)
+                    self.assertEqual(rc, 1, out + err)
+                    self.assertIn(f"error: config: {section} must be a table ([{section}])", err)
+                    self.assertNotIn("unexpected", err)
+                    self.assertNotIn("Traceback", err)
+
+    def test_exclude_tags_must_be_vlan_numbers(self):
+        for value in (["guest"], [10, "x"], [1.5], [True], [99.0], [" 99"], ["+99"]):     # strict: whole numbers
+            for args in ((), ("--check",)):
+                with self.subTest(value=value, args=args):
+                    cfg = dict(self.cfg, vlans=dict(self.cfg.get("vlans", {}), exclude_tags=value))
+                    rc, out, err = self.run_main(cfg, *args)
+                    self.assertEqual(rc, 1, out + err)
+                    self.assertIn("error: config: vlans.exclude_tags must be a list of VLAN numbers", err)
+        s.check_config(dict(self.cfg, vlans={"exclude_tags": [99, "100"]}))     # a quoted number still works
+
+    def test_alert_url_with_a_user_part_or_bad_form_is_refused(self):
+        cases = [("https://alice:SECRET@ntfy.example/t", "must not hold a user or password (…@)"),
+                 ("https://SECRET@ntfy.example/t", "must not hold a user or password (…@)"),
+                 ("https://[SECRET/x", "isn't a valid address")]
+        for key in ("healthchecks_url", "ntfy_url"):
+            for url, why in cases:
+                for args in ((), ("--check",)):
+                    with self.subTest(key=key, url=url, args=args):
+                        rc, out, err = self.run_main(dict(self.cfg, alerts={key: url}), *args)
+                        self.assertEqual(rc, 1, out + err)
+                        self.assertIn(f"error: config: alerts.{key} {why}", err)
+                        self.assertNotIn("SECRET", out + err)
+                        self.assertNotIn("Traceback", err)
+
+    def test_alert_warning_names_the_host_only(self):
+        # A user part is a secret (not sent); a bad address must not stop the run; control characters show as ?.
+        for url, start in (("http://alice:SECRET@127.0.0.1:9/t", "alert not sent: its address holds a user"),
+                           ("http://SECRET@127.0.0.1:9/t", "alert not sent: its address holds a user"),
+                           ("http://ho\x1bst:9/x", "alert to ho?st:9 failed: ")):
+            with self.subTest(url=url):
+                err = io.StringIO()
+                with redirect_stderr(err):
+                    s._post(url, "t", {})
+                self.assertTrue(err.getvalue().startswith(f"warning: {start}"), err.getvalue())
+                self.assertNotIn("SECRET", err.getvalue())
+                self.assertNotIn("\x1b", err.getvalue())
+
+    def test_ntfy_token_must_be_ascii(self):
+        # http.client can't send it, and the error blamed the address.
+        for args in ((), ("--check",)):
+            with self.subTest(args=args):
+                rc, out, err = self.run_main(dict(self.cfg, alerts={"ntfy_url": self.a_url + "/t",
+                                                                    "ntfy_token": "tk_abc\u2019"}), *args)
+                self.assertEqual(rc, 1, out + err)
+                self.assertIn("error: config: alerts.ntfy_token must be plain ASCII", err)
+        self.assert_bad_token_skips_ntfy_only("tk_\u2019", "must be plain ASCII")
+
+    def assert_bad_token_skips_ntfy_only(self, token, why):
+        """send_alerts with a bad token: ntfy skipped with a warning, the healthchecks ping still sent."""
+        FakeAlerts.got = []
+        err = io.StringIO()
+        with redirect_stderr(err):
+            s.send_alerts({"alerts": {"ntfy_url": self.a_url + "/t", "healthchecks_url": self.a_url + "/hc",
+                                      "ntfy_token": token}}, False, "x")
+        self.assertEqual(err.getvalue(), f"warning: ntfy alert not sent: alerts.ntfy_token {why}\n")
+        self.assertEqual([p for p, _, _ in FakeAlerts.got], ["/hc/fail"])
+
+    def test_bad_env_token_skips_ntfy_only(self):
+        # Unset or holding a line break: the healthchecks ping still goes.
+        os.environ["TEST_BAD_TOKEN"] = "SECRETVAL\nX"
+        self.addCleanup(os.environ.pop, "TEST_BAD_TOKEN", None)
+        for var, why in (("TEST_BAD_TOKEN", "holds a line break or control character"),
+                         ("TEST_TOKEN_NOT_SET", "is not set")):
+            with self.subTest(var=var):
+                FakeAlerts.got = []
+                err = io.StringIO()
+                with redirect_stderr(err):
+                    s.send_alerts({"alerts": {"ntfy_url": self.a_url + "/t", "healthchecks_url": self.a_url + "/hc",
+                                              "ntfy_token": f"env:{var}"}}, False, "x")
+                self.assertTrue(err.getvalue().startswith("warning: ntfy alert not sent: "), err.getvalue())
+                self.assertIn(var, err.getvalue())
+                self.assertNotIn("SECRETVAL", err.getvalue())
+                self.assertEqual([p for p, _, _ in FakeAlerts.got], ["/hc/fail"])
+
+    def test_ntfy_token_must_be_text(self):
+        for token in (123, True, ["tk"]):
+            with self.subTest(token=token):
+                for args in ((), ("--check",)):
+                    rc, out, err = self.run_main(dict(self.cfg, alerts={"ntfy_url": self.a_url + "/t",
+                                                                        "ntfy_token": token}), *args)
+                    self.assertEqual(rc, 1, out + err)
+                    self.assertIn("error: config: alerts.ntfy_token must be text", err)
+                self.assert_bad_token_skips_ntfy_only(token, "isn't text")
+
+    def test_alert_address_turned_off_with_false_is_quiet(self):
+        for value in (False, 0, [], ""):
+            with self.subTest(value=value):
+                err = io.StringIO()
+                with redirect_stderr(err):
+                    s.send_alerts({"alerts": {"healthchecks_url": value, "ntfy_url": value}}, False, "x")
+                self.assertEqual(err.getvalue(), "")
+
+    def test_alert_address_that_cant_be_parsed_is_not_sent(self):
+        # Python would still look up its host part, a secret, in DNS.
+        for url in ("http://alice:SECRET@[::1/x", "http://[SECRET/x"):
+            with self.subTest(url=url):
+                err = io.StringIO()
+                with mock.patch.object(s.socket, "getaddrinfo", side_effect=AssertionError("looked up")) as look, \
+                        redirect_stderr(err):
+                    s._post(url, "t", {})
+                self.assertEqual(err.getvalue(), "warning: alert not sent: its address isn't valid\n")
+                look.assert_not_called()
+
+    def test_alert_address_that_isnt_text_is_skipped(self):
+        for key in ("healthchecks_url", "ntfy_url"):
+            for value in (5, True, ["x"]):
+                with self.subTest(key=key, value=value):
+                    rc, out, err = self.run_main(dict(self.cfg, alerts={key: value}))
+                    self.assertEqual(rc, 1, out + err)
+                    self.assertNotIn("Traceback", err)
+                    self.assertIn(f"warning: alert not sent: alerts.{key} isn't text\n", err)
+
+    def test_alert_url_with_a_space_or_control_character_is_refused_without_showing_it(self):
+        # Python's error would quote the URL, and its topic or ping UUID is a secret.
+        for key in ("healthchecks_url", "ntfy_url"):
+            for url in ("https://hc-ping.com/SECRET-ID x", "https://hc-ping.com/SECRET-ID\t", "https://h/SECRET\u2028"):
+                for args in ((), ("--check",)):
+                    with self.subTest(key=key, url=url, args=args):
+                        rc, out, err = self.run_main(dict(self.cfg, alerts={key: url}), *args)
+                        self.assertEqual(rc, 1, out + err)
+                        self.assertIn(f"error: config: alerts.{key} holds a space or control character", err)
+                        self.assertNotIn("SECRET", out + err)
+        err = io.StringIO()
+        with redirect_stderr(err):
+            s._post("http://127.0.0.1:9/SECRET-ID x/fail", "t", {})
+        self.assertEqual(err.getvalue(), "warning: alert to 127.0.0.1:9 failed: its address isn't valid\n")
+
+    def test_literal_secret_with_a_line_break_is_refused_without_showing_it(self):
+        # As env: values are: an api_key or ntfy_token with one would be quoted whole in an error.
+        cases = [("opnsense", "key"), ("opnsense", "secret"), ("unifi", "api_key"), ("unifi", "username"),
+                 ("unifi", "password"), ("alerts", "ntfy_token")]
+        for section, key in cases:
+            for args in ((), ("--check",)):
+                with self.subTest(key=f"{section}.{key}", args=args):
+                    cfg = self.with_alerts()
+                    cfg[section] = dict(cfg.get(section, {}), **{key: "SECRET\nVALUE"})
+                    FakeAlerts.got = []
+                    rc, out, err = self.run_main(cfg, *args)
+                    self.assertEqual(rc, 1, out + err)
+                    self.assertIn(f"error: config: {section}.{key} holds a line break or control character", err)
+                    self.assertNotIn("SECRET", out + err + repr(FakeAlerts.got))
+        self.assert_bad_token_skips_ntfy_only("TOK\nEN", "holds a line break or control character")
+        with redirect_stderr(io.StringIO()):
+            s.send_alerts({"alerts": 1}, False, "x")                          # not a table: no crash
 
     def test_self_hosted_app_starting_is_not_unifi_os(self):
         FakeUniFi.mode, FakeUniFi.starting = "legacy", True

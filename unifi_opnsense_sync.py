@@ -88,6 +88,11 @@ PF_RESERVED = frozenset({
 DIRECTIONS = ("opnsense_to_unifi", "unifi_to_opnsense")
 JOBS = ("vlans", "names", "aliases")
 DEFAULT_JOBS = ",".join(JOBS)
+# Optional config sections: each a table when present (check_config).
+SECTIONS = ("vlans", "names", "aliases", "alerts")
+# Secrets written in the config: control characters refused, as in env: values (check_config).
+SECRET_KEYS = (("opnsense", "key"), ("opnsense", "secret"), ("unifi", "api_key"), ("unifi", "username"),
+               ("unifi", "password"), ("alerts", "ntfy_token"))
 # Config keys that must have one type (check_config).
 TYPED_KEYS = (("vlans", "enabled", bool), ("names", "enabled", bool), ("aliases", "enabled", bool),
               ("vlans", "parents", list), ("vlans", "exclude_tags", list), ("vlans", "rename", bool),
@@ -957,15 +962,36 @@ def apply(plan: Plan, opn: OPNsense, classic: UniFiClassic, nets_api: Any, direc
 
 def send_alerts(cfg: dict, ok: bool, message: str) -> None:
     """healthchecks.io ping after every run (…/fail when it failed); ntfy message on failure."""
-    a = cfg.get("alerts") or {}
-    message = printable(message)
-    try:
-        hc = resolve_secret(a.get("healthchecks_url"))
-        ntfy = resolve_secret(a.get("ntfy_url"))
-        token = resolve_secret(a.get("ntfy_token"))
-    except ConfigError as err:
-        print(f"warning: alerts not sent: {err}", file=sys.stderr)
+    a = cfg.get("alerts")
+    if not isinstance(a, dict):
         return
+    message = printable(message)
+    urls: dict[str, str | None] = {}
+    for key, name in (("healthchecks_url", "healthchecks"), ("ntfy_url", "ntfy")):
+        try:                                                    # each on its own: one bad, the other goes
+            value = resolve_secret(a.get(key))
+        except ConfigError as err:                              # names the variable, not its value
+            print(f"warning: {name} alert not sent: {err}", file=sys.stderr)
+            value = None
+        if value and not isinstance(value, str):                # false or empty: turned off
+            print(f"warning: alert not sent: alerts.{key} isn't text", file=sys.stderr)
+        urls[key] = value if isinstance(value, str) else None
+    hc, ntfy = urls["healthchecks_url"], urls["ntfy_url"]
+    bad_token = None
+    try:
+        token = resolve_secret(a.get("ntfy_token"))
+    except ConfigError as err:                                  # names the variable, not its value
+        token, bad_token = None, str(err)
+    else:
+        if token and not isinstance(token, str):
+            bad_token = "alerts.ntfy_token isn't text"
+        elif isinstance(token, str) and CONTROL_RE.search(token):  # written in the config: its error would show it
+            bad_token = "alerts.ntfy_token holds a line break or control character"
+        elif isinstance(token, str) and not token.isascii():    # http.client can't send it
+            bad_token = "alerts.ntfy_token must be plain ASCII"
+    if bad_token and ntfy and not ok:                           # the healthchecks ping still goes
+        print(f"warning: ntfy alert not sent: {bad_token}", file=sys.stderr)
+        ntfy = None
     if hc:
         _post(hc.rstrip("/") + ("" if ok else "/fail"), message[:10000], {})
     if ntfy and not ok:
@@ -975,10 +1001,23 @@ def send_alerts(cfg: dict, ok: bool, message: str) -> None:
         _post(ntfy, message[:4000], headers)
 
 
+def _host(url: str) -> str:
+    """An alert address's host and port, for messages: its path is secret (_post refuses a user part)."""
+    return printable(urllib.parse.urlsplit(url).netloc) or "?"
+
+
 def _post(url: str, text: str, headers: dict[str, str]) -> None:
     if not url.lower().startswith(("https://", "http://")):
         # urllib's error would hold the whole URL, and its topic or ping UUID is a secret.
         print("warning: alert not sent: its address doesn't start with http(s)://", file=sys.stderr)
+        return
+    try:
+        user_part = "@" in urllib.parse.urlsplit(url).netloc
+    except ValueError:                              # http.client would still look its host part up
+        print("warning: alert not sent: its address isn't valid", file=sys.stderr)
+        return
+    if user_part:
+        print("warning: alert not sent: its address holds a user or password (…@)", file=sys.stderr)
         return
     try:
         req = urllib.request.Request(url, data=text.encode(), method="POST", headers=headers)
@@ -987,9 +1026,12 @@ def _post(url: str, text: str, headers: dict[str, str]) -> None:
             resp.read()
     except urllib.error.HTTPError as err:
         err.close()
-        print(f"warning: alert to {urllib.parse.urlsplit(url).netloc} failed: {printable(err)}", file=sys.stderr)
-    except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as err:
-        print(f"warning: alert to {urllib.parse.urlsplit(url).netloc} failed: {printable(err)}", file=sys.stderr)
+        print(f"warning: alert to {_host(url)} failed: {printable(err)}", file=sys.stderr)
+    except (http.client.InvalidURL, ValueError):     # its text quotes the URL
+        print(f"warning: alert to {_host(url)} failed: its address isn't valid",
+              file=sys.stderr)
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as err:
+        print(f"warning: alert to {_host(url)} failed: {printable(err)}", file=sys.stderr)
 
 
 # --------------------------------------------------------------------------- env file
@@ -1667,6 +1709,13 @@ def check_config(cfg: dict) -> None:
         missing = [k for k in keys if not cfg[section].get(k)]
         if missing:
             raise ConfigError(f"config: [{section}] has no {', '.join(missing)}")
+    for section in SECTIONS:
+        if section in cfg and not isinstance(cfg[section], dict):
+            raise ConfigError(f"config: {section} must be a table ([{section}])")
+    for section, key in SECRET_KEYS:
+        value = cfg.get(section, {}).get(key)
+        if isinstance(value, str) and not value.startswith("env:") and CONTROL_RE.search(value):
+            raise ConfigError(f"config: {section}.{key} holds a line break or control character")
     # A quoted "false" would count as true, and a string parents would match no card.
     for section, key, kind in TYPED_KEYS:
         sec = cfg.get(section)
@@ -1676,6 +1725,10 @@ def check_config(cfg: dict) -> None:
     vlans = cfg.get("vlans")
     if isinstance(vlans, dict) and not all(isinstance(p, str) for p in vlans.get("parents") or []):
         raise ConfigError("config: vlans.parents must be a list of card names")
+    if isinstance(vlans, dict) and not all((isinstance(t, int) and not isinstance(t, bool))
+                                           or (isinstance(t, str) and t.isdigit() and t.isascii())
+                                           for t in vlans.get("exclude_tags") or []):
+        raise ConfigError("config: vlans.exclude_tags must be a list of VLAN numbers")
     unifi_os = cfg["unifi"].get("unifi_os", "auto")
     if not isinstance(unifi_os, bool) and unifi_os != "auto":
         raise ConfigError('config: unifi.unifi_os must be true, false or "auto"')
@@ -1686,10 +1739,28 @@ def check_config(cfg: dict) -> None:
     for key in ("healthchecks_url", "ntfy_url"):
         try:
             url = resolve_secret(alerts.get(key)) if isinstance(alerts, dict) else None
-        except ConfigError:                         # a variable not set: the run's alerts warn of it
+        except ConfigError:                         # a variable not set or bad: the run's alerts warn of it
             continue
+        # Python's error would quote the URL, and its topic or ping UUID is a secret.
+        if isinstance(url, str) and (re.search(r"\s", url) or CONTROL_RE.search(url)):
+            raise ConfigError(f"config: alerts.{key} holds a space or control character")
+        if isinstance(url, str):
+            try:
+                netloc = urllib.parse.urlsplit(url).netloc
+            except ValueError:
+                raise ConfigError(f"config: alerts.{key} isn't a valid address") from None
+            if "@" in netloc:                       # a secret warnings would show
+                raise ConfigError(f"config: alerts.{key} must not hold a user or password (…@)")
         if url and not str(url).lower().startswith(("https://", "http://")):
             raise ConfigError(f"config: alerts.{key} must start with https:// or http://")
+    try:
+        token = resolve_secret(alerts.get("ntfy_token")) if isinstance(alerts, dict) else None
+    except ConfigError:                             # a variable not set or bad: the run's alerts warn of it
+        token = None
+    if token and not isinstance(token, str):
+        raise ConfigError("config: alerts.ntfy_token must be text")
+    if isinstance(token, str) and not token.isascii():
+        raise ConfigError("config: alerts.ntfy_token must be plain ASCII")
 
 
 def check_settings(cfg: dict, jobs: list[str]) -> None:
