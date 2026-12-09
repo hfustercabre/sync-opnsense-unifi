@@ -9,10 +9,12 @@ import hashlib
 import http.server
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -21,7 +23,7 @@ INSTALL = HERE / "deploy" / "install.sh"
 MAKE = HERE / "tools" / "release-assets" / "make.sh"
 SHELLS = ["sh"] + (["/bin/dash"] if os.path.exists("/bin/dash") else [])
 SYS_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
-TAG, OLD_TAG, BAD_TAG = "v9.9.9", "v1.2.3", "v6.6.6"
+TAG, OLD_TAG, BAD_TAG, NOSUM_TAG = "v9.9.9", "v1.2.3", "v6.6.6", "v5.5.5"
 ASSETS = [
     "install.sh", "unifi_opnsense_sync.py", "config.example.toml",
     "sync.env.example", "unifi-opnsense-sync.service",
@@ -41,16 +43,18 @@ STUBS = {
     "configctl": "",
     "id": 'case $1 in -u) echo "${STUB_UID:-0}"; exit 0;; -g) echo 0; exit 0;; esac\n'
           '[ -n "${STUB_USER_EXISTS:-}" ]\n',
-    "docker": '[ -z "${STUB_NO_COMPOSE:-}" ]\n',
+    "docker": '[ -z "${STUB_NO_COMPOSE:-}" ] || exit 1\n'
+              'case $* in *--check*) exit "${STUB_CHECK_RC:-0}";;\n'
+              '  *" ps -q") [ -z "${STUB_RUNNING:-}" ] || echo 0123abcd;; esac\n',
     "python3": "exit 1\n",  # no host Python 3.11+ (docker mode)
     "runuser": '[ -z "${STUB_NO_READ:-}" ]\n',
 }
 
-# Python 3.11+ for the lxc/opnsense checks. Logged: a "--check" run (exit
-# $STUB_CHECK_RC) and a "--setup" run, which creates the files it was given
-# (exit $STUB_SETUP_RC), or is stopped by Ctrl-C first ($STUB_SETUP_INT).
+# Python 3.11+ for the lxc/opnsense checks (-c, -I: the real one). Logged: a
+# "--check" run (exit $STUB_CHECK_RC) and a "--setup" run, which creates the
+# files it was given (exit $STUB_SETUP_RC), or is stopped by Ctrl-C first ($STUB_SETUP_INT).
 PY_STUB = f"""#!/bin/sh
-case $1 in -c) exec "{sys.executable}" "$@";; esac
+case $1 in -c|-I) exec "{sys.executable}" "$@";; esac
 echo "python3 $*" >> "$STUB_LOG"
 case $* in *--check*) exit "${{STUB_CHECK_RC:-0}}";; esac
 if [ -n "${{STUB_SETUP_INT:-}}" ]; then kill -INT 0; sleep 2; fi
@@ -78,6 +82,25 @@ if [ -n "$v" ] && [ -z "$a" ]; then
   [ -z "$loc" ] || echo "302 redirect to $loc" >&2
 fi
 exec /usr/bin/curl -fsSL -o "$out" "$1"
+"""
+
+# wget as install.sh uses it: -S prints the headers (to stderr), with no
+# redirect followed (--max-redirect=0); else -O FILE gets the download.
+WGET_STUB = """#!/bin/sh
+s= out=
+while [ $# -gt 1 ]; do
+  case $1 in -S) s=1;; -T|-t) shift;; -O) shift; out=$1;; esac
+  shift
+done
+if [ -n "$s" ]; then /usr/bin/curl -sS -o /dev/null -D - "$1" >&2; exit 8; fi
+exec /usr/bin/curl -fsS -o "$out" "$1"
+"""
+
+# BSD sha256 as install.sh uses it: sha256 -q FILE prints the digest only.
+SHA256_STUB = f"""#!/bin/sh
+echo "sha256 $*" >> "$STUB_LOG"
+[ $# = 2 ] && [ "$1" = -q ] || exit 64
+exec "{sys.executable}" -I -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$2"
 """
 
 
@@ -163,15 +186,19 @@ class InstallTest(unittest.TestCase):
         cls.assets_dir = tempfile.TemporaryDirectory()
         top = Path(cls.assets_dir.name)
         new = top / TAG
-        r = subprocess.run(["sh", str(MAKE), str(new), TAG], check=False, capture_output=True,
+        r = subprocess.run(["sh", str(MAKE), str(new)], check=False, capture_output=True,
                            text=True, timeout=30)
         assert r.returncode == 0, r.stderr
         old, bad = top / OLD_TAG, top / BAD_TAG
         copy_release(new, old, "# old release\n")
         write_sums(old)
         copy_release(new, bad, "# tampered\n")             # SHA256SUMS left as is
+        nosum = top / NOSUM_TAG                           # SHA256SUMS without run.sh
+        shutil.copytree(new, nosum)
+        sums = (nosum / "SHA256SUMS").read_text().splitlines(keepends=True)
+        (nosum / "SHA256SUMS").write_text("".join(ln for ln in sums if not ln.endswith("  run.sh\n")))
         cls.server = GitHubServer(("127.0.0.1", 0), FakeGitHub)
-        cls.server.releases = {TAG: new, OLD_TAG: old, BAD_TAG: bad}
+        cls.server.releases = {TAG: new, OLD_TAG: old, BAD_TAG: bad, NOSUM_TAG: nosum}
         threading.Thread(target=cls.server.serve_forever, daemon=True).start()
 
     @classmethod
@@ -303,9 +330,55 @@ class InstallTest(unittest.TestCase):
 
         r = self.run_install("lxc", env={"STUB_USER_EXISTS": "1", "STUB_NO_READ": "1"})
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn(f"runuser -u unifisync -- test -r {etc}/config.toml", self.log.read_text())
+        self.assertIn(f"runuser -u unifisync -- {self.root}/usr/bin/python3 -I -c", self.log.read_text())
+        self.assertIn("+ check unifisync can read the config\n", r.stdout)
+        self.assertNotIn("import os", r.stdout)
         self.assertIn("User unifisync can't read", r.stdout)
         self.assertEqual(sum(c.startswith("systemctl enable") for c in self.calls()), 0)
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads any file")
+    def test_lxc_service_user_must_read_the_ca_file(self) -> None:
+        self.py_stub("usr/bin/python3")
+        # runuser runs the command as this user, who can't read a mode-000 file.
+        write_exe(self.bin / "runuser", '#!/bin/sh\necho "runuser $*" >> "$STUB_LOG"\nshift 3\nexec "$@"\n')
+        etc = self.root / "etc/unifi-opnsense-sync"
+        etc.mkdir(parents=True)
+        ca = etc / "ca.pem"                                   # /etc/unifi-opnsense-sync/ca.pem under the fake /
+        ca.write_text("x\n")
+        (etc / "config.toml").write_text('[opnsense]\nverify_tls = "/etc/unifi-opnsense-sync/ca.pem"\n'
+                                         '[unifi]\nverify_tls = false\n')
+        for mode, enabled in ((0o000, False), (0o644, True)):
+            with self.subTest(mode=oct(mode)):
+                self.log.unlink(missing_ok=True)
+                ca.chmod(mode)
+                r = self.run_install("lxc", env={"STUB_USER_EXISTS": "1"})
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual("systemctl enable --now unifi-opnsense-sync.timer" in self.calls(), enabled)
+                self.assertEqual(f"User unifisync can't read {etc}/config.toml or a CA file it names: "
+                                 "chmod 644 them, then: sh install.sh lxc" in r.stdout, not enabled)
+
+    def test_lxc_ca_file_path_the_service_can_use(self) -> None:
+        # The service runs sandboxed (ProtectHome) from /: a CA under /home or /root, or a
+        # relative one, passes a plain read check but fails on every run.
+        self.py_stub("usr/bin/python3")
+        write_exe(self.bin / "runuser", '#!/bin/sh\necho "runuser $*" >> "$STUB_LOG"\nshift 3\nexec "$@"\n')
+        etc = self.root / "etc/unifi-opnsense-sync"
+        etc.mkdir(parents=True)
+        (etc / "ca-link.pem").symlink_to("/run/user/0/ca.pem")     # fine as written, hidden once followed
+        (self.root / "run/user/0").mkdir(parents=True)
+        (self.root / "run/user/0/ca.pem").write_text("x\n")
+        (etc / "ca-rel-link.pem").symlink_to("../../run/user/0/ca.pem")
+        for path in ("/home/admin/ca.pem", "/root/ca.pem", "certs/ca.pem", "/tmp/ca.pem", "/var/tmp/ca.pem",
+                     "/run/user/0/ca.pem", "//home/a/ca.pem", "/etc/unifi-opnsense-sync/ca-link.pem",
+                     "/etc/unifi-opnsense-sync/ca-rel-link.pem"):
+            with self.subTest(path=path):
+                self.log.unlink(missing_ok=True)
+                (etc / "config.toml").write_text(f'[opnsense]\nverify_tls = "{path}"\n[unifi]\nverify_tls = false\n')
+                r = self.run_install("lxc", env={"STUB_USER_EXISTS": "1"})
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertNotIn("systemctl enable --now unifi-opnsense-sync.timer", self.calls())
+                self.assertIn("verify_tls: use a full path outside /home, /root, /tmp, /var/tmp and /run/user, "
+                              f"e.g. {etc}/ca.pem; then: sh install.sh lxc", r.stdout)
 
     def test_lxc_setup_at_a_terminal(self) -> None:
         self.py_stub("usr/bin/python3")
@@ -358,16 +431,21 @@ class InstallTest(unittest.TestCase):
 
     def test_lxc_needs_root(self) -> None:
         self.py_stub("usr/bin/python3")
+        before = tree(self.root)
         r = self.run_install("lxc", env={"STUB_UID": "1000"})
         self.assertEqual(r.returncode, 1)
         self.assertIn("root", r.stderr)
-        self.assertEqual(tree(self.root)[-1][0], "usr/bin/python3")
+        self.assertEqual(tree(self.root), before)
+        self.assertEqual(self.calls(), [])
 
     def test_lxc_needs_python_311(self) -> None:
         write_exe(self.root / "usr/bin/python3", "#!/bin/sh\nexit 1\n")
+        before = tree(self.root)
         r = self.run_install("lxc")
         self.assertEqual(r.returncode, 1)
         self.assertIn("Python 3.11", r.stderr)
+        self.assertEqual(tree(self.root), before)
+        self.assertEqual(self.calls(), [])
 
     # ---- docker ----
 
@@ -411,6 +489,50 @@ class InstallTest(unittest.TestCase):
         self.assertIn("Compose Manager Plus", r.stderr)
         self.assertFalse(d.exists())
 
+    def plant_link(self, d: Path, mode: int) -> Path:
+        """d (mode) holding the script's .new as a link to a victim file; returns the victim."""
+        d.mkdir()
+        d.chmod(mode)
+        victim = self.tmp / "victim"
+        victim.write_text("mine\n")
+        (d / "unifi_opnsense_sync.py.new").symlink_to(victim)
+        return victim
+
+    def test_docker_refuses_a_dir_others_can_write(self) -> None:
+        for mode in (0o777, 0o775):
+            with self.subTest(mode=oct(mode)):
+                d = self.tmp / f"shared{mode:o}"
+                victim = self.plant_link(d, mode)
+                r = self.run_install("docker", "--dir", str(d))
+                self.assertEqual(r.returncode, 1)
+                self.assertIn(f"{d} is writable by others: chmod go-w it.", r.stderr)
+                self.assertEqual(victim.read_text(), "mine\n")
+                self.assertEqual(self.calls(), [])
+
+    def test_docker_replaces_a_planted_link(self) -> None:
+        d = self.tmp / "mine"
+        victim = self.plant_link(d, 0o755)
+        r = self.run_install("docker", "--dir", str(d))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(victim.read_text(), "mine\n")
+        script = d / "unifi_opnsense_sync.py"
+        self.assertFalse(script.is_symlink())
+        self.assertEqual(script.read_bytes(), (HERE / "unifi_opnsense_sync.py").read_bytes())
+
+    def test_docker_failed_check_starts_nothing(self) -> None:
+        d = self.tmp / "d"
+        d.mkdir()
+        (d / "config.toml").write_text("x\n")
+        (d / "sync.env").write_text("SYNC_ARGS=\n")
+        for running, line in (("1", "Check failed: runs set up before keep going."),
+                              ("", "Not started:  fix what is reported above")):
+            with self.subTest(running=running):
+                self.log.unlink(missing_ok=True)
+                r = self.run_install("docker", "--dir", str(d), env={"STUB_CHECK_RC": "1", "STUB_RUNNING": running})
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn(line, r.stdout)
+                self.assertFalse(any("up -d" in c for c in self.calls()))
+
     # ---- opnsense ----
 
     def test_opnsense_installs(self) -> None:
@@ -448,6 +570,20 @@ class InstallTest(unittest.TestCase):
                 self.assertIn(str(inc), calls[-3])
                 self.assertEqual(calls[-2:], ["service configd restart", "configctl cron restart"])
 
+    def test_opnsense_failed_check_keeps_the_job(self) -> None:
+        self.opnsense()
+        app = self.root / "usr/local/etc/unifi-opnsense-sync"
+        app.mkdir(parents=True)
+        (app / "config.toml").write_text("x\n")
+        inc = self.root / "usr/local/etc/inc/plugins.inc.d/unifisync.inc"
+        inc.parent.mkdir(parents=True)
+        inc.write_text("<?php // set up before\n")
+        r = self.run_install("opnsense", env={"STUB_CHECK_RC": "1"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Check failed: runs set up before keep going.", r.stdout)
+        self.assertEqual(inc.read_text(), "<?php // set up before\n")
+        self.assertFalse(any(str(inc) in c for c in self.calls()))
+
     def test_opnsense_needs_opnsense(self) -> None:
         r = self.run_install("opnsense")
         self.assertEqual(r.returncode, 1)
@@ -455,12 +591,18 @@ class InstallTest(unittest.TestCase):
 
     # ---- releases ----
 
-    def test_version_picks_that_release(self) -> None:
-        self.opnsense()
-        r = self.run_install("opnsense", "--version", OLD_TAG)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        script = self.root / "usr/local/etc/unifi-opnsense-sync/unifi_opnsense_sync.py"
-        self.assertTrue(script.read_text().endswith("# old release\n"))
+    def test_release_picks_that_release(self) -> None:
+        for option in ("--release", "--version"):                # --version: the 0.1.0 name
+            with self.subTest(option=option):
+                self.reset()
+                self.opnsense()
+                r = self.run_install("opnsense", option, OLD_TAG)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                script = self.root / "usr/local/etc/unifi-opnsense-sync/unifi_opnsense_sync.py"
+                self.assertTrue(script.read_text().endswith("# old release\n"))
+        r = self.run_install("opnsense", "--release")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("--release needs a tag, like v0.1.0.", r.stderr)
 
     def test_tampered_asset_installs_nothing(self) -> None:
         for shell in SHELLS:
@@ -468,7 +610,7 @@ class InstallTest(unittest.TestCase):
                 self.reset()
                 self.opnsense()
                 before = tree(self.root)
-                r = self.run_install("opnsense", "--version", BAD_TAG, shell=shell)
+                r = self.run_install("opnsense", "--release", BAD_TAG, shell=shell)
                 self.assertEqual(r.returncode, 1)
                 self.assertIn("Checksum mismatch: unifi_opnsense_sync.py", r.stderr)
                 self.assertEqual(tree(self.root), before)
@@ -498,17 +640,46 @@ class InstallTest(unittest.TestCase):
                     self.assertIn(f"(HTTP {status})", r.stderr)
                     self.assertEqual(self.calls(), [])
 
-    def no_curl_path(self) -> str:
-        """A PATH of the stubs and the system's commands, without curl and wget."""
-        sysbin = self.tmp / "sys"
-        sysbin.mkdir()
+    def path_without(self, *names: str) -> str:
+        """A PATH of the stubs and the system's commands, without names."""
+        sysbin = Path(tempfile.mkdtemp(dir=self.tmp))
         for d in SYS_PATH.split(":"):
             if not os.path.isdir(d):
                 continue
             for name in os.listdir(d):
-                if name not in ("curl", "wget", "fetch") and not (sysbin / name).exists():
+                if name not in names and not (sysbin / name).exists():
                     (sysbin / name).symlink_to(os.path.join(d, name))
         return f"{self.bin}:{sysbin}"
+
+    def no_curl_path(self) -> str:
+        """A PATH of the stubs and the system's commands, without curl, wget and fetch."""
+        return self.path_without("curl", "wget", "fetch")
+
+    def test_wget_downloads_the_release(self) -> None:
+        write_exe(self.bin / "wget", WGET_STUB)
+        self.py_stub("usr/bin/python3")
+        r = self.run_install("lxc", env={"PATH": self.no_curl_path()})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"Release {TAG}", r.stdout)
+        self.assertEqual((self.root / "opt/unifi-opnsense-sync/unifi_opnsense_sync.py").read_bytes(),
+                         (HERE / "unifi_opnsense_sync.py").read_bytes())
+
+    def test_sha256_and_shasum_check_the_release(self) -> None:
+        shasum = shutil.which("shasum", path=SYS_PATH)
+        stubs = {"sha256": SHA256_STUB}
+        if shasum:
+            stubs["shasum"] = f'#!/bin/sh\necho "shasum $*" >> "$STUB_LOG"\nexec {shasum} "$@"\n'
+        for name, text in stubs.items():
+            with self.subTest(tool=name):
+                self.reset()
+                for other in stubs:
+                    (self.bin / other).unlink(missing_ok=True)
+                write_exe(self.bin / name, text)
+                self.py_stub("usr/bin/python3")
+                r = self.run_install("lxc", env={"PATH": self.path_without("sha256sum", "sha256", "shasum")})
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn({"sha256": "sha256 -q ", "shasum": "shasum -a 256 "}[name], self.log.read_text())
+                self.assertTrue((self.root / "opt/unifi-opnsense-sync/unifi_opnsense_sync.py").is_file())
 
     def test_wget_failure_is_reported(self) -> None:
         write_exe(self.bin / "wget", '#!/bin/sh\necho "failed: Connection refused." >&2\nexit 4\n')
@@ -526,9 +697,21 @@ class InstallTest(unittest.TestCase):
         self.assertIn(f"Release {TAG}", r.stdout)
         self.assertTrue((self.root / "usr/local/etc/unifi-opnsense-sync/run.sh").is_file())
 
-    def test_missing_asset(self) -> None:
+    def test_asset_not_in_sha256sums_installs_nothing(self) -> None:
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                self.reset()
+                self.opnsense()
+                before = tree(self.root)
+                r = self.run_install("opnsense", "--release", NOSUM_TAG, shell=shell)
+                self.assertEqual(r.returncode, 1)
+                self.assertIn("Checksum mismatch: run.sh", r.stderr)
+                self.assertEqual(tree(self.root), before)
+                self.assertEqual(self.calls(), [])
+
+    def test_missing_release(self) -> None:
         self.py_stub("usr/bin/python3")
-        r = self.run_install("lxc", "--version", "v0.0.1")
+        r = self.run_install("lxc", "--release", "v0.0.1")
         self.assertEqual(r.returncode, 1)
         self.assertIn("Download failed", r.stderr)
 
@@ -551,9 +734,11 @@ class InstallTest(unittest.TestCase):
 
     # ---- OPNsense run.sh ----
 
-    def run_sh(self, env_file: str, shell: str, rc: int = 0, logger_rc: int = 0) -> subprocess.CompletedProcess[str]:
+    def run_sh(self, env_file: str, shell: str, rc: int = 0, logger_rc: int = 0,
+               locked: bool = False) -> subprocess.CompletedProcess[str]:
         """deploy/opnsense/run.sh with its paths moved under self.tmp: a stub Python (the real one
-        reads sync.env) that logs its arguments and environment, and a stub logger."""
+        reads sync.env) that logs its arguments and environment, a stub logger, and a stub lockf
+        that logs its arguments and runs the command, or finds the lock held (locked)."""
         app = self.tmp / "app"
         app.mkdir(exist_ok=True)
         shutil.copy(HERE / "unifi_opnsense_sync.py", app)
@@ -563,17 +748,37 @@ class InstallTest(unittest.TestCase):
                       'for a in "$@"; do echo "$a"; done > args\nenv > env\n'
                       'echo "sync out"; echo "sync err" >&2; exit "$STUB_RC"\n')
         write_exe(logger, '#!/bin/sh\n{ echo "logger $*"; cat; } > logged\nexit "$STUB_LOGGER_RC"\n')
+        lockf = self.tmp / "lockf"
+        write_exe(lockf, '#!/bin/sh\necho "$*" > lockf_args\n[ -z "$STUB_LOCKED" ] || exit 75\n'
+                         'shift 4\nexec "$@"\n')
         text = (HERE / "deploy/opnsense/run.sh").read_text()
         for real, fake in (("/usr/local/etc/unifi-opnsense-sync", app), ("/usr/local/bin/python3", py),
-                           ("/usr/bin/logger", logger)):
+                           ("/usr/bin/logger", logger), ("/usr/bin/lockf", lockf)):
             self.assertEqual(text.count(real), 1, real)
             text = text.replace(real, str(fake))
         write_exe(self.tmp / "run.sh", text)
-        for name in ("args", "env", "logged"):
+        for name in ("args", "env", "logged", "lockf_args"):
             (self.tmp / name).unlink(missing_ok=True)
         return subprocess.run([shell, str(self.tmp / "run.sh")], check=False, capture_output=True, text=True,
                               timeout=30, cwd=self.tmp, env={"PATH": SYS_PATH, "STUB_RC": str(rc),
-                                                                     "STUB_LOGGER_RC": str(logger_rc)})
+                                                                     "STUB_LOGGER_RC": str(logger_rc),
+                                                                     "STUB_LOCKED": "1" if locked else ""})
+
+    def test_run_sh_runs_one_at_a_time(self) -> None:
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                r = self.run_sh("SYNC_ARGS=\n", shell)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual((self.tmp / "lockf_args").read_text(),
+                                 f"-s -t 0 /var/run/unifi-opnsense-sync.lock {self.tmp / 'py'} "
+                                 f"{self.tmp / 'app/unifi_opnsense_sync.py'} -c {self.tmp / 'app/config.toml'} "
+                                 f"--env-file {self.tmp / 'app/sync.env'}\n")
+                # The last run still holds the lock: this one says so and ends as done.
+                r = self.run_sh("SYNC_ARGS=\n", shell, rc=1, locked=True)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertFalse((self.tmp / "args").exists())
+                self.assertEqual((self.tmp / "logged").read_text(),
+                                 "logger -t unifi-opnsense-sync\nskipped: the last run is still going\n")
 
     def test_run_sh_reads_sync_env_as_check_does(self) -> None:
         app = self.tmp / "app"
@@ -602,6 +807,66 @@ class InstallTest(unittest.TestCase):
                     r = self.run_sh("SYNC_ARGS=\n", shell, rc, logger_rc=1)    # the sync's status still
                     self.assertEqual(r.returncode, rc, r.stderr)
 
+    # ---- the Docker loop and the systemd unit ----
+
+    def start_compose_loop(self, shell: str, interval: str) -> subprocess.Popen[bytes]:
+        """compose.yaml's command under shell, with a stub python that logs to out: start; on
+        TERM, TERM and (a second later) done; end when it ends by itself (STUB_FAST)."""
+        lines = (HERE / "deploy/docker/compose.yaml").read_text().splitlines()
+        command = lines[lines.index("      - -c") + 1].removeprefix("      - ").replace("$$", "$")
+        write_exe(self.bin / "python", '#!/bin/sh\n'
+                  'trap \'echo TERM >> out; kill $! 2>/dev/null; sleep 1; echo done >> out; exit 143\' TERM\n'
+                  'echo start >> out\n'
+                  'if [ -n "$STUB_FAST" ]; then echo end >> out; exit 0; fi\n'
+                  'sleep 20 & wait $!\n')
+        (self.tmp / "out").unlink(missing_ok=True)
+        proc = subprocess.Popen([shell, "-c", command], cwd=self.tmp, start_new_session=True,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                env={"PATH": f"{self.bin}:{SYS_PATH}", "SYNC_ARGS": "",
+                                     "SYNC_INTERVAL": interval, "STUB_FAST": "1" if interval != "600" else ""})
+
+        def stop() -> None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait()
+        self.addCleanup(stop)
+        return proc
+
+    def wait_for(self, text: str) -> None:
+        out = self.tmp / "out"
+        deadline = time.monotonic() + 10
+        while not (out.exists() and text in out.read_text()):
+            self.assertLess(time.monotonic(), deadline, f"no {text!r} in out")
+            time.sleep(0.05)
+
+    def test_docker_stop_lets_a_run_finish(self) -> None:
+        for shell in SHELLS:
+            with self.subTest(shell=shell, phase="run"):
+                proc = self.start_compose_loop(shell, "600")
+                self.wait_for("start")
+                proc.send_signal(signal.SIGTERM)
+                self.assertEqual(proc.wait(timeout=10), 143)
+                self.assertEqual((self.tmp / "out").read_text(), "start\nTERM\ndone\n")
+            with self.subTest(shell=shell, phase="sleep"):
+                proc = self.start_compose_loop(shell, "30")
+                self.wait_for("end")
+                time.sleep(0.3)
+                started = time.monotonic()
+                proc.send_signal(signal.SIGTERM)
+                proc.wait(timeout=10)
+                self.assertLess(time.monotonic() - started, 3)
+        # Time for a run's reloads, after the TERM.
+        self.assertIn("    stop_grace_period: 90s\n", (HERE / "deploy/docker/compose.yaml").read_text())
+
+    def test_unit_is_sandboxed(self) -> None:
+        unit = (HERE / "deploy/lxc/unifi-opnsense-sync.service").read_text().splitlines()
+        for line in ("NoNewPrivileges=yes", "ProtectSystem=strict", "ProtectHome=yes", "PrivateTmp=yes",
+                     "PrivateDevices=yes", "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX",
+                     "CapabilityBoundingSet="):
+            self.assertIn(line, unit)
+
     # ---- release assets and the OPNsense hook ----
 
     def test_make_assets(self) -> None:
@@ -622,6 +887,75 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("not empty", r.stderr)
         self.assertEqual([p.name for p in out.iterdir()], ["keep"])
+
+    @unittest.skipUnless(shutil.which("git"), "no git")
+    def test_make_packs_only_the_tag(self) -> None:
+        # A copy of the shipped files in a git repo, tagged v<__version__>.
+        repo = self.tmp / "repo"
+        for src in ("tools/release-assets/make.sh", "deploy/install.sh", "unifi_opnsense_sync.py",
+                    "config.example.toml", "deploy/sync.env.example",
+                    "deploy/lxc/unifi-opnsense-sync.service",
+                    "deploy/lxc/unifi-opnsense-sync.timer", "deploy/docker/compose.yaml",
+                    "deploy/opnsense/actions_unifisync.conf", "deploy/opnsense/run.sh",
+                    "deploy/opnsense/unifisync.inc"):
+            (repo / src).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(HERE / src, repo / src)
+        env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+               "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
+               "GIT_COMMITTER_EMAIL": "t@t"}
+
+        def git(*args: str) -> None:
+            subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True,
+                           env=env, timeout=30)
+
+        def make(tag: str) -> subprocess.CompletedProcess[str]:
+            out = self.tmp / "out"
+            if out.exists():
+                shutil.rmtree(out)
+            r = subprocess.run(["sh", str(repo / "tools/release-assets/make.sh"), str(out), tag],
+                               check=False, capture_output=True, text=True, env=env, timeout=30)
+            self.assertEqual(out.exists(), r.returncode == 0, r.stderr)
+            return r
+
+        script = (repo / "unifi_opnsense_sync.py").read_text()
+        version = script.split('__version__ = "', 1)[1].split('"', 1)[0]
+        tag = f"v{version}"
+        git("init", "-q")
+        git("add", ".")
+        git("commit", "-qm", "release")
+        git("tag", tag)
+        self.assertEqual(make(tag).returncode, 0)
+        cases = {"an edited file": ("config.example.toml", "Uncommitted changes"),
+                 "an untracked file": ("deploy/stray.txt", "Uncommitted changes")}
+        for case, (name, err) in cases.items():
+            with self.subTest(case):
+                path = repo / name
+                old = path.read_bytes() if path.exists() else None
+                path.write_text("# not in the tag\n")
+                r = make(tag)
+                self.assertEqual(r.returncode, 1)
+                self.assertIn(err, r.stderr)
+                if old is None:
+                    path.unlink()
+                else:
+                    path.write_bytes(old)
+        self.assertEqual(make(tag).returncode, 0)
+        with self.subTest("a tag with another version"):
+            git("tag", "v9.9.9")
+            r = make("v9.9.9")
+            self.assertEqual(r.returncode, 1)
+            self.assertIn(f"__version__ is {version}, not 9.9.9.", r.stderr)
+        with self.subTest("no such tag"):
+            r = make("v8.8.8")
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("No tag v8.8.8.", r.stderr)
+        with self.subTest("a commit after the tag"):
+            (repo / "README.md").write_text("later\n")
+            git("add", "README.md")
+            git("commit", "-qm", "later")
+            r = make(tag)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn(f"HEAD is not at {tag}.", r.stderr)
 
     def test_unifisync_inc(self) -> None:
         inc = HERE / "deploy/opnsense/unifisync.inc"

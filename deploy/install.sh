@@ -13,6 +13,24 @@ REPO_URL=https://github.com/hfustercabre/sync-opnsense-unifi
 NAME=unifi-opnsense-sync
 SCRIPT=unifi_opnsense_sync.py
 IMAGE=python:3.15-slim
+# Python: opens the config (argv[1]) and each CA file it names (verify_tls), under
+# the root argv[2] ("" but in tests). Exit 3: a CA path the sandboxed service can't
+# see (relative, or in a folder ProtectHome or PrivateTmp hides; as written or after
+# its symlinks).
+READ_CHECK='import os, sys, tomllib
+c = tomllib.load(open(sys.argv[1], "rb"))
+cas = [v for v in (c.get(s, {}).get("verify_tls") for s in ("opnsense", "unifi")) if isinstance(v, str)]
+root = os.path.realpath(sys.argv[2] or "/")
+hidden = ("/home/", "/root/", "/tmp/", "/var/tmp/", "/run/user/")
+for v in cas:
+    real = os.path.realpath(sys.argv[2] + v)
+    if (real + "/").startswith(root.rstrip("/") + "/"):
+        real = "/" + os.path.relpath(real, root)
+    seen = (os.path.normpath("/" + v.lstrip("/")), real)
+    if not os.path.isabs(v) or any((p + "/").startswith(h) for p in seen for h in hidden):
+        sys.exit(3)
+for v in cas:
+    open(sys.argv[2] + v, "rb").close()'
 
 usage() {
     cat <<EOF
@@ -23,7 +41,7 @@ Installs or updates unifi-opnsense-sync from a GitHub release.
   docker            a Docker Compose folder
   opnsense          OPNsense: a cron job (as root)
 
-  --version vX.Y.Z  that release (default: the latest)
+  --release vX.Y.Z  that release (default: the latest)
   --dir DIR         docker: the folder (default: ./$NAME)
   --dry-run         show the steps, change nothing
   --no-setup        skip the guided setup
@@ -84,8 +102,8 @@ pick_tools() {
 
 # download URL FILE
 download() {
+    # shellcheck disable=SC2086 # CURL_OPTS: zero or two words
     case $DL in
-        # shellcheck disable=SC2086 # CURL_OPTS: zero or two words
         curl) curl -fsSL $CURL_OPTS --connect-timeout 15 --max-time 120 -o "$2" "$1" ;;
         wget) wget -q -T 30 -t 2 -O "$2" "$1" ;;
         fetch) fetch -q -T 30 -o "$2" "$1" ;;
@@ -96,8 +114,8 @@ download() {
 # fetch -A prints no redirect, so fetch follows it: -v prints "302 redirect
 # to URL" (FreeBSD lib/libfetch/http.c, http_request_body: hdr_location).
 headers() {
+    # shellcheck disable=SC2086 # CURL_OPTS: zero or two words
     case $DL in
-        # shellcheck disable=SC2086
         curl) curl -sS $CURL_OPTS --connect-timeout 15 --max-time 120 -o /dev/null -D - "$1" ;;
         wget) wget -S -T 30 -t 2 --max-redirect=0 -O /dev/null "$1" 2>&1 ;;
         fetch) fetch -v -T 30 -o /dev/null "$1" 2>&1 ;;
@@ -112,9 +130,9 @@ sha256_of() {
     esac
 }
 
-# Sets TAG: --version, or where /releases/latest redirects to.
+# Sets TAG: --release, or where /releases/latest redirects to.
 resolve_tag() {
-    if [ -n "$VERSION" ]; then TAG=$VERSION; return 0; fi
+    if [ -n "$RELEASE" ]; then TAG=$RELEASE; return 0; fi
     rt_url=$BASE_URL/releases/latest
     rt_rc=0
     rt_out=$(headers "$rt_url") || rt_rc=$?
@@ -161,6 +179,7 @@ get_release() {
 put() {
     say "+ install $3 $2"
     if [ "$DRY_RUN" = 1 ]; then return 0; fi
+    rm -f "$2.new"
     cp "$TMP/$1" "$2.new"
     chmod "$3" "$2.new"
     mv -f "$2.new" "$2"
@@ -176,7 +195,7 @@ make_dir() {
 # and someone is at the keyboard (SETUP_RC: its exit code); else keeps the
 # command for "Next".
 setup() {
-    SETUP_CMD= SETUP_RC=
+    SETUP_CMD='' SETUP_RC=''
     if [ -f "$CONFIG" ]; then return 0; fi
     if [ "$NO_SETUP" = 0 ] && [ -t 0 ]; then
         say "+ $(quoted "$@")"
@@ -252,12 +271,21 @@ install_lxc() {
     run systemctl daemon-reload
     setup "$PY" "$APP/$SCRIPT" --setup -c "$CONFIG" --env-file "$ENVF"
     if ready "$PY" "$APP/$SCRIPT" --check -c "$CONFIG" --env-file "$ENVF"; then
-        # The check ran as root; the service runs as unifisync.
-        if run runuser -u unifisync -- test -r "$CONFIG"; then
+        # The check ran as root; the service runs as unifisync: it must read the
+        # config and each CA file (verify_tls) it names.
+        READ_RC=0
+        say "+ check unifisync can read the config"
+        if [ "$DRY_RUN" = 0 ]; then
+            runuser -u unifisync -- "$PY" -I -c "$READ_CHECK" "$CONFIG" "$ROOT" || READ_RC=$?
+        fi
+        if [ "$READ_RC" = 0 ]; then
             run systemctl enable --now "$NAME.timer"
+        elif [ "$READ_RC" = 3 ]; then
+            READY=0 NO_READ=1
+            say "verify_tls: use a full path outside /home, /root, /tmp, /var/tmp and /run/user, e.g. $ETC/ca.pem; then: sh install.sh lxc"
         else
             READY=0 NO_READ=1
-            say "User unifisync can't read $CONFIG: chmod 644 it, then: sh install.sh lxc"
+            say "User unifisync can't read $CONFIG or a CA file it names: chmod 644 them, then: sh install.sh lxc"
         fi
     fi
 
@@ -281,6 +309,10 @@ install_docker() {
 
     get_release "$SCRIPT" compose.yaml
     make_dir "$DIR"
+    # Whoever can write it could plant files the installer writes through.
+    if [ -d "$DIR" ] && [ -n "$(find -H "$DIR" -prune \( -perm -0020 -o -perm -0002 \))" ]; then
+        die "$DIR is writable by others: chmod go-w it."
+    fi
     put "$SCRIPT" "$DIR/$SCRIPT" 0644
     put compose.yaml "$DIR/compose.yaml" 0644
     if command -v python3 >/dev/null 2>&1 && py_ok python3; then
@@ -342,15 +374,15 @@ install_opnsense() {
 }
 
 main() {
-    MODE= VERSION= DIR= DRY_RUN=0 NO_SETUP=0 TMP= SETUP_RC= SETUP_CMD= READY=0 NO_READ=
+    MODE='' RELEASE='' DIR='' DRY_RUN=0 NO_SETUP=0 TMP='' SETUP_RC='' SETUP_CMD='' READY=0 NO_READ='' READ_RC=0
     while [ $# -gt 0 ]; do
         case $1 in
             lxc | docker | opnsense)
                 [ -z "$MODE" ] || die "One of lxc, docker, opnsense."
                 MODE=$1 ;;
-            --version)
-                [ $# -ge 2 ] || die "--version needs a tag, like v0.1.0."
-                VERSION=$2; shift ;;
+            --release | --version)                  # --version: the 0.1.0 name
+                [ $# -ge 2 ] || die "--release needs a tag, like v0.1.0."
+                RELEASE=$2; shift ;;
             --dir)
                 [ $# -ge 2 ] || die "--dir needs a folder."
                 DIR=$2; shift ;;
@@ -362,11 +394,11 @@ main() {
         shift
     done
     [ -n "$MODE" ] || { usage >&2; exit 1; }
-    case $VERSION in
+    case $RELEASE in
         '') ;;
-        *[!A-Za-z0-9._-]*) die "--version needs a tag, like v0.1.0." ;;
+        *[!A-Za-z0-9._-]*) die "--release needs a tag, like v0.1.0." ;;
         v[0-9]*) ;;
-        *) die "--version needs a tag, like v0.1.0." ;;
+        *) die "--release needs a tag, like v0.1.0." ;;
     esac
     [ -z "$DIR" ] || [ "$MODE" = docker ] || die "--dir is for docker only."
     BASE_URL=${UNIFISYNC_BASE_URL:-$REPO_URL}

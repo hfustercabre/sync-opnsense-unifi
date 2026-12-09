@@ -1,7 +1,8 @@
 #!/bin/sh
 # Collects the release assets from this repository into OUT (a new or empty
 # folder), writes OUT/SHA256SUMS, and prints the gh commands that publish
-# them as a draft first (it runs none).
+# them as a draft first (it runs none). With a tag, it refuses unless the
+# tree is clean, HEAD is at the tag and __version__ is the tag without "v".
 # Usage: sh tools/release-assets/make.sh OUT [vX.Y.Z]
 # Technologies: sh, github.
 set -eu
@@ -30,6 +31,14 @@ main() {
     for src in "$@"; do
         [ -f "$repo/$src" ] || die "Missing: $src"
     done
+    if [ "$tag" != vX.Y.Z ]; then
+        dirty=$(git -C "$repo" status --porcelain) || die "$repo is not a git checkout."
+        [ -z "$dirty" ] || die "Uncommitted changes (git status)."
+        at=$(git -C "$repo" rev-parse -q --verify "refs/tags/$tag^{commit}") || die "No tag $tag."
+        [ "$(git -C "$repo" rev-parse HEAD)" = "$at" ] || die "HEAD is not at $tag."
+        version=$(sed -n 's/^__version__ = "\([^"]*\)".*/\1/p' "$repo/unifi_opnsense_sync.py")
+        [ "v$version" = "$tag" ] || die "__version__ is $version, not ${tag#v}."
+    fi
 
     mkdir -p "$out"
     names=

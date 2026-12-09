@@ -9,7 +9,7 @@ max_changes = 50          # safety brake: stop if a run would make more changes 
 url = "https://10.20.1.1"            # OPNsense web page (address is an example)
 key = "env:OPN_KEY"                  # System > Access > Users > (user) > API keys
 secret = "env:OPN_SECRET"
-verify_tls = false                   # true, false, or a path to a CA file
+verify_tls = false                   # true, false, or a CA file's full path
 
 [unifi]
 url = "https://unifi.home.arpa:11443"  # UniFi OS Server (port 11443); a console is https://<address>;
@@ -44,7 +44,7 @@ prune = true
 [aliases]                            # UniFi client note #tags -> OPNsense MAC aliases (optional)
 enabled = false
 prefix = "unifi_"                    # #cam -> alias unifi_cam
-ignore_tag = "#dns"                  # tags that are switches, not groups
+ignore_tag = "#dns"                  # one more tag that is a switch, not a group (#nodns always is)
 
 [alerts]                             # optional
 # ntfy_url = "env:NTFY_URL"           # full topic address, e.g. https://ntfy.sh/<topic>
