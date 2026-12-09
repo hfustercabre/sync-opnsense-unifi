@@ -51,6 +51,7 @@ EOF
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'install.sh: %s\n' "$*" >&2; exit 1; }
+warn() { printf 'install.sh: warning: %s\n' "$*" >&2; }
 
 # Prints the arguments as one shell command, quoted where needed.
 quoted() {
@@ -316,8 +317,21 @@ install_docker() {
     if [ -d "$DIR" ] && [ -n "$(find -H "$DIR" -prune \( -perm -0020 -o -perm -0002 \))" ]; then
         die "$DIR is writable by others: chmod go-w it."
     fi
+    # The ca.pem mount is turned on at each install, as an update replaces compose.yaml.
+    ca_line='^      # - \./ca\.pem:/app/ca\.pem:ro '
+    CA_MOUNT=0
+    if [ -f "$DIR/ca.pem" ]; then
+        if grep -q "$ca_line" "$TMP/compose.yaml"; then
+            sed "s|$ca_line.*\$|      - ./ca.pem:/app/ca.pem:ro|" "$TMP/compose.yaml" > "$TMP/compose.ca"
+            mv -f "$TMP/compose.ca" "$TMP/compose.yaml"
+            CA_MOUNT=1
+        else
+            warn "$TAG can't mount $DIR/ca.pem: use a newer release."
+        fi
+    fi
     put "$SCRIPT" "$DIR/$SCRIPT" 0644
     put compose.yaml "$DIR/compose.yaml" 0644
+    if [ "$CA_MOUNT" = 1 ]; then say "+ mount $DIR/ca.pem as /app/ca.pem"; fi
     if command -v python3 >/dev/null 2>&1 && py_ok python3; then
         setup python3 "$DIR/$SCRIPT" --setup -c "$CONFIG" --env-file "$ENVF"
     else
