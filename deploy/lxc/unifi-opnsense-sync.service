@@ -12,4 +12,12 @@ User=unifisync
 EnvironmentFile=/etc/unifi-opnsense-sync/sync.env
 ExecStart=/usr/bin/python3 /opt/unifi-opnsense-sync/unifi_opnsense_sync.py -c /etc/unifi-opnsense-sync/config.toml $SYNC_ARGS
 NoNewPrivileges=yes
+# Sandbox: the system read-only, no home folders (a CA file for verify_tls goes
+# under /etc), no devices, no capabilities, network only.
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
 TimeoutStartSec=5min

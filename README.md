@@ -1,4 +1,4 @@
-# opnsense-unifi-sync
+# unifi-opnsense-sync
 
 One Python file, no extra packages (Python 3.11+), that keeps OPNsense and a UniFi Network
 server (UniFi OS Server, a console, or a self-hosted Network Application) in step. Homelab
@@ -8,7 +8,10 @@ prototype: tested against fake servers only, not yet against a real OPNsense or 
 |---|---|---|
 | `vlans` | OPNsense → UniFi | Each VLAN on OPNsense's LAN card becomes a **Third-party Gateway** network in UniFi with the same number and name. Optional **DHCP Guarding** (only OPNsense may hand out addresses). UniFi networks are never deleted. |
 | `names` | OPNsense → UniFi (default) | **OPNsense owns the names.** Each Dnsmasq **Hosts** entry (reservation: name, MAC address, address) gives its name to that device in UniFi's client list. Devices UniFi hasn't seen yet are added already named. UniFi names are never cleared; devices without a Hosts entry are left alone. |
-| `aliases` | UniFi → OPNsense (off by default) | `#tags` in a client's UniFi **note** (e.g. `#cam #iot`) become OPNsense firewall aliases of type MAC: `unifi_cam`, `unifi_iot`. |
+| `aliases` | UniFi → OPNsense (off by default) | `#tags` in a client's UniFi **note** (e.g. `#cam #iot`) become OPNsense firewall aliases of type MAC: `unifi_cam`, `unifi_iot`. `#nodns` and `ignore_tag` make no alias. |
+
+Alias members are whoever UniFi admins tag, and MAC addresses can be spoofed: use these aliases
+to block or group devices, not to grant access.
 
 The old names direction (UniFi → OPNsense, reserving the device's current address) is still
 in the code as `names.direction = "unifi_to_opnsense"`, kept for a future two-way mode.
@@ -50,8 +53,12 @@ python3 unifi_opnsense_sync.py --version        # which release this is
 Or by hand: `cp config.example.toml config.toml`, edit it, and set `OPN_KEY`, `OPN_SECRET`,
 `UNIFI_API_KEY` in the environment instead of `--env-file`.
 
+`-c FILE` picks the config file (default: `$UNIFI_OPN_SYNC_CONFIG`, else `config.toml` in the
+current folder).
+
 Exit codes: `0` done (or dry run), `1` error (cannot connect, refused, bad config),
-`2` stopped by a safety check (too many changes or deletes, empty source). Use `--force`
+`2` stopped by a safety check (too many changes or deletes, empty source), `143`
+stopped by SIGTERM (time limit or stop). Use `--force`
 only after reading the list of changes.
 
 ## Alerts
@@ -91,7 +98,7 @@ now, read the logs and switch to `--apply`.
 Runs stay dry runs (they only log the plan) until `SYNC_ARGS=--apply` is set in `sync.env`.
 Run the installer again to update: `config.toml` and `sync.env` are kept.
 
-Installer options: `--version vX.Y.Z` (default: the latest release), `--dir DIR` (Docker; default
+Installer options: `--release vX.Y.Z` (default: the latest release; `--version` also works), `--dir DIR` (Docker; default
 `./unifi-opnsense-sync`), `--dry-run` (show the steps, change nothing), `--no-setup`.
 
 | | Files | Runs | Logs |
