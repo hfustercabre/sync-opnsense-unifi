@@ -61,6 +61,10 @@ done
 exit "${{STUB_SETUP_RC:-0}}"
 """
 
+# Runs argv[1:] with SIGINT at its default (an ignored SIGINT is inherited).
+DEFAULT_SIGINT = ("import os, signal, sys; signal.signal(signal.SIGINT, signal.SIG_DFL); "
+                  "os.execvp(sys.argv[1], sys.argv[1:])")
+
 # FreeBSD fetch as install.sh uses it: -v prints each redirect it follows
 # (libfetch http.c), -A follows none; curl does the transfer.
 FETCH_STUB = """#!/bin/sh
@@ -210,7 +214,10 @@ class InstallTest(unittest.TestCase):
             "UNIFISYNC_BASE_URL": f"http://127.0.0.1:{self.server.server_address[1]}",
         }
         e.update(env or {})
-        r = subprocess.run([shell, str(INSTALL), *args], check=False, env=e, stdin=stdin,
+        # Ctrl-C at its default, as at a terminal: a test run started with '&' by a
+        # non-interactive shell ignores SIGINT, and sh can't undo that in the stub.
+        r = subprocess.run([sys.executable, "-I", "-c", DEFAULT_SIGINT, shell, str(INSTALL), *args],
+                           check=False, env=e, stdin=stdin,
                            capture_output=True, text=True, timeout=30, cwd=self.tmp,
                            start_new_session=True)            # a Ctrl-C test signals the group
         self.assertEqual(list(self.tmpdir.iterdir()), [], "temp folder left behind")
