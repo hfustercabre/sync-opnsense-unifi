@@ -65,6 +65,7 @@ only after reading the list of changes.
 
 In `[alerts]`: `ntfy_url` gets a message when a run fails or stops; `healthchecks_url` gets a
 ping after every run (`…/fail` when it failed), so a run that stops happening is noticed too.
+Write an international host name in its `xn--…` form.
 
 ## Where to run it
 
@@ -96,7 +97,8 @@ run of the installer, it checks again first). Its last lines say how to run one
 now, read the logs and switch to `--apply`.
 
 Runs stay dry runs (they only log the plan) until `SYNC_ARGS=--apply` is set in `sync.env`.
-Run the installer again to update: `config.toml` and `sync.env` are kept.
+To update, download `install.sh` again (the `curl` line above) and run it: `config.toml` and
+`sync.env` are kept.
 
 Installer options: `--release vX.Y.Z` (default: the latest release; `--version` also works), `--dir DIR` (Docker; default
 `./unifi-opnsense-sync`), `--dry-run` (show the steps, change nothing), `--no-setup`.
@@ -112,7 +114,8 @@ Notes:
 - Docker needs Docker Compose (on Unraid: the Compose Manager Plus plugin). Without Python 3.11+
   on the host, the setup runs in a throwaway `python:3.15-slim` container.
 - Docker: a `verify_tls` CA file goes next to `compose.yaml` as `ca.pem`, readable by all (chmod
-  644), with `verify_tls = "/app/ca.pem"`; then run the installer again: it mounts the file.
+  644), with `verify_tls = "/app/ca.pem"`; then download `install.sh` again and run it: it mounts
+  the file.
 - OPNsense: run it over SSH or in the console's shell (option 8); the setup needs a terminal. The job runs
   `configctl unifisync run` every 10 minutes; a run is stopped after 5 minutes, and one that
   starts while the last is still going is skipped. To stop it, remove `unifisync.inc` and run

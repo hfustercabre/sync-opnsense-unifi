@@ -46,6 +46,7 @@ import getpass
 import http.client
 import http.cookiejar
 import io
+import ipaddress
 import json
 import os
 import re
@@ -177,9 +178,31 @@ class Plan:
         self.notes += other.notes
 
 
+# The keys and passwords sent to OPNsense and UniFi: an error that quotes their answer hides them.
+# Short ones are left: they would hide ordinary words.
+SENT_SECRETS: set[str] = set()
+
+
+def sent_secret(*values: Any) -> None:
+    SENT_SECRETS.update(v for v in values if isinstance(v, str) and len(v) >= 8)
+
+
+def hide_sent(text: str) -> str:
+    """TEXT with the sent secrets as ***, also as a quoted dict or JSON shows them (a \\ doubled)."""
+    for secret in sorted(SENT_SECRETS, key=len, reverse=True):
+        for form in (secret, repr(secret)[1:-1], json.dumps(secret)[1:-1]):
+            text = text.replace(form, "***")
+    return text
+
+
+def server_text(value: Any) -> str:
+    """A server's answer for a message: secrets hidden first, then cut (a cut one would keep its start)."""
+    return hide_sent(str(value))[:200]
+
+
 class ApiError(RuntimeError):
     def __init__(self, msg: str, status: int | None = None):
-        super().__init__(printable(msg))     # server text: it goes to the log and the alerts
+        super().__init__(printable(hide_sent(str(msg))))    # server text: it goes to the log and the alerts
         self.status = status      # HTTP status of the answer; None = no answer
 
 
@@ -247,10 +270,10 @@ class Http:
                 status, resp_headers = err.code, {k.lower(): v for k, v in err.headers.items()}
         except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as err:
             # ValueError: a URL urllib can't use; HTTPException: a bad port, a cut-off answer.
-            raise ApiError(f"{method} {self.base}{path}: cannot connect: {str(err)[:200]}") from err
+            raise ApiError(f"{method} {self.base}{path}: cannot connect: {server_text(err)}") from err
         if 300 <= status < 400:
             raise Redirected(f"{method} {self.base}{path}: HTTP {status}, redirect to "
-                             f"{str(resp_headers.get('location'))[:200]} not followed: use the final address as url",
+                             f"{server_text(resp_headers.get('location'))} not followed: use the final address as url",
                              status,
                              resp_headers.get("location") or "")
         try:
@@ -269,19 +292,20 @@ class OPNsense:
         self.http = Http(url, verify_tls)
         token = base64.b64encode(f"{key}:{secret}".encode()).decode()
         self.http.headers["Authorization"] = f"Basic {token}"
+        sent_secret(key, secret, token)
 
     def _call(self, method: str, path: str, body: Any = None) -> Any:
         status, _, data = self.http.request(method, "/api/" + path.lstrip("/"), body)
         if status >= 400:
-            raise ApiError(f"OPNsense {method} {path}: HTTP {status}: {str(data)[:200]}", status)
+            raise ApiError(f"OPNsense {method} {path}: HTTP {status}: {server_text(data)}", status)
         if isinstance(data, dict) and data.get("result") == "failed":
-            raise ApiError(f"OPNsense {method} {path} failed: {str(data.get('validations') or data)[:200]}")
+            raise ApiError(f"OPNsense {method} {path} failed: {server_text(data.get('validations') or data)}")
         return data
 
     def _search(self, path: str) -> list[dict[str, Any]]:
         data = self._call("POST", path, {"current": 1, "rowCount": -1, "searchPhrase": ""})
         if not isinstance(data, dict) or not isinstance(data.get("rows"), list):
-            raise ApiError(f"OPNsense POST {path}: unexpected answer {str(data)[:200]}")
+            raise ApiError(f"OPNsense POST {path}: unexpected answer {server_text(data)}")
         return data["rows"]
 
     # VLANs (Interfaces > Devices > VLAN)
@@ -319,13 +343,13 @@ class OPNsense:
         if messages_warn and isinstance(data, dict) and data.get("errorMessage") and data.get("errorTitle"):
             # A UserException (only it has a title, api.php error_output): messages about any alias,
             # also ones made by hand; the changes are already saved. A PHP error is a failed reload.
-            print(f"warning: OPNsense alias reload: {printable(str(data['errorMessage'])[:200])}", file=sys.stderr)
+            print(f"warning: OPNsense alias reload: {printable(server_text(data['errorMessage']))}", file=sys.stderr)
             return
         if status >= 400:
-            raise ApiError(f"OPNsense POST {path}: HTTP {status}: {str(data)[:200]}", status)
+            raise ApiError(f"OPNsense POST {path}: HTTP {status}: {server_text(data)}", status)
         if not isinstance(data, dict) or str(data.get("status", "")).lower() != "ok":
             msg = data.get("status_msg") if isinstance(data, dict) else None
-            raise ApiError(f"OPNsense POST {path} failed: {str(msg or data)[:200]}")
+            raise ApiError(f"OPNsense POST {path} failed: {server_text(msg or data)}")
 
     def apply_dnsmasq(self) -> None:
         self._reconfigure("dnsmasq/service/reconfigure")
@@ -372,6 +396,7 @@ class UniFiClassic:
         self.site = site
         self.api_key = api_key or None
         self.username, self.password = username, password
+        sent_secret(api_key, password)
         self.logged_in = False
         if self.api_key:
             self.unifi_os = True          # API keys only exist on UniFi OS
@@ -397,7 +422,7 @@ class UniFiClassic:
             err.close()
             return False
         except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as err:
-            raise ApiError(f"UniFi {self.http.base}: cannot connect: {str(err)[:200]}") from err
+            raise ApiError(f"UniFi {self.http.base}: cannot connect: {server_text(err)}") from err
 
     def can_login(self) -> bool:
         return bool(self.username and self.password)
@@ -410,7 +435,7 @@ class UniFiClassic:
         status, headers, data = self.http.request(
             "POST", path, {"username": self.username, "password": self.password, "remember": True})
         if status >= 400:
-            raise LoginError(f"UniFi login failed: HTTP {status}: {str(data)[:200]}", status)
+            raise LoginError(f"UniFi login failed: HTTP {status}: {server_text(data)}", status)
         token = headers.get("x-csrf-token") or headers.get("x-updated-csrf-token")
         if not token:
             token = next((c.value for c in self.http.cookies if c.name == "csrf_token"), None)
@@ -436,7 +461,7 @@ class UniFiClassic:
             hint = ""
             if status in (401, 403) and self.api_key:
                 hint = " (the API key was refused here; add a local admin username/password to the config)"
-            raise ApiError(f"UniFi {method} {path}: HTTP {status}: {str(data)[:200]}{hint}", status)
+            raise ApiError(f"UniFi {method} {path}: HTTP {status}: {server_text(data)}{hint}", status)
         return data.get("data", [])
 
     # Networks (Settings > Networks)
@@ -479,6 +504,7 @@ class UniFiOfficial:
     def __init__(self, url: str, api_key: str, site: str = "default", verify_tls: bool | str = True):
         self.http = Http(url, verify_tls)
         self.http.headers["X-API-KEY"] = api_key
+        sent_secret(api_key)
         self.base = "/proxy/network/integration/v1"
         self.site_ref = site
         self._site_id: str | None = None
@@ -487,7 +513,7 @@ class UniFiOfficial:
         status, _, data = self.http.request(method, f"{self.base}/{path.lstrip('/')}", body)
         if status >= 400:
             msg = data.get("message") if isinstance(data, dict) else data
-            raise ApiError(f"UniFi official API {method} {path}: HTTP {status}: {str(msg)[:200]}", status)
+            raise ApiError(f"UniFi official API {method} {path}: HTTP {status}: {server_text(msg)}", status)
         return data
 
     def _paged(self, path: str) -> list[dict[str, Any]]:
@@ -497,7 +523,7 @@ class UniFiOfficial:
             sep = "&" if "?" in path else "?"
             page = self._call("GET", f"{path}{sep}offset={offset}&limit={self.PAGE}")
             if not isinstance(page, dict) or not isinstance(page.get("data"), list):
-                raise ApiError(f"UniFi official API GET {path}: unexpected answer {str(page)[:200]}")
+                raise ApiError(f"UniFi official API GET {path}: unexpected answer {server_text(page)}")
             rows += page["data"]
             offset += len(page["data"])
             if not page["data"] or offset >= int(page.get("totalCount", offset)):
@@ -974,7 +1000,7 @@ def send_alerts(cfg: dict, ok: bool, message: str) -> None:
             print(f"warning: {name} alert not sent: {err}", file=sys.stderr)
             value = None
         if value and not isinstance(value, str):                # false or empty: turned off
-            print(f"warning: alert not sent: alerts.{key} isn't text", file=sys.stderr)
+            print(f"warning: {name} alert not sent: alerts.{key} must be text", file=sys.stderr)
         urls[key] = value if isinstance(value, str) else None
     hc, ntfy = urls["healthchecks_url"], urls["ntfy_url"]
     bad_token = None
@@ -984,7 +1010,7 @@ def send_alerts(cfg: dict, ok: bool, message: str) -> None:
         token, bad_token = None, str(err)
     else:
         if token and not isinstance(token, str):
-            bad_token = "alerts.ntfy_token isn't text"
+            bad_token = "alerts.ntfy_token must be text"
         elif isinstance(token, str) and CONTROL_RE.search(token):  # written in the config: its error would show it
             bad_token = "alerts.ntfy_token holds a line break or control character"
         elif isinstance(token, str) and not token.isascii():    # http.client can't send it
@@ -993,12 +1019,61 @@ def send_alerts(cfg: dict, ok: bool, message: str) -> None:
         print(f"warning: ntfy alert not sent: {bad_token}", file=sys.stderr)
         ntfy = None
     if hc:
-        _post(hc.rstrip("/") + ("" if ok else "/fail"), message[:10000], {})
+        _post(_alert_path(hc, "" if ok else "/fail"), message[:10000], {})
     if ntfy and not ok:
         headers = {"Title": "unifi-opnsense-sync failed", "Tags": "warning", "Priority": "high"}
         if token:
             headers["Authorization"] = f"Bearer {token}"
-        _post(ntfy, message[:4000], headers)
+        _post(_alert_path(ntfy), message[:4000], headers)
+
+
+def alert_url_problem(url: str) -> str | None:
+    """Why an alert address is refused (by --check, runs, _post and the guided setup), or None. Its topic
+    or ping key is a secret: an address Python would mangle, quote in an error or look up in part is never used."""
+    if re.search(r"\s", url) or CONTROL_RE.search(url):
+        return "holds a space or control character"
+    if not url.lower().startswith(("https://", "http://")):
+        return "must start with https:// or http://"
+    try:
+        parts = urllib.parse.urlsplit(url)
+        _ = parts.port                              # a port that isn't a number in 0-65535 raises
+    except ValueError:
+        return "isn't valid"
+    if "@" in parts.netloc:
+        return "must not hold a user or password (…@)"
+    # Brackets hold only an IPv6 address: Pythons before 3.11.4 split "x[::1]" as host "::1".
+    if "[" in parts.netloc and not re.fullmatch(r"\[[0-9A-Fa-f:.]+\](:[0-9]*)?", parts.netloc):
+        return "isn't valid"
+    # urllib can't send another (the Host header is Latin-1), and a lookalike "/" would put the path in it.
+    if not parts.netloc.isascii():
+        return "must have an ASCII host (xn--… for an international name)"
+    host = parts.hostname or ""
+    if ":" not in host:
+        try:
+            host.encode("idna")                     # an empty or too long label
+        except UnicodeError:
+            return "isn't valid"
+        # The C library reads these as IPv4 ("010" as octal on Linux): only the plain form is taken.
+        last = host.rstrip(".").rsplit(".", 1)[-1]
+        if last.isdigit() or last.startswith("0x"):
+            try:
+                ipaddress.IPv4Address(host.rstrip("."))
+            except ValueError:
+                return "isn't valid"
+    # Only what a host name or IPv6 literal holds: urllib decodes %…, and anything else would send part
+    # of the path to DNS.
+    if not re.fullmatch(r"[0-9a-f:.]+" if ":" in host else r"[A-Za-z0-9_.-]+", host):
+        return "isn't valid"
+    return None
+
+
+def _alert_path(url: str, suffix: str = "") -> str:
+    """The address an alert goes to: no trailing / (ntfy topics and healthchecks slugs have no ".../x/"
+    route), SUFFIX added ("/fail"), any query ("?create=1") kept."""
+    if alert_url_problem(url):                      # as given, so _post refuses it: urlsplit would clean it
+        return url
+    parts = urllib.parse.urlsplit(url)
+    return urllib.parse.urlunsplit(parts._replace(path=parts.path.rstrip("/") + suffix))
 
 
 def _host(url: str) -> str:
@@ -1007,17 +1082,9 @@ def _host(url: str) -> str:
 
 
 def _post(url: str, text: str, headers: dict[str, str]) -> None:
-    if not url.lower().startswith(("https://", "http://")):
-        # urllib's error would hold the whole URL, and its topic or ping UUID is a secret.
-        print("warning: alert not sent: its address doesn't start with http(s)://", file=sys.stderr)
-        return
-    try:
-        user_part = "@" in urllib.parse.urlsplit(url).netloc
-    except ValueError:                              # http.client would still look its host part up
-        print("warning: alert not sent: its address isn't valid", file=sys.stderr)
-        return
-    if user_part:
-        print("warning: alert not sent: its address holds a user or password (…@)", file=sys.stderr)
+    problem = alert_url_problem(url)
+    if problem:                                     # never contacted, never quoted
+        print(f"warning: alert not sent: its address {problem}", file=sys.stderr)
         return
     try:
         req = urllib.request.Request(url, data=text.encode(), method="POST", headers=headers)
@@ -1128,7 +1195,7 @@ def unifi_version(official: UniFiOfficial) -> tuple[int, str]:
     """HTTP status of the official API's /info and the Network version it names."""
     status, _, info = official.http.request("GET", official.base + "/info")
     version = info.get("applicationVersion", "?") if isinstance(info, dict) else "?"
-    return status, printable(str(version)[:200])
+    return status, printable(server_text(version))
 
 
 def check_opnsense(cfg: dict, jobs: list[str], rep: Report) -> None:
@@ -1326,6 +1393,24 @@ def pick(prompt: str, items: list[str], default: list[int], several: bool) -> li
 def with_scheme(url: str) -> str:
     url = url.strip().rstrip("/")
     return url if re.match(r"https?://", url, re.IGNORECASE) else "https://" + url
+
+
+def ask_alert_url(prompt: str) -> str:
+    """An alert address runs will take (https:// added when missing), or "" for none."""
+    while True:
+        answer = ask(prompt, blank_ok=True, env=True)
+        if not answer:
+            return ""
+        url = with_scheme(answer)
+        problem = alert_url_problem(url)
+        # A mistyped or other scheme ("htps://", "https//", "ftp://") would become the host.
+        raw = answer.strip()
+        if (not re.match(r"https?://", raw, re.IGNORECASE) and re.match(r"[A-Za-z][A-Za-z0-9+.-]*:(/|$)|.*://", raw)) \
+                or (not problem and urllib.parse.urlsplit(url).hostname in ("http", "https")):
+            problem = "must start with https:// or http://"
+        if not problem:
+            return url
+        print(f"That address {problem}. Use another.")
 
 
 def _tried(tries: int, what: str) -> int:
@@ -1628,9 +1713,8 @@ def setup_ask(config_path: str, env_path: str) -> tuple[str, dict[str, str]]:
     if (names or aliases) and uni["api_key"]:
         setup_client_names(uni)
     parents = setup_parents(opn) if vlans else []
-    ntfy = ask("ntfy topic address for failed runs (blank = none)", blank_ok=True, env=True)
-    hc = ask("healthchecks.io ping address (blank = none)", blank_ok=True, env=True)
-    ntfy, hc = (with_scheme(u) if u else "" for u in (ntfy, hc))
+    ntfy = ask_alert_url("ntfy topic address for failed runs (blank = none)")
+    hc = ask_alert_url("healthchecks.io ping address (blank = none)")
     env = {"OPN_KEY": key, "OPN_SECRET": secret, "UNIFI_API_KEY": uni["api_key"] or "",
            "UNIFI_USER": uni["username"], "UNIFI_PASS": uni["password"], "NTFY_URL": ntfy, "HC_URL": hc}
     text = config_text({"opn_url": opn_url, "unifi_url": uni["url"], "site": uni["site"],
@@ -1714,8 +1798,16 @@ def check_config(cfg: dict) -> None:
             raise ConfigError(f"config: {section} must be a table ([{section}])")
     for section, key in SECRET_KEYS:
         value = cfg.get(section, {}).get(key)
+        if value and not isinstance(value, str):
+            raise ConfigError(f"config: {section}.{key} must be text")
         if isinstance(value, str) and not value.startswith("env:") and CONTROL_RE.search(value):
             raise ConfigError(f"config: {section}.{key} holds a line break or control character")
+    try:
+        api_key = resolve_secret(cfg["unifi"].get("api_key"))
+    except ConfigError:                             # a variable not set or bad: the run reports it
+        api_key = None
+    if isinstance(api_key, str) and not api_key.isascii():     # http.client can't send it
+        raise ConfigError("config: unifi.api_key must be plain ASCII")
     # A quoted "false" would count as true, and a string parents would match no card.
     for section, key, kind in TYPED_KEYS:
         sec = cfg.get(section)
@@ -1741,18 +1833,11 @@ def check_config(cfg: dict) -> None:
             url = resolve_secret(alerts.get(key)) if isinstance(alerts, dict) else None
         except ConfigError:                         # a variable not set or bad: the run's alerts warn of it
             continue
-        # Python's error would quote the URL, and its topic or ping UUID is a secret.
-        if isinstance(url, str) and (re.search(r"\s", url) or CONTROL_RE.search(url)):
-            raise ConfigError(f"config: alerts.{key} holds a space or control character")
-        if isinstance(url, str):
-            try:
-                netloc = urllib.parse.urlsplit(url).netloc
-            except ValueError:
-                raise ConfigError(f"config: alerts.{key} isn't a valid address") from None
-            if "@" in netloc:                       # a secret warnings would show
-                raise ConfigError(f"config: alerts.{key} must not hold a user or password (…@)")
-        if url and not str(url).lower().startswith(("https://", "http://")):
-            raise ConfigError(f"config: alerts.{key} must start with https:// or http://")
+        problem = alert_url_problem(url) if isinstance(url, str) and url else None
+        if problem:
+            raise ConfigError(f"config: alerts.{key} {problem}")
+        if url and not isinstance(url, str):
+            raise ConfigError(f"config: alerts.{key} must be text")
     try:
         token = resolve_secret(alerts.get("ntfy_token")) if isinstance(alerts, dict) else None
     except ConfigError:                             # a variable not set or bad: the run's alerts warn of it
