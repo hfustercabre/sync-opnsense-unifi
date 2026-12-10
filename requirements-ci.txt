@@ -1,5 +1,5 @@
-# The checkers CI installs (ruff, mypy) and everything they need, pinned
-# and hashed: pip install --require-hashes -r requirements-ci.txt.
+# The checkers CI installs (ruff, mypy), Hypothesis for test_properties.py
+# and everything they need, pinned and hashed: pip install --require-hashes -r requirements-ci.txt.
 # The same ruff and mypy versions as on the development Mac (Homebrew).
 # Hashes: the Linux x86_64 wheels for Python 3.11 and 3.15 (CI's matrix),
 # from `pip install --dry-run --report` per version and PyPI. Dependabot
@@ -8,6 +8,9 @@
 ast-serialize==0.13.1 \
     --hash=sha256:121e1d08d58b75c15491cc3003609cbad71ac2b0016043c36d30a6b2032b6605 \
     --hash=sha256:9f99786e0d62082a5b121b3437f3167562133711df22128de1e9886f57f0b226
+hypothesis==6.170.40 \
+    --hash=sha256:0544c934f46e17259cc9b9a41a867b10afc2223fedc43a14bbbe14778f456c12 \
+    --hash=sha256:07a33a7e8e4693e8ffea190f426d668f784a02c086a1ea9a4116382622a626e3
 librt==0.17.0 \
     --hash=sha256:598c5455f07fc182a926b88e63776c49dc4cf47465c998cbc6ba1f010b875b51 \
     --hash=sha256:dfbee84c9e0bf961781e45201e1ad110dc4e85d9ad3bad266193300d61f842ef
@@ -20,5 +23,7 @@ pathspec==1.1.1 \
     --hash=sha256:a00ce642f577bf7f473932318056212bc4f8bfdf53128c78bbd5af0b9b20b189
 ruff==0.17.6 \
     --hash=sha256:aa3b08254a732acba246891089a152c47c5733dc36b8ecb76ce8602f8326e5e4
+sortedcontainers==2.4.0 \
+    --hash=sha256:a163dcaede0f1c021485e957a39245190e74249897e2ae4b2aa38595db237ee0
 typing-extensions==4.16.0 \
     --hash=sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8
