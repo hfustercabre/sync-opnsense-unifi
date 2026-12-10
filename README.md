@@ -138,6 +138,15 @@ The tests check the planning logic and do full runs against fake OPNsense, UniFi
 API key, UniFi OS with password, legacy self-hosted) and alert servers. `test_install.py` runs the installer
 under `sh` and `dash` against a fake GitHub, into a temporary folder.
 
+`test_properties.py` checks the name and MAC address helpers with generated input. It needs
+[Hypothesis](https://hypothesis.readthedocs.io/), which [uv](https://docs.astral.sh/uv/) fetches for
+the run, at the version CI pins:
+
+```sh
+uv run --no-project --with "$(grep -o '^hypothesis==[0-9.]*' requirements-ci.txt)" \
+    python3 -m unittest -v test_properties.py
+```
+
 ## Day to day
 
 - Add a device = add its Hosts entry in OPNsense (name, MAC address, address). After the next
