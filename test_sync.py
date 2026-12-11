@@ -2,6 +2,7 @@
 
 Run with:  python3 -m unittest -v test_sync.py
 """
+import ast
 import base64
 import errno
 import gc
@@ -9,6 +10,8 @@ import http.client
 import io
 import json
 import os
+import re
+import shlex
 import shutil
 import signal
 import ssl
@@ -460,9 +463,30 @@ class PlanNamesToOpnsense(unittest.TestCase):
             s.plan_names_to_opnsense(clients, [], hosts, self.cfg)
         self.assertEqual(str(cm.exception), f"OPNsense: a ({a}) and b ({b}) want each other's address: delete "
                                             "one of their Dnsmasq host entries by hand; later runs add it back")
-        # One that only waits for another's entry (no cycle) still just waits, with its note.
+        # One that only waits for another's entry (no cycle) still just waits, with its note: b's
+        # entry is removed in this run (b is no longer named in UniFi).
         p = s.plan_names_to_opnsense(clients[:1], [], hosts, self.cfg)
-        self.assertEqual(p.notes, [f"a ({a}): skipped, OPNsense already reserves 10.0.0.2 for another device"])
+        self.assertEqual(p.notes, [f"a ({a}): skipped this run: 10.0.0.2 is still held by b's entry, removed in this run"])
+
+    def test_address_held_by_an_entry_removed_this_run_says_so(self):
+        # Deletes go after creates: b waits one run for a's address, and the note says why.
+        a, b = "aa:aa:aa:aa:aa:01", "aa:aa:aa:aa:aa:02"
+        mine = {"uuid": "u1", "host": "a", "domain": "home.arpa", "ip": "10.0.0.1", "hwaddr": a,
+                "descr": s.HOST_MARK + a}
+        clients = [{"mac": b, "name": "b", "use_fixedip": True, "fixed_ip": "10.0.0.1"}]
+        p = s.plan_names_to_opnsense(clients, [], [mine], self.cfg)
+        self.assertEqual([a.op for a in p.actions], ["delete"])
+        self.assertEqual(p.notes, [f"b ({b}): skipped this run: 10.0.0.1 is still held by a's entry, removed in this run"])
+        nameless = dict(mine, host="")                                  # a name cleared by hand
+        p = s.plan_names_to_opnsense(clients, [], [nameless], self.cfg)
+        self.assertEqual(p.notes, [f"b ({b}): skipped this run: 10.0.0.1 is still held by an entry removed in this run"])
+        self.assertEqual([x.summary for x in p.actions], [f"OPNsense: remove an entry ({a}), no longer named/tagged in UniFi"])
+        # Other holders keep the note: a's entry kept (no prune), a hand-made entry, or both.
+        hand = {"uuid": "u2", "host": "h", "ip": "10.0.0.1", "hwaddr": "aa:aa:aa:aa:aa:03", "descr": "by hand"}
+        old = f"b ({b}): skipped, OPNsense already reserves 10.0.0.1 for another device"
+        for hosts, cfg in (([mine], dict(self.cfg, prune=False)), ([hand], self.cfg), ([mine, hand], self.cfg)):
+            with self.subTest(hosts=[h["uuid"] for h in hosts], prune=cfg.get("prune", True)):
+                self.assertEqual(s.plan_names_to_opnsense(clients, [], hosts, cfg).notes, [old])
 
     def test_lease_expiry_with_other_digits_is_no_number(self):
         # "²".isdigit() is True and int() refuses it: read as no end, not a crash.
@@ -516,6 +540,15 @@ class PlanAliases(unittest.TestCase):
         self.assertEqual([a.payload["name"] for a in p.actions], ["unifi_cam"])
         p = s.plan_aliases(clients, [], {"prefix": "unifi_"})
         self.assertEqual(sorted(a.payload["name"] for a in p.actions), ["unifi_cam", "unifi_private"])
+
+    def test_ignore_tag_with_punctuation_gets_no_note(self):
+        # A switch, as #nodns: "(#noalias)" makes no alias and no "skipped" note.
+        for note in ("#iot #noalias)", "(#NoAlias)", "#iot, #noalias."):
+            with self.subTest(note=note):
+                p = s.plan_aliases([{"mac": "aa:aa:aa:aa:aa:01", "note": note}], [], {"ignore_tag": "#noalias"})
+                self.assertEqual(p.notes, [])
+        p = s.plan_aliases([{"mac": "aa:aa:aa:aa:aa:01", "note": "#noalias-x"}], [], {"ignore_tag": "noalias"})
+        self.assertEqual(p.notes, ["#noalias-x: a tag takes letters, digits and _; skipped"])
 
     def test_alias_names_opnsense_accepts(self):
         long_a, long_b = "x" * 26 + "_one", "x" * 26 + "_two"    # the same first 31 characters
@@ -824,7 +857,7 @@ class FakeOPNsense(Quiet):
             return self._send({"status": 401}, 401)
         raw = self._body()
         if method == "POST" and not raw:
-            return self._send({"errorMessage": "Invalid JSON syntax"}, 400)    # as the real one
+            return self._send({"status": 400, "message": "Invalid JSON syntax"}, 400)    # as the real one
         body = json.loads(raw) if raw else None
         path, _, query = self.path.partition("?")
         path = path.removeprefix("/api/")
@@ -851,13 +884,17 @@ class FakeOPNsense(Quiet):
             for h in st["hosts"]:
                 if h["uuid"] == u:
                     h.update(body["host"])
+                    break
+            else:                                                      # as the real one: an unknown uuid is created
+                st["hosts"].append(dict(body["host"], uuid=u))
             return self._send({"result": "saved"})
         if path.startswith("dnsmasq/settings/del_host/"):
             u = path.rsplit("/", 1)[1]
-            st["hosts"] = [h for h in st["hosts"] if h["uuid"] != u]
-            return self._send({"result": "deleted"})
+            kept = [h for h in st["hosts"] if h["uuid"] != u]
+            found, st["hosts"] = len(kept) < len(st["hosts"]), kept
+            return self._send({"result": "deleted" if found else "not found"})
         if path == "firewall/alias/search_item":
-            return self._rows([dict(a, content=a["content"].replace("\n", ",")) for a in st["aliases"]], params)
+            return self._rows(st["aliases"], params)                 # content newline-joined, as the real one
         if path == "interfaces/vlan_settings/get_item":
             return self._send({"vlan": {"if": {
                 "": {"value": "none", "selected": 1},
@@ -873,6 +910,9 @@ class FakeOPNsense(Quiet):
             for a in st["aliases"]:
                 if a["uuid"] == u:
                     a.update(body["alias"])
+                    break
+            else:                                                      # as the real one: an unknown uuid is created
+                st["aliases"].append(dict(body["alias"], uuid=u))
             return self._send({"result": "saved"})
         if path in ("dnsmasq/service/reconfigure", "firewall/alias/reconfigure"):
             return self._send(FakeOPNsense.reload_answer, FakeOPNsense.reload_code)
@@ -903,6 +943,8 @@ class FakeUniFi(Quiet):
     sites_before: ClassVar[list] = []          # more sites, listed before "default": (short name, name)
     SITE = "11111111-2222-3333-4444-555555555555"
     root_redirect: str | None = None           # UniFi OS: where GET / redirects (newer firmware), if anywhere
+    logouts: ClassVar[list] = []               # the sign-outs: (path, session cookie sent)
+    logout_status = 200
     version = "10.0.160"                       # the official API's applicationVersion
 
     def _classic_authed(self, write):
@@ -988,6 +1030,9 @@ class FakeUniFi(Quiet):
                     return self._send({"error": "bad"}, 401)
                 FakeUniFi.csrf = "tok"
                 return self._send({}, headers=[("Set-Cookie", "TOKEN=sess; Path=/"), ("X-CSRF-Token", "tok")])
+            if path == "/api/auth/logout" and method == "POST":
+                FakeUniFi.logouts.append((path, "TOKEN=sess" in (self.headers.get("Cookie") or "")))
+                return self._send({}, self.logout_status)
             if path.startswith("/proxy/network/integration/v1/"):
                 return self._official(method, path.removeprefix("/proxy/network/integration/v1/"), query, body)
             if not path.startswith("/proxy/network/"):
@@ -1017,11 +1062,14 @@ class FakeUniFi(Quiet):
                 self.wfile.write(html)
                 return
             if path == "/api/login":
-                if body == {"username": "u", "password": "p", "remember": True}:
+                if body == {"username": "u", "password": "p"}:
                     FakeUniFi.csrf = "tok"
                     return self._send({"meta": {"rc": "ok"}, "data": []}, headers=[
                         ("Set-Cookie", "unifises=sess; Path=/"), ("Set-Cookie", "csrf_token=tok; Path=/")])
                 return self._send({"meta": {"rc": "error", "msg": "api.err.Invalid"}}, 400)
+            if path == "/api/logout" and method == "POST":
+                FakeUniFi.logouts.append((path, "unifises=sess" in (self.headers.get("Cookie") or "")))
+                return self._send({"meta": {"rc": "ok"}, "data": []}, self.logout_status)
         if not self._classic_authed(method != "GET"):
             return self._send({"meta": {"rc": "error", "msg": "api.err.LoginRequired"}}, 401)
         FakeUniFi.classic_calls.append((method, path))
@@ -1137,6 +1185,7 @@ class FakeServers(unittest.TestCase):
     def setUp(self):
         # Secrets an earlier test sent stay hidden for the rest of the run otherwise.
         s.SENT_SECRETS.clear()
+        s.SESSIONS.clear()
         FakeOPNsense.state = {
             "vlans": [{"uuid": "v1", "if": "vtnet1", "tag": "10", "descr": "IoT", "vlanif": "vlan0.10"},
                       {"uuid": "v2", "if": "vtnet1", "tag": "30", "descr": "Cameras", "vlanif": "vlan0.30"},
@@ -1156,6 +1205,7 @@ class FakeServers(unittest.TestCase):
         FakeUniFi.csrf, FakeUniFi.csrf_n, FakeUniFi.sites_before = "tok", 0, []
         FakeUniFi.official_calls, FakeUniFi.classic_calls = [], []
         FakeUniFi.classic_deny, FakeUniFi.starting = set(), False
+        FakeUniFi.logouts, FakeUniFi.logout_status = [], 200
         FakeUniFi.state = {
             "nets": [{"_id": "lan", "name": "Default", "purpose": "corporate"},
                      {"_id": "n10", "name": "iot", "purpose": "vlan-only", "vlan_enabled": True, "vlan": "10",
@@ -1183,6 +1233,8 @@ class FakeServers(unittest.TestCase):
         for srv in (self.o_srv, self.u_srv, self.a_srv):
             srv.shutdown()
             srv.server_close()
+        s.SENT_SECRETS.clear()          # the fakes' one-letter secrets would hide words in later tests
+        s.SESSIONS.clear()
 
     def run_main(self, cfg, *args):
         with tempfile.TemporaryDirectory() as d:
@@ -1404,6 +1456,39 @@ class EndToEnd(FakeServers):
         self.assertIn("Cameras", {n["name"] for n in FakeUniFi.state["nets"]})
         self.assertEqual(self.users()["aa:aa:aa:aa:aa:01"]["name"], "camcab")
 
+    def test_classic_network_create_sends_its_group(self):
+        # go-unifi sends networkgroup with a VLAN-only network; a server may need it.
+        self.cfg["unifi"] = {"url": self.u_url, "username": "u", "password": "p"}        # no key: the classic API
+        rc, out = self.run_sync(jobs=["vlans"])
+        self.assertEqual(rc, 0, out)
+        net = next(n for n in FakeUniFi.state["nets"] if n["name"] == "Cameras")
+        self.assertEqual(net["networkgroup"], "LAN")
+
+    def test_password_sign_in_is_signed_out(self):
+        # A run and --check end the session they signed in with; with an API key there is none.
+        for mode, path in (("os", "/api/auth/logout"), ("legacy", "/api/logout")):
+            for args in ((), ("--apply",), ("--check",)):
+                with self.subTest(mode=mode, args=args):
+                    FakeUniFi.mode, FakeUniFi.logouts = mode, []
+                    cfg = dict(self.cfg, unifi={"url": self.u_url, "username": "u", "password": "p"})
+                    rc, out, err = self.run_main(cfg, *args)
+                    self.assertEqual(rc, 0, out + err)
+                    self.assertEqual(FakeUniFi.logouts, [(path, True)])
+        FakeUniFi.mode, FakeUniFi.logouts = "os", []
+        rc, out, err = self.run_main(self.cfg)
+        self.assertEqual((rc, FakeUniFi.logouts), (0, []), out + err)
+
+    def test_sign_out_errors_are_ignored(self):
+        FakeUniFi.logout_status = 500
+        cfg = dict(self.cfg, unifi={"url": self.u_url, "username": "u", "password": "p"})
+        rc, out, err = self.run_main(cfg, "--apply")
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(FakeUniFi.logouts, [("/api/auth/logout", True)])
+        self.assertNotIn("logout", out + err)
+        classic = s.UniFiClassic("http://127.0.0.1:9", username="u", password="p", unifi_os=True)
+        classic.logged_in = True
+        classic.logout()                                    # nothing listens there: no error either
+
     def test_missing_credentials(self):
         self.cfg["unifi"] = {"url": self.u_url}
         with self.assertRaises(s.ConfigError):
@@ -1526,6 +1611,19 @@ class EndToEnd(FakeServers):
         FakeOPNsense.state["aliases"][0]["content"] = "aa:aa:aa:aa:aa:05"
         rc, out = self.run_sync(jobs=["aliases"])
         self.assertEqual(rc, 0, out)
+
+    def test_emptied_alias_without_uuid_counts_once(self):
+        # Its ref is None, as every create's: the creates must not count as deletes.
+        self.cfg["aliases"] = {"enabled": True, "prefix": "unifi_"}
+        self.cfg["max_deletes"] = 1
+        FakeOPNsense.state["aliases"] = [{"name": "unifi_old", "type": "mac", "content": "aa:aa:aa:aa:aa:09",
+                                          "description": s.ALIAS_MARK}]
+        rc, out = self.run_sync(jobs=["aliases"], apply=False)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("create MAC alias unifi_cam", out)
+        self.cfg["max_deletes"] = 0
+        rc, out = self.run_sync(jobs=["aliases"], apply=False)
+        self.assertIn("Plan deletes or empties 1 entries (limit 0)", out)
 
     def test_alias_losing_more_than_half_counts_as_a_delete(self):
         self.cfg["aliases"] = {"enabled": True, "prefix": "unifi_"}
@@ -1942,8 +2040,10 @@ class EndToEnd(FakeServers):
         self.assertEqual(out, "note  switched off in the config, skipped: aliases\n"
                               "FAIL  no jobs switched on -> switch one on in the config\n")
         rc, out, err = self.run_main(dict(self.cfg, max_deletes=-1), "--check", "--only", "aliases")
-        self.assertEqual(rc, 1, out + err)                  # a setting error too: the note still first
-        self.assertEqual(out, "note  switched off in the config, skipped: aliases\n")
+        self.assertEqual(rc, 1, out + err)                  # a setting error too: no jobs first, as in run
+        self.assertEqual(out, "note  switched off in the config, skipped: aliases\n"
+                              "FAIL  no jobs switched on -> switch one on in the config\n")
+        self.assertNotIn("max_deletes", err)
 
     def test_sigterm_during_a_run_alerts_and_exits_143(self):
         guard = self.sigterm_guard()
@@ -2228,6 +2328,73 @@ class EnvFile(unittest.TestCase):
         self.assertIn("line 3", err.getvalue())
         self.assertNotIn("cannot read config", err.getvalue())              # stopped at the env file
 
+    def test_sync_args_apply_reads_them_as_the_runs_do(self):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            for args, applies in (("--apply", True), ("--only vlans  --appl", True), ("--ap", True), ("", False),
+                                  ("--aply", False), ("--apply --setup", False), ("--apply --help", False),
+                                  ("--only", False)):
+                with self.subTest(args=args):
+                    self.assertEqual(s.sync_args_apply(args), applies)
+        self.assertEqual((out.getvalue(), err.getvalue()), ("", ""))       # nothing printed
+
+
+class RunAs(FakeServers):
+    """--run-as (OPNsense's run.sh): started as root, the run becomes that user once the env file and
+    the config are read, before its first request."""
+
+    def run_as(self, *args, euid=0, setuid_error=None):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        env = os.path.join(d.name, "sync.env")
+        with open(env, "w") as f:
+            f.write("SYNC_ARGS=\n")
+        events = []
+
+        def logged(name, real=None, error=None):
+            def call(*a, **k):
+                events.append(name if real else f"{name} {a[-1]}")
+                if error:
+                    raise error
+                return real(*a, **k) if real else None
+            return call
+        user = mock.Mock(pw_uid=65534, pw_gid=65533)
+        with mock.patch.object(s, "load_env_file", logged("env file", s.load_env_file)), \
+                mock.patch.object(s, "load_config", logged("config", s.load_config)), \
+                mock.patch.object(s.Http, "request", logged("request", s.Http.request)), \
+                mock.patch("os.geteuid", return_value=euid), \
+                mock.patch("pwd.getpwnam", return_value=user) as getpwnam, \
+                mock.patch("os.setgroups", logged("setgroups")), mock.patch("os.setgid", logged("setgid")), \
+                mock.patch("os.setuid", logged("setuid", error=setuid_error)):
+            rc, out, err = self.run_main(self.with_alerts(), "--env-file", env, *args)
+        return rc, out, err, events, getpwnam
+
+    def test_drops_root_after_the_reads_before_the_first_request(self):
+        for mode in ([], ["--check"]):
+            with self.subTest(mode=mode):
+                rc, out, err, events, getpwnam = self.run_as(*mode, "--run-as", "nobody")
+                self.assertEqual(rc, 0, out + err)
+                self.assertEqual(events[:6], ["env file", "config", "setgroups []", "setgid 65533", "setuid 65534",
+                                              "request"])
+                getpwnam.assert_called_once_with("nobody")
+
+    def test_not_root_has_nothing_to_drop(self):
+        rc, out, err, events, getpwnam = self.run_as("--run-as", "nobody", euid=1000)
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(events[:3], ["env file", "config", "request"])
+        getpwnam.assert_not_called()
+
+    def test_no_such_user_or_no_drop_stops_before_any_request(self):
+        rc, out, err, events, _ = self.run_as("--run-as", "nobody",
+                                              setuid_error=PermissionError(1, "Operation not permitted"))
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(err, "error: --run-as: cannot become nobody: Operation not permitted\n")
+        self.assertNotIn("request", events)
+        self.assertEqual(FakeAlerts.got, [])                                 # no alert sent as root
+        with mock.patch("os.geteuid", return_value=0), mock.patch("pwd.getpwnam", side_effect=KeyError("nobody")):
+            rc, out, err = self.run_main(self.cfg, "--run-as", "nobody")
+        self.assertEqual((rc, err), (1, "error: --run-as: no user nobody\n"))
+
 
 class Check(FakeServers):
     def check(self):
@@ -2301,6 +2468,24 @@ class Check(FakeServers):
             rc, out = self.check()
         self.assertEqual(rc, 1, out)
         self.assertIn("redirect to /login not followed", out)
+
+    def test_unifi_os_setting_needs_no_root_page(self):
+        # unifi_os true or false is taken as the runs take it: / (which may redirect) isn't asked.
+        request = s.Http.request
+        paths: list = []
+
+        def record(http, method, path, *a, **k):
+            paths.append(path)
+            return request(http, method, path, *a, **k)
+        for mode, unifi_os in (("os", True), ("legacy", False)):
+            with self.subTest(unifi_os=unifi_os), mock.patch.object(FakeUniFi, "root_redirect", "/login"), \
+                    mock.patch.object(s.Http, "request", record):
+                FakeUniFi.mode, paths[:] = mode, []
+                self.cfg["unifi"] = {"url": self.u_url, "username": "u", "password": "p", "unifi_os": unifi_os}
+                rc, out = self.check()
+                self.assertEqual(rc, 0, out)
+                self.assertIn("client names readable (signed in with username/password)", out)
+                self.assertNotIn("/", paths)
 
     def test_sign_in_statuses(self):
         self.cfg["unifi"] = {"url": self.u_url, "username": "u", "password": "p"}
@@ -2450,6 +2635,16 @@ class Check(FakeServers):
         rc, out = self.check()
         self.assertEqual(rc, 0, out)
         self.assertIn("signed in with username/password", out)
+
+    def test_key_refused_on_classic_names_the_fabric(self):
+        # A UniFi Fabric member has no local admin sign-in.
+        FakeUniFi.key_on_classic = False
+        _, out = self.check()
+        self.assertIn("FAIL  UniFi: API key refused for client names -> add a local-only admin (UNIFI_USER, "
+                      "UNIFI_PASS); a UniFi Fabric member takes API keys only\n", out)
+        with self.assertRaises(s.ApiError) as ctx:
+            s.UniFiClassic(self.u_url, site="default", api_key="key").known_clients()
+        self.assertIn("to the config; a UniFi Fabric member takes API keys only)", str(ctx.exception))
 
     def test_api_key_refused(self):
         self.cfg["unifi"]["api_key"] = "nope"
@@ -2836,7 +3031,7 @@ class Robustness(FakeServers):
     def test_wrong_value_type_is_a_clear_error(self):
         bools = [("vlans", "enabled"), ("names", "enabled"), ("aliases", "enabled"), ("vlans", "rename"),
                  ("names", "create_missing"), ("names", "reserve_ip"), ("names", "prune")]
-        self.assertEqual(set(bools), {(sec, key) for sec, key, kind in s.TYPED_KEYS if kind is bool})
+        self.assertEqual(set(bools), set(s.keys_of("bool")))
         cases = [("vlans", "parents", "vtnet1", "config: vlans.parents must be a list"),
                  ("vlans", "parents", ["vtnet1", 1], "config: vlans.parents must be a list of card names"),
                  ("vlans", "exclude_tags", 99, "config: vlans.exclude_tags must be a list")]
@@ -2981,6 +3176,35 @@ class Robustness(FakeServers):
                     s.send_alerts({"alerts": {"healthchecks_url": value, "ntfy_url": value}}, False, "x")
                 self.assertEqual(err.getvalue(), "")
 
+    def test_ntfy_address_unusable_on_an_ok_run_says_alerts_cant_be_sent(self):
+        # ntfy sends only on failure: an ok run warns that a failure couldn't be told.
+        for value, why in (("env:TEST_NTFY_NOT_SET", "variable TEST_NTFY_NOT_SET, which is not set"), (5, "alerts.ntfy_url must be text")):
+            for ok, lead in ((True, "ntfy alerts can't be sent: "), (False, "ntfy alert not sent: ")):
+                with self.subTest(value=value, ok=ok):
+                    err = io.StringIO()
+                    with redirect_stderr(err):
+                        s.send_alerts({"alerts": {"ntfy_url": value, "healthchecks_url": "env:TEST_HC_NOT_SET"}},
+                                      ok, "x")
+                    lines = err.getvalue().splitlines()
+                    self.assertTrue(lines[0].startswith("warning: healthchecks alert not sent: "), lines)
+                    self.assertTrue(lines[1].startswith(f"warning: {lead}"), lines)
+                    self.assertIn(why, lines[1])
+
+    def test_non_ascii_alert_path_is_refused_by_check_as_by_runs(self):
+        # http.client can't send it: --check refuses what a run can't send, with the same reason.
+        url = self.a_url + "/caf\u00e9-SECRET"
+        for args in ((), ("--check",)):
+            with self.subTest(args=args):
+                rc, out, err = self.run_main(dict(self.cfg, alerts={"ntfy_url": url}), *args)
+                self.assertEqual(rc, 1, out + err)
+                self.assertIn("error: config: alerts.ntfy_url isn't valid", err)
+                self.assertNotIn("SECRET", out + err)
+        err = io.StringIO()
+        with redirect_stderr(err):
+            s._post(url, "t", {})
+        self.assertEqual(err.getvalue(), "warning: alert not sent: its address isn't valid\n")
+        self.assertEqual(FakeAlerts.got, [])
+
     def test_alert_address_that_cant_be_parsed_is_not_sent(self):
         # Python would still look up its host part, a secret, in DNS.
         for url in ("http://alice:SECRET@[::1/x", "http://[SECRET/x"):
@@ -3088,8 +3312,10 @@ class Robustness(FakeServers):
         token = base64.b64encode(f"{key}:{secret}".encode()).decode()
         echo = f"bad {key} {secret} {token} {api_key} {pw}"
         url = self.odd_server(500, raw=json.dumps({"message": echo}).encode())
-        s.UniFiOfficial(url, api_key)
-        s.UniFiClassic(url, username="admin", password=pw, unifi_os=True)
+        with self.assertRaises(s.ApiError):
+            s.UniFiOfficial(url, api_key).version()
+        with self.assertRaises(s.LoginError):
+            s.UniFiClassic(url, username="admin", password=pw, unifi_os=True).login()
         with self.assertRaises(s.ApiError) as ctx:
             s.OPNsense(url, key, secret).add_host({"host": "x"})
         for text in (str(ctx.exception), str(s.ApiError(echo))):
@@ -3102,7 +3328,7 @@ class Robustness(FakeServers):
         # The answer is cut to 200 characters (a secret across the cut kept its start), and a quoted
         # dict doubles a backslash.
         key, pw = "OPNKEY-CUT-1234", "PASS\\WORD-1234"
-        s.UniFiClassic(self.a_url, username="admin", password=pw, unifi_os=True)
+        s.sent_secret(pw)
         url = self.odd_server(500, raw=json.dumps({"message": "x" * 180 + key + " " + pw}).encode())
         with self.assertRaises(s.ApiError) as ctx:
             s.OPNsense(url, key, "OPNSECRET-CUT-1234").add_host({"host": "x"})
@@ -3114,7 +3340,7 @@ class Robustness(FakeServers):
     def test_secret_shown_as_repr_or_json_is_hidden(self):
         # Each echo writes the secret its own way: a quoted dict escapes the ', JSON the " and the é.
         pw = "p\u00e9'ss\"w\\rd-1234"
-        s.UniFiClassic(self.a_url, username="admin", password=pw, unifi_os=True)
+        s.sent_secret(pw)
         for echo in (f"HTTP 401: {({'message': pw})}", json.dumps({"message": pw}),
                      json.dumps({"message": pw}, ensure_ascii=False)):
             with self.subTest(echo=echo):
@@ -3132,6 +3358,27 @@ class Robustness(FakeServers):
                     s.UniFiClassic(url, site="default", api_key=None, username="admin", password=pw, unifi_os=True).login()
                 self.assertNotIn("rd-123", str(ctx.exception))
                 self.assertIn("with ***", str(ctx.exception))
+
+    def test_short_secret_is_hidden_where_it_stands_alone(self):
+        # Under 8 characters only as a whole token: no letter or digit right before or after.
+        s.sent_secret("pw1", "a\\b", "LONGSECRET-1234")
+        text = str(s.ApiError('refused pw1 for "pw1", pw1x, xpw1, 1pw1, _pw1_; LONGSECRET-1234x'))
+        self.assertEqual(text, 'refused *** for "***", pw1x, xpw1, 1pw1, _***_; ***x')
+        self.assertEqual(str(s.ApiError(json.dumps({"message": "a\\b"}))), '{"message": "***"}')
+
+    def test_secret_is_hidden_once_sent(self):
+        # An unused password (here a common word) or key hides nothing; once sent, it is hidden.
+        classic = s.UniFiClassic(self.u_url, site="default", api_key="KEY-ACCEPTED-1234", username="u",
+                                 password="refused", unifi_os=True)
+        opn = s.OPNsense(self.cfg["opnsense"]["url"], "OPNKEY-UNUSED-1234", "OPNSECRET-UNUSED-1234")
+        text = "refused KEY-ACCEPTED-1234 OPNKEY-UNUSED-1234 OPNSECRET-UNUSED-1234"
+        self.assertEqual(str(s.ApiError(text)), text)
+        with mock.patch.object(FakeUniFi, "key_on_classic", False), self.assertRaises(s.LoginError), \
+                redirect_stdout(io.StringIO()):
+            classic.known_clients()                         # the key, then the password, sent
+        with self.assertRaises(s.ApiError):
+            opn.leases()                                    # refused: not the fake's k:s
+        self.assertEqual(str(s.ApiError(text)), "*** *** *** ***")
 
     def test_cut_answer_is_cannot_connect(self):
         # A proxy or a restarting server drops the connection inside the answer.
@@ -3228,6 +3475,81 @@ class Robustness(FakeServers):
         answer["meta"]["count"] = 1
         url = self.odd_server(200, raw=json.dumps(answer).encode())
         self.assertEqual(len(s.UniFiClassic(url, site="default", api_key="key").known_clients()), 1)
+
+    def test_wrong_typed_rows_are_unexpected_answers(self):
+        # Rows that aren't dicts, or a field the planners read of another type: the answer is named,
+        # not "unexpected AttributeError".
+        reads = {"rest/user": lambda c: c.known_clients(), "rest/networkconf": lambda c: c.networks(),
+                 "list/usergroup": lambda c: c.usergroups(), "stat/device-basic": lambda c: c.device_macs()}
+        for path, data in (("rest/user", None), ("rest/user", {"a": 1}), ("rest/user", ["x"]),
+                           ("rest/user", [{"mac": 123456}]), ("rest/user", [{"name": 5}]),
+                           ("rest/user", [{"note": 5}]), ("rest/networkconf", [{"name": 5}]),
+                           ("list/usergroup", ["x"]), ("stat/device-basic", [{"mac": 5}])):
+            with self.subTest(path=path, data=data):
+                url = self.odd_server(200, raw=json.dumps({"meta": {"rc": "ok"}, "data": data}).encode())
+                with self.assertRaises(s.ApiError) as ctx:
+                    reads[path](s.UniFiClassic(url, site="default", api_key="key"))
+                self.assertIn(f"UniFi GET {path}: unexpected answer", str(ctx.exception))
+        url = self.odd_server(200, raw=json.dumps({"meta": None, "data": []}).encode())
+        with self.assertRaises(s.ApiError) as ctx:
+            s.UniFiClassic(url, site="default", api_key="key").known_clients()
+        self.assertIn("UniFi GET rest/user: unexpected answer", str(ctx.exception))
+        url = self.odd_server(200, raw=json.dumps({"meta": {"rc": "ok"}, "data": [{"name": None, "vlan": "\u00b2",
+                                                                                  "vlan_enabled": True}]}).encode())
+        self.assertEqual([(n["name"], n["vlan"]) for n in s.UniFiClassic(url, api_key="key").networks()], [("", None)])
+
+        opn = s.OPNsense("http://127.0.0.1:9", "k", "s")
+        reads_opn = {"vlans": opn.vlans, "hosts": opn.hosts, "leases": opn.leases, "aliases": opn.aliases}
+        for read, row in (("vlans", "x"), ("vlans", {"tag": "abc"}), ("vlans", {"tag": "10.5"}), ("vlans", {"tag": " "}),
+                          ("vlans", {"tag": ["10"]}), ("vlans", {"tag": "10", "descr": 5}),
+                          ("hosts", {"descr": 5}), ("hosts", {"host": 5}), ("leases", {"address": 5}),
+                          ("aliases", {"description": s.ALIAS_MARK, "content": "x"}), ("aliases", {"name": None})):
+            with self.subTest(read=read, row=row), mock.patch.object(opn, "_call", return_value={"rows": [row]}):
+                with self.assertRaises(s.ApiError) as ctx:
+                    reads_opn[read]()
+                self.assertIn("unexpected answer", str(ctx.exception))
+        with mock.patch.object(opn, "_call", return_value={"rows": [{"tag": " 10 "}, {"tag": 30}, {"tag": ""}]}):
+            self.assertEqual(len(opn.vlans()), 3)
+
+        official = s.UniFiOfficial("http://127.0.0.1:9", "key")
+        with mock.patch.object(official, "_call", return_value={"data": [{"internalReference": "default"}],
+                                                                "totalCount": 1}), \
+                self.assertRaises(s.ApiError) as ctx:
+            official.site_id()
+        self.assertIn("UniFi official API GET sites: unexpected answer", str(ctx.exception))
+        official._site = {"id": "S"}
+        for net in ("x", {"name": "a"}, {"id": "n", "name": 5}, {"id": "n", "dhcpGuarding": ["x"]},
+                    {"id": "n", "dhcpGuarding": {"trustedDhcpServerIpAddresses": "10.0.0.1"}},
+                    {"id": "n", "dhcpGuarding": {"trustedDhcpServerIpAddresses": [None]}}):
+            with self.subTest(net=net), \
+                    mock.patch.object(official, "_call", return_value={"data": [net], "totalCount": 1}), \
+                    self.assertRaises(s.ApiError) as ctx:
+                official.networks()
+            self.assertIn("UniFi official API GET sites/S/networks: unexpected answer", str(ctx.exception))
+        with mock.patch.object(official, "_call", return_value={"data": [{"macAddress": 5}], "totalCount": 1}), \
+                self.assertRaises(s.ApiError) as ctx:
+            official.device_macs()
+        self.assertIn("UniFi official API GET sites/S/devices: unexpected answer", str(ctx.exception))
+
+    def test_fake_opnsense_answers_as_the_real_one(self):
+        # api-opnsense.md finding 8: alias rows newline-joined, del_host of an unknown uuid "not found",
+        # set_* of an unknown uuid creates it, HTTP 400 {"status": 400, "message": …}.
+        FakeOPNsense.state["aliases"] = [{"uuid": "a1", "name": "unifi_cam", "type": "mac",
+                                          "content": "aa:aa:aa:aa:aa:01\naa:aa:aa:aa:aa:02", "description": s.ALIAS_MARK}]
+        o = s.opnsense_client(self.cfg["opnsense"])
+        self.assertEqual(o.aliases()[0]["content"], "aa:aa:aa:aa:aa:01\naa:aa:aa:aa:aa:02")
+        o.del_host("nope")                                       # "not found" is done too
+        self.assertEqual(len(FakeOPNsense.state["hosts"]), 3)
+        o.set_host("new-h", {"host": "x", "ip": "10.0.0.9"})
+        o.set_alias("new-a", {"name": "unifi_x", "content": ""})
+        self.assertIn({"uuid": "new-h", "host": "x", "ip": "10.0.0.9"}, FakeOPNsense.state["hosts"])
+        self.assertIn({"uuid": "new-a", "name": "unifi_x", "content": ""}, FakeOPNsense.state["aliases"])
+        auth = "Basic " + base64.b64encode(b"k:s").decode()
+        conn = http.client.HTTPConnection(urlsplit(self.cfg["opnsense"]["url"]).netloc, timeout=10)
+        self.addCleanup(conn.close)
+        conn.request("POST", "/api/dnsmasq/settings/add_host", body=b"", headers={"Authorization": auth})
+        resp = conn.getresponse()
+        self.assertEqual((resp.status, json.loads(resp.read())), (400, {"status": 400, "message": "Invalid JSON syntax"}))
 
     def test_opnsense_write_needs_a_saved_answer(self):
         # A proxy or portal page with HTTP 200 saved nothing: the write must not count as done.
@@ -3720,6 +4042,20 @@ class Setup(FakeServers):
         self.assertEqual(rc, 1, out)
         self.assertIn("Kept SYNC_ARGS=--apply --only names from the old sync.env", out)
 
+    def test_kept_sync_args_read_as_the_runs_read_them(self):
+        # The option parser takes "--appl" for --apply; a value it refuses makes no run apply.
+        for args, applies in (("--appl", True), ("--aply", False), ("--apply --check", False)):
+            with self.subTest(args=args):
+                with open(self.env, "w") as f:
+                    f.write(f"SYNC_ARGS={args}\n")
+                rc, out, _ = self.setup("y", *self.happy())
+                self.assertEqual(rc, 0, out)
+                self.assertEqual(f"Kept SYNC_ARGS={args} from the old sync.env: scheduled runs make changes." in out,
+                                 applies, out)
+                self.assertEqual("then SYNC_ARGS=--apply in sync.env" in out, not applies, out)
+                for p in (self.config, self.env):
+                    os.remove(p)
+
     def old_files(self):
         for path in (self.config, self.env):
             with open(path, "w") as f:
@@ -3849,7 +4185,10 @@ class Setup(FakeServers):
         answers[8:8] = ["u", "p"]                           # after the jobs: username, password
         rc, out, _ = self.setup(*answers)
         self.assertEqual(rc, 0, out)
-        self.assertIn("UniFi: the API key can't read client names; a local-only admin is needed.", out)
+        self.assertIn("UniFi: the API key can't read client names; a local-only admin is needed "
+                      "(a UniFi Fabric member takes API keys only).", out)
+        # Each password sign-in (the setup's test, --check's, the dry run's) is signed out.
+        self.assertEqual(FakeUniFi.logouts, [("/api/auth/logout", True)] * 3)
         with open(self.config, "rb") as f:
             cfg = tomllib.load(f)
         self.assertEqual((cfg["unifi"]["api_key"], cfg["unifi"]["username"], cfg["unifi"]["password"]),
@@ -4173,7 +4512,7 @@ class Setup(FakeServers):
         self.assertEqual(rc, 0, out)
         script = os.path.abspath(s.__file__)
         self.assertTrue(out.endswith(
-            f"\nNext:\n  Dry run:      python3 {script} -c {self.config} --env-file {self.env}\n"
+            f"\nNext:\n  Dry run:      {shlex.quote(sys.executable)} {script} -c {self.config} --env-file {self.env}\n"
             "  Check:        the same with --check\n  Apply:        the same with --apply\n"
             "  Scheduled:    install.sh (README, Install); then SYNC_ARGS=--apply in sync.env\n"), out)
         # The installer prints its own.
@@ -4183,6 +4522,13 @@ class Setup(FakeServers):
             rc, out, _ = self.setup(*self.happy())
         self.assertEqual(rc, 0, out)
         self.assertNotIn("Next:", out)
+
+    def test_next_lines_name_the_python_that_ran_the_setup(self):
+        # "python3" may be older than 3.11 where the setup ran with python3.11.
+        with mock.patch.object(sys, "executable", "/opt/py 3/bin/python3.11"):
+            rc, out, _ = self.setup(*self.happy())
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"\n  Dry run:      '/opt/py 3/bin/python3.11' {os.path.abspath(s.__file__)} -c ", out)
 
     def test_secrets_hidden_at_a_terminal(self):
         typed = Answers(self.o_url_answer(), self.u_url, "", "", "y", "", self.a_url + "/topic", "")
@@ -4247,6 +4593,78 @@ class ConfigText(FakeServers):
             rc = s.run(cfg, list(s.JOBS), do_apply=False, force=False)
         self.assertEqual(rc, 0, out.getvalue())
         self.assertIn("Dry run", out.getvalue())
+
+
+class Recorder(dict):
+    """A config table that notes each key looked up in it, as (section, key); its sections record too."""
+    def __init__(self, data, seen, section=""):
+        super().__init__({k: Recorder(v, seen, k) if isinstance(v, dict) and not section else v
+                          for k, v in data.items()})
+        self.seen, self.section = seen, section
+
+    def __getitem__(self, key):
+        self.seen.add((self.section, key))
+        return super().__getitem__(key)
+
+    def get(self, key, default=None):
+        self.seen.add((self.section, key))
+        return super().get(key, default)
+
+    def __contains__(self, key):
+        self.seen.add((self.section, key))
+        return super().__contains__(key)
+
+
+class ConfigKeys(FakeServers):
+    """CONFIG_KEYS, the table of the config's keys, agrees with the files that write keys and the code."""
+    @staticmethod
+    def file_keys(text):
+        """(section, key) of each key line, commented out or not; a key twice counts twice."""
+        keys, section = [], ""
+        for line in text.splitlines():
+            if m := re.match(r"\[(\w+)\]", line):
+                section = m[1]
+            elif m := re.match(r"(?:# ?)?(\w+) = ", line):
+                keys.append((section, m[1]))
+        return sorted(keys)
+
+    def test_example_and_setup_write_exactly_the_table_keys(self):
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.example.toml")) as f:
+            self.assertEqual(self.file_keys(f.read()), sorted(s.CONFIG_KEYS))
+        # --setup writes every key, unifi_os commented out ("auto" settles it).
+        for on in (True, False):
+            answers = {"opn_url": "https://opn", "unifi_url": "https://unifi", "site": "default", "api_key": on,
+                       "login": on, "vlans": on, "names": on, "aliases": on, "parents": ["igb1"], "ntfy": on,
+                       "hc": on}
+            with self.subTest(on=on):
+                text = s.config_text(answers)
+                self.assertEqual(self.file_keys(text), sorted(s.CONFIG_KEYS))
+                self.assertIn('\n# unifi_os = "auto"', text)
+                self.assertEqual(tomllib.loads(text)["unifi"].get("unifi_os"), None)
+
+    def test_code_reads_the_table_keys(self):
+        # Every setting() call names a key of the table (those with a variable section are run below).
+        with open(s.__file__) as f:
+            tree = ast.parse(f.read())
+        calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+                 and n.func.id == "setting"]
+        named = [(n.args[1].value, n.args[2].value) for n in calls
+                 if all(isinstance(a, ast.Constant) for a in n.args[1:])]
+        self.assertGreater(len(named), 20)
+        self.assertEqual([k for k in named if k not in s.CONFIG_KEYS], [])
+        # What both directions' runs, --check and the alerts read (the config checks walk the table): the
+        # table's keys, each read.
+        seen = set()
+        base = dict(self.with_alerts(), aliases={"enabled": True}, max_deletes=99, max_changes=99)
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            for direction in s.DIRECTIONS:
+                s.check_config(dict(base, names={"direction": direction}))
+                cfg = Recorder(dict(base, names={"direction": direction}), seen)
+                s.run(cfg, list(s.JOBS), do_apply=False, force=False)
+                s.check(cfg, list(s.JOBS))
+                s.send_alerts(cfg, False, "x")
+        self.assertEqual(seen - set(s.CONFIG_KEYS), {("", section) for section in s.SECTIONS})
+        self.assertEqual(set(s.CONFIG_KEYS) - seen, set())
 
 
 class Version(unittest.TestCase):

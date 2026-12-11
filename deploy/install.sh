@@ -38,6 +38,12 @@ for v in cas:
         sys.exit(3)
 for v in cas:
     open(sys.argv[2] + v, "rb").close()'
+# Python: exit 0 when the SYNC_ARGS of the env file argv[2] make the runs apply, as the script
+# (in folder argv[1]) reads them; else (or a release without sync_args_apply) 1.
+APPLY_CHECK='import sys
+sys.path.insert(0, sys.argv[1])
+from unifi_opnsense_sync import read_env_file, sync_args_apply
+sys.exit(not sync_args_apply(read_env_file(sys.argv[2]).get("SYNC_ARGS", "")))'
 
 usage() {
     cat <<EOF
@@ -279,8 +285,18 @@ next_steps() {
     fi
 }
 
+# apply_line PYTHON ENVF SHOWN HOWTO: the last "Next" line: on, when the SYNC_ARGS in ENVF (SHOWN:
+# its name) make the runs apply, as the new script reads them (PYTHON, "" for none); else HOWTO.
+apply_line() {
+    if [ -n "$1" ] && [ -f "$2" ] && "$1" -I -B -c "$APPLY_CHECK" "$TMP" "$2" >/dev/null 2>&1; then
+        say "  Apply:        on (SYNC_ARGS has --apply in $3)"
+    else
+        say "  Apply:        $4"
+    fi
+}
+
 # compose_running COMPOSE...: true when the container of the command COMPOSE
-# (docker compose and its -f options) runs.
+# (docker compose and its options) runs.
 compose_running() {
     [ -n "$("$@" ps -q 2>/dev/null)" ]
 }
@@ -342,10 +358,17 @@ install_lxc() {
     say "  Run one now:  systemctl start $NAME"
     say "  Logs:         journalctl -u $NAME"
     say "  Check:        $(quoted "$PY" "$APP/$SCRIPT" --check -c "$CONFIG" --env-file "$ENVF")"
-    say "  Apply:        SYNC_ARGS=--apply in $ENVF"
+    apply_line "$PY" "$ENVF" "$ENVF" "SYNC_ARGS=--apply in $ENVF"
 }
 
 install_docker() {
+    # From the shell these would point Compose at other files ($DIR/.env still counts); the project
+    # name is honoured, as by earlier releases and the user's own commands.
+    COMPOSE_SET=
+    for v in COMPOSE_FILE COMPOSE_ENV_FILES; do
+        if [ -n "$(eval "printf %s \"\${$v:-}\"")" ]; then COMPOSE_SET="$COMPOSE_SET $v"; fi
+    done
+    unset COMPOSE_FILE COMPOSE_ENV_FILES
     docker compose version >/dev/null 2>&1 \
         || die "Needs Docker Compose: install it."
     DIR=${DIR:-$NAME}
@@ -362,6 +385,14 @@ install_docker() {
     fi
     # The ca.pem mount is turned on at each install, as an update replaces compose.yaml.
     ca_line='^      # - \./ca\.pem:/app/ca\.pem:ro '
+    # A mount turned on before whose file is gone, for a config that names it: the runs would fail.
+    if [ ! -f "$DIR/ca.pem" ] && grep -q '^      - \./ca\.pem:/app/ca\.pem:ro' "$DIR/compose.yaml" 2>/dev/null \
+            && grep -q '^[^#]*/app/ca\.pem' "$CONFIG" 2>/dev/null; then
+        if [ -e "$DIR/ca.pem" ]; then
+            die "$DIR/ca.pem isn't a file: replace it with the CA file, or change verify_tls in config.toml"
+        fi
+        die "$DIR/ca.pem is missing: put it back, or change verify_tls in config.toml"
+    fi
     CA_MOUNT=0
     if [ -f "$DIR/ca.pem" ]; then
         if grep -q "$ca_line" "$TMP/compose.yaml"; then
@@ -404,11 +435,13 @@ install_docker() {
     put compose.yaml "$DIR/compose.yaml" 0644
     sha256_of "$TMP/compose.yaml" > "$TMP/compose.yaml.sha256"
     put compose.yaml.sha256 "$DIR/compose.yaml.sha256" 0644
-    # The user's additions go in compose.override.yaml: read too, as docker compose does.
-    set -- docker compose -f "$DIR/compose.yaml"
-    if [ -f "$DIR/compose.override.yaml" ]; then set -- "$@" -f "$DIR/compose.override.yaml"; fi
+    # Compose finds its files in the folder, as the user's own commands do: the same override
+    # (compose.override.yml, .yaml, docker-compose.override.yml, .yaml: the first found).
+    set -- docker compose --project-directory "$DIR"
     if [ "$CA_MOUNT" = 1 ]; then say "+ mount $DIR/ca.pem as /app/ca.pem"; fi
-    if command -v python3 >/dev/null 2>&1 && py_ok python3; then
+    HOST_PY=
+    if command -v python3 >/dev/null 2>&1 && py_ok python3; then HOST_PY=python3; fi
+    if [ -n "$HOST_PY" ]; then
         setup python3 "$DIR/$SCRIPT" --setup -c "$CONFIG" --env-file "$ENVF"
         # Its checks ran on the host: the container (its names, its routes) is checked too.
         if [ "$SETUP_RC" = 0 ]; then SETUP_RC=; fi
@@ -425,13 +458,16 @@ install_docker() {
         run "$@" up -d --force-recreate
     fi
 
+    if [ -n "$COMPOSE_SET" ]; then
+        warn "${COMPOSE_SET# } set in this shell: unset them for the commands below"
+    fi
     say ""
     say "Next (in $(quoted "$DIR")):"
     next_steps "docker --dir $(quoted "$DIR")" compose_running "$@"
     say "  Run one now:  docker compose restart"
     say "  Logs:         docker compose logs -f"
     say "  Check:        docker compose run --rm $NAME python /app/$SCRIPT --check -c /app/config.toml"
-    say "  Apply:        SYNC_ARGS=--apply in sync.env, then docker compose up -d --force-recreate"
+    apply_line "$HOST_PY" "$ENVF" sync.env "SYNC_ARGS=--apply in sync.env, then docker compose up -d --force-recreate"
     say "  Config edits: docker compose restart after changing config.toml"
 }
 
@@ -455,8 +491,11 @@ install_opnsense() {
     put actions_unifisync.conf "$ACTIONS/actions_unifisync.conf" 0644
     run chown 0:0 "$APP" "$APP/$SCRIPT" "$APP/run.sh" "$ACTIONS/actions_unifisync.conf"
     setup "$PY" "$APP/$SCRIPT" --setup -c "$CONFIG" --env-file "$ENVF"
+    # The runs read the config and sync.env as root, then go on as nobody (run.sh): the check too,
+    # with a script that can (releases before have no --run-as).
+    if grep -q -e '"--run-as"' "$TMP/$SCRIPT"; then set -- --run-as nobody; else set --; fi
     # The 10-minute job only once the config passes the check: else every run fails.
-    if ready "$PY" "$APP/$SCRIPT" --check -c "$CONFIG" --env-file "$ENVF"; then
+    if ready "$PY" "$APP/$SCRIPT" --check -c "$CONFIG" --env-file "$ENVF" "$@"; then
         put unifisync.inc "$PLUGINS/unifisync.inc" 0644
         run chown 0:0 "$PLUGINS/unifisync.inc"
     fi
@@ -469,8 +508,8 @@ install_opnsense() {
     next_steps opnsense test -f "$PLUGINS/unifisync.inc"
     say "  Run one now:  configctl unifisync run"
     say "  Logs:         System > Log Files > General, filter $NAME"
-    say "  Check:        $(quoted "$PY" "$APP/$SCRIPT" --check -c "$CONFIG" --env-file "$ENVF")"
-    say "  Apply:        SYNC_ARGS=--apply in $ENVF"
+    say "  Check:        $(quoted "$PY" "$APP/$SCRIPT" --check -c "$CONFIG" --env-file "$ENVF" "$@")"
+    apply_line "$PY" "$ENVF" "$ENVF" "SYNC_ARGS=--apply in $ENVF"
 }
 
 main() {
