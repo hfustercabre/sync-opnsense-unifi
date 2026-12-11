@@ -15,8 +15,9 @@ to block or group devices, not to grant access.
 
 An alias is the script's when its description is exactly `managed by unifi-sync`: keep it. An
 alias with the wanted name and another description is left alone, with a note. When a tag is
-no longer used, its alias is emptied, never deleted (rules may use it); this counts toward
-`max_deletes`.
+no longer used, its alias is emptied, never deleted (rules may use it). Emptying an alias, or
+taking more than half of its devices, counts as a delete toward `max_deletes`; a plan that
+empties every managed alias (two or more) stops the run. `--force` lets both through.
 
 The old names direction (UniFi → OPNsense, reserving the device's current address) is still
 in the code as `names.direction = "unifi_to_opnsense"`, kept for a future two-way mode.
@@ -66,7 +67,7 @@ current folder).
 
 Exit codes: `0` done (or dry run), `1` error (cannot connect, refused, bad config, no job
 switched on; `--check`: a FAIL line), `2` stopped by a safety check (too many changes or deletes,
-empty source), `64` wrong option, `130` `--setup` stopped (Ctrl-C or end of input), `143`
+every alias emptied, empty source), `64` wrong option, `130` `--setup` stopped (Ctrl-C or end of input), `143`
 stopped by SIGTERM (time limit or stop). Use `--force` only after reading the list of changes.
 
 ## TLS

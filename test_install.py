@@ -25,6 +25,7 @@ SHELLS = ["sh"] + (["/bin/dash"] if os.path.exists("/bin/dash") else [])
 SYS_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 TAG, OLD_TAG, BAD_TAG, NOSUM_TAG = "v9.9.9", "v1.2.3", "v6.6.6", "v5.5.5"
 NOCA_TAG = "v4.4.4"                                       # compose.yaml without the ca.pem line
+NOCAFN_TAG = "v3.3.3"                                     # a script before ca_file (0.1.2 and older)
 ASSETS = [
     "install.sh", "unifi_opnsense_sync.py", "config.example.toml",
     "sync.env.example", "unifi-opnsense-sync.service",
@@ -102,6 +103,8 @@ exec /usr/bin/curl -fsS -o "$out" "$1"
 # redirects and prints each answer's headers (to stderr, indented); exit 1 on an error status.
 BUSYBOX_WGET_STUB = r"""#!/bin/sh
 s= out= url=
+# Its built-in TLS (no OpenSSL helper) says so on every https call, then reads the page unchecked.
+if [ -n "$STUB_NO_TLS_CHECK" ]; then echo "wget: note: TLS certificate validation not implemented" >&2; fi
 while [ $# -gt 0 ]; do
   case $1 in
     -S) s=1;; -q) ;; -T|-t) shift;; -O) shift; out=$1;;
@@ -235,8 +238,16 @@ class InstallTest(unittest.TestCase):
         compose = (noca / "compose.yaml").read_text().splitlines(keepends=True)
         (noca / "compose.yaml").write_text("".join(ln for ln in compose if "ca.pem" not in ln))
         write_sums(noca)
+        nocafn = top / NOCAFN_TAG
+        shutil.copytree(new, nocafn)
+        script = (nocafn / "unifi_opnsense_sync.py").read_text()
+        assert script.count("def ca_file(") == 1 and script.count(":= ca_file(") == 1
+        (nocafn / "unifi_opnsense_sync.py").write_text(script.replace("def ca_file(", "def _old_ca(")
+                                                       .replace(":= ca_file(", ":= _old_ca("))
+        write_sums(nocafn)
         cls.server = GitHubServer(("127.0.0.1", 0), FakeGitHub)
-        cls.server.releases = {TAG: new, OLD_TAG: old, BAD_TAG: bad, NOSUM_TAG: nosum, NOCA_TAG: noca}
+        cls.server.releases = {TAG: new, OLD_TAG: old, BAD_TAG: bad, NOSUM_TAG: nosum, NOCA_TAG: noca,
+                               NOCAFN_TAG: nocafn}
         threading.Thread(target=cls.server.serve_forever, daemon=True).start()
 
     @classmethod
@@ -438,6 +449,19 @@ class InstallTest(unittest.TestCase):
                 r = self.run_install("lxc", env={"STUB_USER_EXISTS": "1"})
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertIn("systemctl enable --now unifi-opnsense-sync.timer", self.calls(), r.stdout)
+
+    def test_lxc_read_check_of_a_release_before_ca_file(self) -> None:
+        # --release of 0.1.2 or older: the read check can't import ca_file and reads verify_tls itself.
+        self.py_stub("usr/bin/python3")
+        write_exe(self.bin / "runuser", '#!/bin/sh\necho "runuser $*" >> "$STUB_LOG"\nshift 3\nexec "$@"\n')
+        etc = self.root / "etc/unifi-opnsense-sync"
+        etc.mkdir(parents=True)
+        (etc / "config.toml").write_text('[opnsense]\nurl = "https://opn"\nverify_tls = ""\n'
+                                         '[unifi]\nurl = "https://unifi"\nverify_tls = false\n')
+        r = self.run_install("lxc", "--release", NOCAFN_TAG, env={"STUB_USER_EXISTS": "1"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("def ca_file(", (self.root / "opt/unifi-opnsense-sync/unifi_opnsense_sync.py").read_text())
+        self.assertIn("systemctl enable --now unifi-opnsense-sync.timer", self.calls(), r.stdout)
 
     def test_lxc_adds_sbin_to_path(self) -> None:
         # su without "-" keeps the caller's PATH, often without /usr/sbin: useradd and runuser are there.
@@ -682,6 +706,10 @@ class InstallTest(unittest.TestCase):
         for shell in SHELLS:
             with self.subTest(shell=shell):
                 self.reset()
+                # One day for the dated backups, so a run across midnight can't change it.
+                day = "2026-01-02"
+                write_exe(self.bin / "date", f'#!/bin/sh\n[ "$1" = +%Y-%m-%d ] && echo {day} && exit\n'
+                                             'exec /bin/date "$@"\n')
                 d = self.root / "appdata" / "sync"
                 d.mkdir(parents=True)
                 (d / "config.toml").write_text("x\n")
@@ -708,7 +736,6 @@ class InstallTest(unittest.TestCase):
                 self.log.unlink()
                 r = self.run_install("docker", "--dir", str(d), shell=shell)
                 self.assertEqual(r.returncode, 0, r.stderr)
-                day = subprocess.run(["date", "+%Y-%m-%d"], check=True, capture_output=True, text=True).stdout.strip()
                 self.assertEqual({p.name: p.read_text() for p in d.glob("compose.yaml.*-*-*.bak")},
                                  {f"compose.yaml.{day}.bak": "newer edits\n",
                                   f"compose.yaml.{day}-2.bak": "newest edits\n"}, r.stdout)
@@ -883,6 +910,17 @@ class InstallTest(unittest.TestCase):
         self.assertIn(f"Release {TAG}", r.stdout)
         self.assertEqual((self.root / "opt/unifi-opnsense-sync/unifi_opnsense_sync.py").read_bytes(),
                          (HERE / "unifi_opnsense_sync.py").read_bytes())
+        # One that doesn't check certificates: refused before anything is installed, with or without --release.
+        for args in ((), ("--release", TAG)):
+            with self.subTest(args=args):
+                self.reset()
+                write_exe(self.bin / "wget", BUSYBOX_WGET_STUB)
+                self.py_stub("usr/bin/python3")
+                r = self.run_install("lxc", *args, env={"PATH": path, "STUB_NO_TLS_CHECK": "1"})
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn("install.sh: this BusyBox wget doesn't check TLS certificates: install curl, "
+                              "then run this again", r.stderr)
+                self.assertFalse((self.root / "opt/unifi-opnsense-sync").exists())
         self.server.latest = None
         r = self.run_install("lxc", env={"PATH": path})
         self.assertEqual(r.returncode, 1)

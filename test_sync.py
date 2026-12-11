@@ -449,6 +449,28 @@ class PlanNamesToOpnsense(unittest.TestCase):
         leases = [{"hwaddr": mac, "address": "10.0.0.5"}, {"hwaddr": mac.upper(), "address": "10.0.0.5"}]
         self.assertEqual(s.plan_names_to_opnsense(clients, leases, [], self.cfg).notes, [])     # one address
 
+    def test_own_entries_that_swap_addresses_stop_the_run(self):
+        # Each waits for the other's address for ever: an error, not a quiet ok every run.
+        a, b = "aa:aa:aa:aa:aa:01", "aa:aa:aa:aa:aa:02"
+        hosts = [{"uuid": f"u{i}", "host": n, "domain": "home.arpa", "ip": ip, "hwaddr": m,
+                  "descr": s.HOST_MARK + m} for i, (m, n, ip) in enumerate(((a, "a", "10.0.0.1"), (b, "b", "10.0.0.2")))]
+        clients = [{"mac": a, "name": "a", "use_fixedip": True, "fixed_ip": "10.0.0.2"},
+                   {"mac": b, "name": "b", "use_fixedip": True, "fixed_ip": "10.0.0.1"}]
+        with self.assertRaises(s.ApiError) as cm:
+            s.plan_names_to_opnsense(clients, [], hosts, self.cfg)
+        self.assertEqual(str(cm.exception), f"OPNsense: a ({a}) and b ({b}) want each other's address: delete "
+                                            "one of their Dnsmasq host entries by hand; later runs add it back")
+        # One that only waits for another's entry (no cycle) still just waits, with its note.
+        p = s.plan_names_to_opnsense(clients[:1], [], hosts, self.cfg)
+        self.assertEqual(p.notes, [f"a ({a}): skipped, OPNsense already reserves 10.0.0.2 for another device"])
+
+    def test_lease_expiry_with_other_digits_is_no_number(self):
+        # "²".isdigit() is True and int() refuses it: read as no end, not a crash.
+        mac = "aa:aa:aa:aa:aa:01"
+        leases = [{"hwaddr": mac, "address": "10.0.0.5", "expire": "\u00b2"}]
+        p = s.plan_names_to_opnsense([{"mac": mac, "name": "Cam"}], leases, [], self.cfg)
+        self.assertEqual([x.payload["ip"] for x in p.actions], ["10.0.0.5"])
+
     def test_several_leases_keep_the_address_in_use(self):
         # Two leases that renew in turn: the entry keeps its address while that lease exists (no
         # rewrite and reload each time the other becomes the newest); the newest once it's gone.
@@ -632,7 +654,7 @@ class ApplyReloads(unittest.TestCase):
             s.apply(s.Plan([s.Action("aliases", "create", "create a", {"name": "a"})]), opn, None, None,
                     "opnsense_to_unifi")
         self.assertEqual(calls, ["add_alias", "apply_aliases", "apply_aliases"])
-        self.assertIn("reload failed; trying again in", out.getvalue())
+        self.assertIn(f"  aliases reload failed (alias HTTP 500); trying again in {s.RELOAD_RETRY} s", out.getvalue())
         self.assertIn("reloaded firewall aliases", out.getvalue())
 
     def test_reload_failing_twice_says_how_to_apply_it(self):
@@ -1302,21 +1324,24 @@ class EndToEnd(FakeServers):
         claims = base64.urlsafe_b64encode(json.dumps({"csrfToken": "tok"}).encode()).decode().rstrip("=")
         jwt = f"eyJhbGciOiJIUzI1NiJ9.{claims}.sig"
 
-        class JwtUniFi(FakeUniFi):
-            def _handle(self, method):
-                if self.path == "/api/auth/login":
-                    self._body()
-                    return self._send({}, headers=[("Set-Cookie", f"TOKEN={jwt}; Path=/")])
-                return super()._handle(method)
+        for cookie in ("TOKEN", "UOS_TOKEN"):                          # the cookie's name differs by firmware
+            with self.subTest(cookie=cookie):
+                class JwtUniFi(FakeUniFi):
+                    def _handle(self, method, cookie=cookie):
+                        if self.path == "/api/auth/login":
+                            self._body()
+                            return self._send({}, headers=[("Set-Cookie", f"{cookie}={jwt}; Path=/")])
+                        return super()._handle(method)
 
-            def _classic_authed(self, write):
-                return f"TOKEN={jwt}" in (self.headers.get("Cookie") or "") and \
-                    (not write or self.headers.get("X-CSRF-Token") == "tok")
-        srv, url = serve(JwtUniFi)
-        self.addCleanup(srv.server_close)
-        self.addCleanup(srv.shutdown)
-        s.UniFiClassic(url, site="default", api_key=None, username="u", password="p", unifi_os=True).set_client_name("u1", "renamed")
-        self.assertEqual(self.users()["aa:aa:aa:aa:aa:01"]["name"], "renamed")
+                    def _classic_authed(self, write, cookie=cookie):
+                        return f"{cookie}={jwt}" in (self.headers.get("Cookie") or "") and \
+                            (not write or self.headers.get("X-CSRF-Token") == "tok")
+                srv, url = serve(JwtUniFi)
+                self.addCleanup(srv.server_close)
+                self.addCleanup(srv.shutdown)
+                s.UniFiClassic(url, site="default", api_key=None, username="u", password="p",
+                               unifi_os=True).set_client_name("u1", cookie)
+                self.assertEqual(self.users()["aa:aa:aa:aa:aa:01"]["name"], cookie)
         for value in ("sess", "a.!!.c", "a.e30.c", "a.bm90IGpzb24.c", f"a.{'W' * 4000}.c"):    # {} and not JSON
             self.assertIsNone(s.jwt_csrf(value), value)
 
@@ -1817,6 +1842,21 @@ class EndToEnd(FakeServers):
                 self.assertNotIn("w86XNZob", out + err + repr(FakeAlerts.got))
                 self.assertEqual(bool(FakeAlerts.got), not args)
 
+    def test_main_unset_env_name_shown_only_when_upper_case(self):
+        # A token or key of letters and digits after "env:" looks like a name: only OPN_KEY-like ones are shown.
+        cfg = self.with_alerts()
+        for value, shown in (("tk_abcdefghijklmnopqrstuvwxyz123", False), ("Xk3pQ9rT7vLm2NbH8cWd", False),
+                             ("OPN_SECRET_UNSET", True)):
+            with self.subTest(value=value):
+                cfg["opnsense"] = dict(cfg["opnsense"], secret=f"env:{value}")
+                FakeAlerts.got = []
+                rc, out, err = self.run_main(cfg)
+                self.assertEqual(rc, 1, out + err)
+                self.assertEqual(value in out + err + repr(FakeAlerts.got), shown, err)
+                if not shown:
+                    self.assertIn("error: config: a variable after env: is not set "
+                                  "(its name isn't shown: it may be the secret)", err)
+
     def test_run_refuses_network_below_10_for_vlans(self):
         cfg = self.with_alerts()
         with mock.patch.object(FakeUniFi, "version", "9.5.21"):
@@ -2090,7 +2130,7 @@ class EndToEnd(FakeServers):
                     with redirect_stdout(out), redirect_stderr(err):
                         rc = s.main(["-c", path, *args])
                     self.assertEqual(rc, 1)
-                    self.assertEqual(err.getvalue(), f"error: no config.toml at {path}: run --setup\n")
+                    self.assertEqual(err.getvalue(), f"error: no config file at {path}: run --setup\n")
 
 
 def to_toml(cfg, prefix=""):
@@ -2619,6 +2659,26 @@ class Robustness(FakeServers):
         self.assertIn("no time left after SIGTERM", str(ctx.exception))
         self.assertEqual(Root.got, 1)
 
+    def test_unifi_os_probe_sends_no_accept_and_keeps_no_cookies(self):
+        # As 0.1.2 and other clients probe: a JSON Accept could change the answer, the root page's
+        # cookies would go with the sign-in.
+        class Root(Quiet):
+            def do_GET(self):
+                Root.accept = self.headers.get("Accept")
+                self.send_response(200)
+                self.send_header("Set-Cookie", "TOKEN=root-page; Path=/")
+                self.end_headers()
+                self.wfile.write(b"<html>UniFi OS</html>")
+        Root.accept = "unset"
+        srv, url = serve(Root)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        u = s.UniFiClassic(url, username="u", password="p")
+        self.assertTrue(u.unifi_os)
+        self.assertIsNone(Root.accept)
+        self.assertEqual(list(u.http.cookies), [])
+        self.assertEqual(u.http.headers, {"Accept": "application/json"})
+
     def test_swappable_parameters_are_keyword_only(self):
         for call in (lambda: s.UniFiClassic("http://127.0.0.1:9", "default", "key"),
                      lambda: s.UniFiOfficial("http://127.0.0.1:9", "key", "default"),
@@ -2743,7 +2803,8 @@ class Robustness(FakeServers):
     def test_check_opnsense_judged_by_its_answers(self):
         # A wrong opnsense.url that answers 200 to every path: a web page, or JSON that isn't OPNsense's.
         cfg = dict(self.cfg, vlans={"enabled": False}, aliases={"enabled": True})
-        for raw, failed in ((b"<html>Welcome</html>", ("GET", "GET")), (b'{"rows": []}', ("POST",))):
+        # A first answer that isn't OPNsense's: one FAIL, no "key accepted" line before it.
+        for raw, failed in ((b"<html>Welcome</html>", ("GET",)), (b'{"rows": []}', ("POST",))):
             with self.subTest(raw=raw):
                 url = self.odd_server(200, [("Content-Type", "text/html")], raw)
                 cfg["opnsense"] = dict(self.cfg["opnsense"], url=url)
@@ -2756,6 +2817,7 @@ class Robustness(FakeServers):
                          "POST": ["firewall/alias/add_item"]}
                 self.assertEqual(fails, [f"FAIL  OPNsense: {m} {url}/api/{paths[m].pop(0)}: not an OPNsense answer "
                                          "-> check opnsense.url" for m in failed], out.getvalue())
+                self.assertEqual("OPNsense: key accepted" in out.getvalue(), raw.startswith(b"{"), out.getvalue())
 
     def test_missing_section_is_a_clear_error(self):
         for args, alerted in (((), True), (("--check",), False)):     # --check never alerts
@@ -3120,6 +3182,20 @@ class Robustness(FakeServers):
             official._paged("sites")
         self.assertEqual(len(calls), 500)
         self.assertIn("GET sites: over 500 pages", str(ctx.exception))
+
+    def test_official_api_paging_is_bounded_by_rows_and_bytes(self):
+        # A server that ignores limit=200: more rows than asked for, or pages that add up past MAX_ANSWER.
+        official = s.UniFiOfficial("http://127.0.0.1:9", "key")
+        with mock.patch.object(official, "_call", return_value={"data": [{}] * 201, "totalCount": 10**9}), \
+                self.assertRaises(s.ApiError) as ctx:
+            official._paged("sites")
+        self.assertIn("GET sites: 201 rows on a page of 200", str(ctx.exception))
+        url = self.odd_server(200, [("Content-Type", "application/json")],
+                              json.dumps({"data": [{"id": "x" * 40}] * 200, "totalCount": 10**9}).encode())
+        official = s.UniFiOfficial(url, "key")
+        with mock.patch.object(s, "MAX_ANSWER", 50_000), self.assertRaises(s.ApiError) as ctx:
+            official._paged("sites")
+        self.assertRegex(str(ctx.exception), r"GET sites: answers over \d+ MiB in all; stopped")
 
     def test_official_api_paging_without_total(self):
         # No usable totalCount: page until a page shorter than the limit.
@@ -3623,6 +3699,26 @@ class Setup(FakeServers):
         with open(self.env + ".bak") as f:
             self.assertEqual(f.read(), "old sync.env")
         self.assertIn("SYNC_ARGS", s.read_env_file(self.env))
+
+    def test_new_sync_env_keeps_the_run_settings(self):
+        # The setup asks for neither: a second --setup keeps how and how often Docker runs.
+        with open(self.env, "w") as f:
+            f.write("SYNC_ARGS=--apply --only names\nSYNC_INTERVAL=3600\nOPN_KEY=old\n")
+        rc, out, _ = self.setup("y", *self.happy())
+        self.assertEqual(rc, 0, out)
+        env = s.read_env_file(self.env)
+        self.assertEqual((env["SYNC_ARGS"], env["SYNC_INTERVAL"]), ("--apply --only names", "3600"))
+        self.assertNotEqual(env.get("OPN_KEY"), "old")
+        # Kept --apply: said, and no advice to set it.
+        self.assertIn(f"Wrote {self.env}\nKept SYNC_ARGS=--apply --only names from the old sync.env: "
+                      "scheduled runs make changes.\n", out)
+        self.assertNotIn("then SYNC_ARGS=--apply", out)
+        self.assertIn("  Scheduled:    install.sh (README, Install)\n", out)
+        # Said even when the check fails: the runs set up before still make changes.
+        with mock.patch.object(s, "check", return_value=1):
+            rc, out, _ = self.setup("y", *self.happy())
+        self.assertEqual(rc, 1, out)
+        self.assertIn("Kept SYNC_ARGS=--apply --only names from the old sync.env", out)
 
     def old_files(self):
         for path in (self.config, self.env):
@@ -4187,6 +4283,14 @@ class Version(unittest.TestCase):
                 self.assertRaises(SystemExit):
             s.main(["--help"])
         self.assertIn("--only JOBS comma-separated jobs", " ".join(out.getvalue().split()))
+
+    def test_help_says_force_passes_every_safety_stop(self):
+        out = io.StringIO()
+        with redirect_stdout(out), mock.patch.dict(os.environ, {"COLUMNS": "200", "PYTHON_COLORS": "0"}), \
+                self.assertRaises(SystemExit):
+            s.main(["--help"])
+        self.assertIn("--force go past the safety stops (many deletes or changes, every alias emptied)",
+                      " ".join(out.getvalue().split()))
 
 
 if __name__ == "__main__":

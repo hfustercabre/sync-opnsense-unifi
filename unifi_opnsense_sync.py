@@ -167,6 +167,8 @@ def resolve_secret(value: Any) -> Any:
         if not ENV_KEY_RE.fullmatch(name):          # maybe the secret itself: not in the error, nor the alerts
             raise ConfigError("config: a value starts with env: but no variable name follows")
         if name not in os.environ:
+            if not ENV_NAME_SHOWN_RE.fullmatch(name):   # a token or key of letters and digits looks like a name
+                raise ConfigError("config: a variable after env: is not set (its name isn't shown: it may be the secret)")
             raise ConfigError(f"config refers to environment variable {name}, which is not set")
         if CONTROL_RE.search(os.environ[name]):
             # http.client would refuse it and put the whole value in the error text and the alert.
@@ -317,6 +319,7 @@ class Http:
         # A redirect is not followed: urllib would send the key headers to wherever it points.
         self.opener = urllib.request.build_opener(_NoRedirect(), *handlers)
         self.headers: dict[str, str] = {"Accept": "application/json"}
+        self.last_size = 0                          # bytes of the last answer: paging counts them
 
     def request(self, method: str, path: str, body: Any = None,
                 timeout: float | None = None) -> tuple[int, dict[str, str], Any]:
@@ -345,6 +348,7 @@ class Http:
             # ValueError: a URL urllib can't use; HTTPException: a bad port, a cut-off answer.
             raise ApiError(f"{method} {self.base}{path}: cannot connect: {server_text(err)}"
                            f"{tls_hint(self.ctx, err)}") from err
+        self.last_size = len(raw)
         if len(raw) > MAX_ANSWER:
             raise ApiError(f"{method} {self.base}{path}: answer over {MAX_ANSWER // 2**20} MiB", status)
         if 300 <= status < 400:
@@ -514,11 +518,17 @@ class UniFiClassic:
         self.prefix = "/proxy/network" if self.unifi_os else ""
 
     def _detect_unifi_os(self) -> bool:
-        # UniFi OS answers its root with 200; the self-hosted app redirects to /manage.
+        # UniFi OS answers its root with 200; the self-hosted app redirects to /manage. Asked as a
+        # browser would (no JSON Accept); the root page's cookies don't go with the sign-in.
+        accept = self.http.headers.pop("Accept", None)
         try:
             status, _, page = self.http.request("GET", "/", timeout=10)
         except Redirected:
             return False
+        finally:
+            if accept is not None:
+                self.http.headers["Accept"] = accept
+            self.http.cookies.clear()
         # While it starts, the self-hosted app answers every path with a status page (200)
         # under /manage/; UniFi OS's page has no such marker (as aiounifi checks).
         return status == 200 and not (isinstance(page, str) and SELF_HOSTED_MARK.search(page.encode()))
@@ -639,12 +649,19 @@ class UniFiOfficial:
 
     def _paged(self, path: str) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
-        offset = 0
+        offset = size = 0
         for _ in range(self.MAX_PAGES):
             sep = "&" if "?" in path else "?"
+            self.http.last_size = 0
             page = self._call("GET", f"{path}{sep}offset={offset}&limit={self.PAGE}")
             if not isinstance(page, dict) or not isinstance(page.get("data"), list):
                 raise ApiError(f"UniFi official API GET {path}: unexpected answer {server_text(page)}")
+            # A server that ignores the limit could fill memory one 32 MiB page at a time.
+            if len(page["data"]) > self.PAGE:
+                raise ApiError(f"UniFi official API GET {path}: {len(page['data'])} rows on a page of {self.PAGE}")
+            size += self.http.last_size
+            if size > MAX_ANSWER:
+                raise ApiError(f"UniFi official API GET {path}: answers over {MAX_ANSWER // 2**20} MiB in all; stopped")
             rows += page["data"]
             offset += len(page["data"])
             total = page.get("totalCount")
@@ -961,7 +978,7 @@ def plan_names_to_opnsense(clients: list[dict], leases: list[dict], hosts: list[
         ip = row.get("address") or row.get("ip")
         if mac and ip and ":" not in ip:       # IPv4 only
             expire = str(row.get("expire"))
-            end = (int(expire) or float("inf")) if expire.isdigit() else -1.0     # dnsmasq: 0 = never ends
+            end = (int(expire) or float("inf")) if expire.isascii() and expire.isdigit() else -1.0   # 0 = never
             ends.setdefault(mac, {})[ip] = max(end, ends.get(mac, {}).get(ip, -1.0))
     lease_ip: dict[str, str] = {}
     for mac, by_ip in ends.items():
@@ -989,6 +1006,7 @@ def plan_names_to_opnsense(clients: list[dict], leases: list[dict], hosts: list[
 
     desired: dict[str, dict] = {}
     skipped: set[str] = set()            # their own entries are left as they are
+    waits: dict[str, tuple[str, set[str]]] = {}     # MAC -> (name, the MACs holding the address it wants)
     for c in sorted(clients, key=lambda c: norm_mac(c.get("mac"))):
         mac, name = norm_mac(c.get("mac")), (c.get("name") or "").strip()
         tags = tags_of(c.get("note"))
@@ -1027,9 +1045,24 @@ def plan_names_to_opnsense(clients: list[dict], leases: list[dict], hosts: list[
         if reserve and mac not in reserved.setdefault(ip, {mac}):
             plan.notes.append(f"{name} ({mac}): skipped, OPNsense already reserves {ip} for another device")
             skipped.add(mac)
+            waits[mac] = (name, reserved[ip])
             continue
         desired[mac] = {"host": host, "domain": domain, "ip": ip,
                         "hwaddr": mac if reserve else "", "descr": f"{HOST_MARK}{mac}"}
+
+    # Own entries that wait for each other's address (a swap, a ring) would wait for ever. Each
+    # follows the first own entry it waits for: a ring through an address reserved for two MACs may go unseen
+    # (then each run notes it, as before).
+    for start in waits:
+        ring, mac = [start], start
+        while (nxt := next((m for m in sorted(waits[mac][1]) if m in waits and m in managed), None)) \
+                and nxt not in ring:
+            ring.append(nxt)
+            mac = nxt
+        if nxt == start and start == min(ring):
+            who = " and ".join(f"{waits[m][0]} ({m})" for m in ring)
+            raise ApiError(f"OPNsense: {who} want each other's address: delete one of their Dnsmasq host "
+                           "entries by hand; later runs add it back")
 
     for mac, want in desired.items():
         have = managed.get(mac)
@@ -1219,10 +1252,10 @@ def apply(plan: Plan, opn: OPNsense, classic: UniFiClassic, nets_api: Any, direc
                     try:
                         try:
                             reload()
-                        except ApiError:
+                        except ApiError as err:
                             if _stop_at is not None:     # stopping: no time for a second try
                                 raise
-                            print(f"  reload failed; trying again in {RELOAD_RETRY} s")
+                            print(f"  {job} reload failed ({err}); trying again in {RELOAD_RETRY} s")
                             end = time.monotonic() + RELOAD_RETRY
                             while _stop_at is None and time.monotonic() < end:   # a SIGTERM ends the wait
                                 time.sleep(min(0.2, max(0.0, end - time.monotonic())))
@@ -1369,6 +1402,7 @@ def _post(url: str, text: str, headers: dict[str, str]) -> None:
 # --------------------------------------------------------------------------- env file
 
 ENV_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+ENV_NAME_SHOWN_RE = re.compile(r"[A-Z_][A-Z0-9_]*")    # names people choose (OPN_KEY); secrets mix cases
 
 
 def read_env_file(path: str) -> dict[str, str]:
@@ -1502,6 +1536,9 @@ def check_opnsense(cfg: dict, jobs: list[str], rep: Report) -> None:
         return
     if first[0] not in (200, 403):
         rep.fail(f"OPNsense: {o['url']} answered HTTP {first[0]}", "check opnsense.url")
+        return
+    if first[0] == 200 and not (isinstance(first[1], dict) and isinstance(first[1].get("rows"), list)):
+        not_opnsense(opn, "GET", OPN_PROBES[jobs[0]][0], rep)       # a 200 from another server
         return
     rep.ok(f"OPNsense: key accepted at {o['url']}")
     for job in jobs:
@@ -1978,13 +2015,20 @@ def config_text(a: dict[str, Any]) -> str:
     ])
 
 
-def env_text(values: dict[str, str]) -> str:
-    """sync.env: SYNC_ARGS first, then the secrets; names not used stay as comments."""
-    lines = ["SYNC_ARGS=",
+RUN_SETTINGS = ("SYNC_ARGS", "SYNC_INTERVAL")     # in sync.env, not asked by --setup: a new one keeps them
+
+
+def env_text(values: dict[str, str], keep: dict[str, str] | None = None) -> str:
+    """sync.env: SYNC_ARGS first, then the secrets; names not used stay as comments. keep: the
+    old file's RUN_SETTINGS."""
+    keep = keep or {}
+    lines = [f"SYNC_ARGS={keep.get('SYNC_ARGS', '')}",
              "# Above: empty = dry runs (the plan only); SYNC_ARGS=--apply once the plan looks right.",
              "# Secrets for unifi-opnsense-sync, written by --setup. Keep this file private (chmod 600):",
              "# no quotes, no spaces around \"=\", no spaces inside a value (but between SYNC_ARGS options).",
              ""]
+    if keep.get("SYNC_INTERVAL"):
+        lines[2:2] = [f"SYNC_INTERVAL={keep['SYNC_INTERVAL']}"]      # after SYNC_ARGS's comment
     lines += [f"{name}={values[name]}" if values.get(name) else f"# {name}=" for name in ENV_NAMES]
     return "\n".join(lines) + "\n"
 
@@ -2085,15 +2129,20 @@ def setup(config_path: str, env_path: str) -> int:
     except UnicodeEncodeError:              # printing a name from a server that isn't valid text
         print("OPNsense or UniFi sent a name this terminal can't show. Nothing written.")
         return 1
+    try:
+        old = read_env_file(env_path) if os.path.isfile(env_path) else {}
+    except (ConfigError, OSError, UnicodeError):        # unreadable: nothing to keep
+        old = {}
+    keep = {k: old[k] for k in RUN_SETTINGS if old.get(k)}
     try:                                    # the same in a name only written, never printed
-        text.encode("utf-8"), env_text(env).encode("utf-8")
+        text.encode("utf-8"), env_text(env, keep).encode("utf-8")
     except UnicodeEncodeError:
         print("OPNsense or UniFi sent a name that is not valid text. Nothing written.")
         return 1
     try:
         os.makedirs(os.path.dirname(env_path), exist_ok=True)
         os.makedirs(os.path.dirname(config_path), exist_ok=True)
-        kept = write_files([(env_path, env_text(env), 0o600), (config_path, text, 0o644)])
+        kept = write_files([(env_path, env_text(env, keep), 0o600), (config_path, text, 0o644)])
     except OSError as err:
         print(f"error: cannot write: {err}; nothing replaced", file=sys.stderr)
         return 1
@@ -2103,6 +2152,10 @@ def setup(config_path: str, env_path: str) -> int:
     for bak in kept:
         print(f"Kept the old one as {bak}")
     print(f"Wrote {config_path}\nWrote {env_path}")
+    applies = "--apply" in keep.get("SYNC_ARGS", "").split()
+    if applies:                             # even when the check below fails: runs set up before go on
+        print(f"Kept SYNC_ARGS={keep['SYNC_ARGS']} from the old {os.path.basename(env_path)}: "
+              "scheduled runs make changes.")
     os.environ.update(env)
     try:
         cfg = load_config(config_path)
@@ -2125,7 +2178,7 @@ def setup(config_path: str, env_path: str) -> int:
         print(f"\nNext:\n  Dry run:      python3 {script} -c {shlex.quote(config_path)} --env-file "
               f"{shlex.quote(env_path)}\n  Check:        the same with --check\n"
               "  Apply:        the same with --apply\n"
-              "  Scheduled:    install.sh (README, Install); then SYNC_ARGS=--apply in sync.env")
+              "  Scheduled:    install.sh (README, Install)" + ("" if applies else "; then SYNC_ARGS=--apply in sync.env"))
     return 0
 
 
@@ -2438,7 +2491,7 @@ def main(argv: list[str] | None = None) -> int:
                       help="check the sign-ins and privileges; changes nothing, sends no alerts")
     mode.add_argument("--setup", action="store_true",
                       help="guided setup: writes the config and the env file, then checks and dry-runs")
-    ap.add_argument("--force", action="store_true", help="allow more deletions/changes than the limits")
+    ap.add_argument("--force", action="store_true", help="go past the safety stops (many deletes or changes, every alias emptied)")
     ap.add_argument("--env-file", metavar="PATH",
                     help="read KEY=value lines (sync.env) into unset variables; "
                          "with --setup, where to write them (default: sync.env next to the config)")
@@ -2464,7 +2517,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: cannot read config {args.config}: not UTF-8", file=sys.stderr)
         return 1
     except FileNotFoundError:
-        print(f"error: no config.toml at {os.path.abspath(args.config)}: run --setup", file=sys.stderr)
+        print(f"error: no config file at {os.path.abspath(args.config)}: run --setup", file=sys.stderr)
         return 1
     except (OSError, tomllib.TOMLDecodeError) as err:
         print(f"error: cannot read config {args.config}: {err}", file=sys.stderr)
