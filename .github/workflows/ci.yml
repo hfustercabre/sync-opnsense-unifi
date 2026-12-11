@@ -9,10 +9,11 @@ on:
 permissions:
   contents: read
 
-# A newer push to the same pull request cancels its older run; on the
-# default branch every commit keeps its run (a release waits on that run).
+# A newer push to the same pull request cancels its older run; a push to the
+# default branch gets a group of its own, so no commit's run is cancelled, even
+# a pending one (a release waits on that run).
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 defaults:
@@ -54,6 +55,17 @@ jobs:
           scripts="deploy/install.sh deploy/opnsense/run.sh tools/release-assets/make.sh"
           shellcheck -s sh $scripts
           for f in $scripts; do dash -n "$f"; done
+
+      - name: OPNsense hook
+        # php: preinstalled on ubuntu-24.04.
+        run: for f in deploy/opnsense/*.inc; do php -l "$f"; done
+
+      - name: systemd units
+        # A directive systemd doesn't know is only logged on a real machine:
+        # here it fails. Our two files only, not the units they name.
+        run: >-
+          systemd-analyze verify --recursive-errors=no
+          deploy/lxc/unifi-opnsense-sync.service deploy/lxc/unifi-opnsense-sync.timer
 
       - name: Lint
         run: ruff check --no-cache .

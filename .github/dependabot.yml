@@ -1,6 +1,7 @@
-# Weekly pull requests that update the pinned actions in the workflows and
-# the hashed checkers in requirements-ci.txt. ruff and mypy stay at the versions
-# Homebrew has on the development Mac: bump those by hand.
+# Pull requests that update the pinned actions in the workflows (weekly) and
+# the hashed packages in requirements-ci.txt (monthly: the checkers, Hypothesis
+# and what they need). ruff and mypy stay at the versions Homebrew has on the
+# development Mac: bump those by hand.
 # Technologies: github, python.
 version: 2
 updates:
@@ -12,7 +13,7 @@ updates:
   - package-ecosystem: pip
     directory: /
     schedule:
-      interval: weekly
+      interval: monthly                 # Hypothesis releases most weeks
     ignore:
       - dependency-name: ruff
       - dependency-name: mypy

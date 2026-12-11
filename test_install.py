@@ -88,6 +88,7 @@ exec /usr/bin/curl -fsSL -o "$out" "$1"
 # wget as install.sh uses it: -S prints the headers (to stderr), with no
 # redirect followed (--max-redirect=0); else -O FILE gets the download.
 WGET_STUB = """#!/bin/sh
+case $1 in --help) echo "       --max-redirect=NUM          maximum redirections allowed per page"; exit 0;; esac
 s= out=
 while [ $# -gt 1 ]; do
   case $1 in -S) s=1;; -T|-t) shift;; -O) shift; out=$1;; esac
@@ -95,6 +96,29 @@ while [ $# -gt 1 ]; do
 done
 if [ -n "$s" ]; then /usr/bin/curl -sS -o /dev/null -D - "$1" >&2; exit 8; fi
 exec /usr/bin/curl -fsS -o "$out" "$1"
+"""
+
+# BusyBox wget (Alpine): no --max-redirect (an unknown option: its usage, exit 1); -S follows the
+# redirects and prints each answer's headers (to stderr, indented); exit 1 on an error status.
+BUSYBOX_WGET_STUB = r"""#!/bin/sh
+s= out= url=
+while [ $# -gt 0 ]; do
+  case $1 in
+    -S) s=1;; -q) ;; -T|-t) shift;; -O) shift; out=$1;;
+    -*) echo "wget: unrecognized option '$1'" >&2; echo "Usage: wget [-cqS] [-O FILE] [-T SEC] URL..." >&2
+        exit 1;;
+    *) url=$1;;
+  esac
+  shift
+done
+if [ -n "$s" ]; then
+  h=$(/usr/bin/curl -sS -L -o /dev/null -D - "$url" | tr -d '\r') || exit 1
+  printf '%s\n' "$h" | sed 's/^/  /' >&2
+  case $(printf '%s\n' "$h" | grep '^HTTP/' | tail -n 1) in "HTTP/"*" 2"*) exit 0;; esac
+  echo "wget: server returned error" >&2
+  exit 1
+fi
+exec /usr/bin/curl -fsS -o "$out" "$url"
 """
 
 # BSD sha256 as install.sh uses it: sha256 -q FILE prints the digest only.
@@ -114,8 +138,10 @@ def write_sums(folder: Path) -> None:
 
 
 def write_exe(path: Path, text: str) -> None:
-    """Writes an executable script, making its folder if needed."""
+    """Writes an executable script as a new file, making its folder if needed (a link there is
+    replaced, never written through: it may lead to a real tool)."""
     path.parent.mkdir(parents=True, exist_ok=True)
+    path.unlink(missing_ok=True)
     path.write_text(text)
     path.chmod(0o755)
 
@@ -125,6 +151,12 @@ def copy_release(src: Path, dst: Path, line: str) -> None:
     shutil.copytree(src, dst)
     with open(dst / "unifi_opnsense_sync.py", "a") as f:
         f.write(line)
+
+
+def compose_command() -> str:
+    """compose.yaml's loop, as the container's shell gets it."""
+    lines = (HERE / "deploy/docker/compose.yaml").read_text().splitlines()
+    return lines[lines.index("      - -c") + 1].removeprefix("      - ").replace("$$", "$")
 
 
 def tree(root: Path) -> list[tuple[str, int, bytes]]:
@@ -336,7 +368,7 @@ class InstallTest(unittest.TestCase):
 
         r = self.run_install("lxc", env={"STUB_USER_EXISTS": "1", "STUB_NO_READ": "1"})
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn(f"runuser -u unifisync -- {self.root}/usr/bin/python3 -I -c", self.log.read_text())
+        self.assertIn(f"runuser -u unifisync -- {self.root}/usr/bin/python3 -I -B -c", self.log.read_text())
         self.assertIn("+ check unifisync can read the config\n", r.stdout)
         self.assertNotIn("import os", r.stdout)
         self.assertIn("User unifisync can't read", r.stdout)
@@ -361,7 +393,8 @@ class InstallTest(unittest.TestCase):
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertEqual("systemctl enable --now unifi-opnsense-sync.timer" in self.calls(), enabled)
                 self.assertEqual(f"User unifisync can't read {etc}/config.toml or a CA file it names: "
-                                 "chmod 644 them, then: sh install.sh lxc" in r.stdout, not enabled)
+                                 "chgrp unifisync and chmod 640 them, then: sh install.sh lxc" in r.stdout,
+                                 not enabled)
 
     def test_lxc_ca_file_path_the_service_can_use(self) -> None:
         # The service runs sandboxed (ProtectHome) from /: a CA under /home or /root, or a
@@ -390,6 +423,53 @@ class InstallTest(unittest.TestCase):
         self.assertIn("(symlinks too), e.g. ", r.stdout)
         self.assertIn("Runs set up before fail until then.\n", r.stdout)
 
+    def test_lxc_read_check_reads_verify_tls_as_the_script_does(self) -> None:
+        # Only a CA file the script opens is checked: none for "" (the system's CAs) or an http:// url.
+        self.py_stub("usr/bin/python3")
+        write_exe(self.bin / "runuser", '#!/bin/sh\necho "runuser $*" >> "$STUB_LOG"\nshift 3\nexec "$@"\n')
+        etc = self.root / "etc/unifi-opnsense-sync"
+        etc.mkdir(parents=True)
+        for url, tls in (("https://opn", '""'), ("http://opn", '"/etc/unifi-opnsense-sync/missing.pem"'),
+                         ("http://opn", '"certs/ca.pem"')):
+            with self.subTest(url=url, tls=tls):
+                self.log.unlink(missing_ok=True)
+                (etc / "config.toml").write_text(f'[opnsense]\nurl = "{url}"\nverify_tls = {tls}\n'
+                                                 '[unifi]\nurl = "https://unifi"\nverify_tls = false\n')
+                r = self.run_install("lxc", env={"STUB_USER_EXISTS": "1"})
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn("systemctl enable --now unifi-opnsense-sync.timer", self.calls(), r.stdout)
+
+    def test_lxc_adds_sbin_to_path(self) -> None:
+        # su without "-" keeps the caller's PATH, often without /usr/sbin: useradd and runuser are there.
+        self.py_stub("usr/bin/python3")
+        for name in ("useradd", "runuser"):
+            write_exe(self.bin / name, f'#!/bin/sh\necho "{name} PATH=$PATH" >> "$STUB_LOG"\n')
+        etc = self.root / "etc/unifi-opnsense-sync"
+        etc.mkdir(parents=True)
+        (etc / "config.toml").write_text("x\n")
+        path = f"{self.bin}:/usr/bin:/bin"
+        r = self.run_install("lxc", env={"PATH": path})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for name in ("useradd", "runuser"):
+            self.assertIn(f"{name} PATH={path}:/usr/sbin:/sbin\n", self.log.read_text())
+
+    def test_lxc_read_check_that_cannot_run(self) -> None:
+        # runuser or Python not found (127) or not runnable (126): not a file the user can't read.
+        self.py_stub("usr/bin/python3")
+        etc = self.root / "etc/unifi-opnsense-sync"
+        etc.mkdir(parents=True)
+        (etc / "config.toml").write_text("x\n")
+        for rc in (126, 127):
+            with self.subTest(rc=rc):
+                self.log.unlink(missing_ok=True)
+                write_exe(self.bin / "runuser", f'#!/bin/sh\necho "runuser $*" >> "$STUB_LOG"\nexit {rc}\n')
+                r = self.run_install("lxc", env={"STUB_USER_EXISTS": "1"})
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn(f"The read check could not run (exit {rc}): fix what is reported above, "
+                              "then: sh install.sh lxc\n", r.stdout)
+                self.assertNotIn("can't read", r.stdout)
+                self.assertNotIn("systemctl enable --now unifi-opnsense-sync.timer", self.calls())
+
     def test_lxc_setup_at_a_terminal(self) -> None:
         self.py_stub("usr/bin/python3")
         main_fd, term_fd = os.openpty()
@@ -416,6 +496,15 @@ class InstallTest(unittest.TestCase):
         finally:
             os.close(term_fd)
             os.close(main_fd)
+
+    def test_setup_leaves_next_to_the_installer(self) -> None:
+        # Run by hand, the setup ends with its own "Next" lines; the installer prints its own.
+        write_exe(self.root / "usr/bin/python3", PY_STUB.replace(
+            'echo "python3 $*" >> "$STUB_LOG"\n',
+            'echo "python3 $*" >> "$STUB_LOG"\necho "UNIFISYNC_INSTALLER=${UNIFISYNC_INSTALLER:-}" >> "$STUB_LOG"\n'))
+        r = self.setup_at_a_terminal("lxc", {})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("UNIFISYNC_INSTALLER=1", self.log.read_text().splitlines())
 
     def test_lxc_failed_setup_starts_no_runs(self) -> None:
         self.py_stub("usr/bin/python3")
@@ -468,14 +557,18 @@ class InstallTest(unittest.TestCase):
                                      env={"STUB_UID": "1000"})
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertEqual(sorted(p.name for p in d.iterdir()),
-                                 ["compose.yaml", "unifi_opnsense_sync.py"])
+                                 ["compose.yaml", "compose.yaml.sha256", "unifi_opnsense_sync.py"])
+                self.assertEqual((d / "compose.yaml.sha256").read_text().strip(),
+                                 hashlib.sha256((d / "compose.yaml").read_bytes()).hexdigest())
                 self.assertEqual(self.mode("appdata/sync/compose.yaml"), 0o644)
                 self.assertEqual(self.mode("appdata/sync/unifi_opnsense_sync.py"), 0o644)
                 self.assertEqual(self.calls(), [])
                 # No host Python 3.11+: the setup runs in a throwaway container.
-                self.assertIn(f"docker run --rm -it -v {d}:/work -w /work -u 1000:0 "
+                self.assertIn(f"docker run --rm -it -e UNIFISYNC_INSTALLER=1 -v {d}:/work -w /work -u 1000:0 "
                               "python:3.15-slim python unifi_opnsense_sync.py --setup "
                               "-c config.toml --env-file sync.env", r.stdout)
+                # The container keeps the config.toml it started with (a bind mount of one file).
+                self.assertIn("\n  Config edits: docker compose restart after changing config.toml\n", r.stdout)
 
                 (d / "config.toml").write_text("x\n")
                 (d / "sync.env").write_text("SYNC_ARGS=\n")
@@ -483,9 +576,11 @@ class InstallTest(unittest.TestCase):
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertEqual((d / "config.toml").read_text(), "x\n")
                 self.assertEqual(self.calls(), [
+                    f"docker compose -f {d}/compose.yaml pull",                # each update: a newer image
                     (f"docker compose -f {d}/compose.yaml run --rm unifi-opnsense-sync python "
                      "/app/unifi_opnsense_sync.py --check -c /app/config.toml"),
                     f"docker compose -f {d}/compose.yaml up -d --force-recreate"])
+                self.assertFalse((d / "compose.yaml.bak").exists())            # the same compose.yaml
 
     def test_docker_default_dir(self) -> None:
         r = self.run_install("docker")
@@ -545,6 +640,108 @@ class InstallTest(unittest.TestCase):
                 self.assertIn(line, r.stdout)
                 self.assertFalse(any("up -d" in c for c in self.calls()))
 
+    def test_docker_host_setup_is_checked_in_the_container(self) -> None:
+        # The setup's checks ran on the host, whose names and routes the container may not have.
+        write_exe(self.bin / "python3", PY_STUB)                   # host Python 3.11+
+        d = self.tmp / "d"
+        setup = f"python3 {d}/unifi_opnsense_sync.py --setup -c {d}/config.toml --env-file {d}/sync.env"
+        check = (f"docker compose -f {d}/compose.yaml run --rm unifi-opnsense-sync python "
+                 "/app/unifi_opnsense_sync.py --check -c /app/config.toml")
+        up = f"docker compose -f {d}/compose.yaml up -d --force-recreate"
+        pull = f"docker compose -f {d}/compose.yaml pull"
+        for check_rc, calls in (("1", [setup, pull, check]), ("0", [setup, pull, check, up])):
+            with self.subTest(check_rc=check_rc):
+                shutil.rmtree(d, ignore_errors=True)
+                self.log.unlink(missing_ok=True)
+                main_fd, term_fd = os.openpty()
+                try:
+                    r = self.run_install("docker", "--dir", str(d), stdin=term_fd, env={"STUB_CHECK_RC": check_rc})
+                finally:
+                    os.close(term_fd)
+                    os.close(main_fd)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual([c for c in self.calls() if not c.endswith(" ps -q")], calls)
+                self.assertEqual("Not started:" in r.stdout, check_rc == "1")
+
+    def test_docker_pull_that_fails_warns_and_goes_on(self) -> None:
+        d = self.tmp / "d"
+        d.mkdir()
+        (d / "config.toml").write_text("x\n")
+        (d / "sync.env").write_text("SYNC_ARGS=\n")
+        write_exe(self.bin / "docker", '#!/bin/sh\necho "docker $*" >> "$STUB_LOG"\n'
+                                       'case $* in *" pull") exit 1;; esac\n')
+        r = self.run_install("docker", "--dir", str(d))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("install.sh: warning: docker compose pull failed: the image already here is used.\n",
+                      r.stderr)
+        self.assertEqual(self.calls()[-1], f"docker compose -f {d}/compose.yaml up -d --force-recreate")
+
+    def test_docker_keeps_a_changed_compose_yaml_and_reads_the_override(self) -> None:
+        # An update replaces compose.yaml: the user's edits go to compose.yaml.bak; additions
+        # belong in compose.override.yaml, which the installer's commands read too.
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                self.reset()
+                d = self.root / "appdata" / "sync"
+                d.mkdir(parents=True)
+                (d / "config.toml").write_text("x\n")
+                (d / "sync.env").write_text("SYNC_ARGS=\n")
+                (d / "compose.yaml").write_text("my edits\n")
+                r = self.run_install("docker", "--dir", str(d), shell=shell)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual((d / "compose.yaml.bak").read_text(), "my edits\n")
+                self.assertEqual((d / "compose.yaml").read_bytes(), (HERE / "deploy/docker/compose.yaml").read_bytes())
+                self.assertIn(f"+ mv -f {d}/compose.yaml {d}/compose.yaml.bak\n", r.stdout)
+                (d / "compose.yaml.bak").write_text("older\n")              # unchanged: no new backup
+                (d / "compose.override.yaml").write_text("services: {}\n")
+                self.log.unlink()
+                r = self.run_install("docker", "--dir", str(d), shell=shell)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual((d / "compose.yaml.bak").read_text(), "older\n")
+                self.assertNotIn("+ mv", r.stdout)
+                (d / "compose.yaml").write_text("newer edits\n")       # changed again: an older backup stays
+                self.log.unlink()
+                r = self.run_install("docker", "--dir", str(d), shell=shell)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual((d / "compose.yaml.bak").read_text(), "older\n")
+                (d / "compose.yaml").write_text("newest edits\n")      # the same day: a second dated one
+                self.log.unlink()
+                r = self.run_install("docker", "--dir", str(d), shell=shell)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                day = subprocess.run(["date", "+%Y-%m-%d"], check=True, capture_output=True, text=True).stdout.strip()
+                self.assertEqual({p.name: p.read_text() for p in d.glob("compose.yaml.*-*-*.bak")},
+                                 {f"compose.yaml.{day}.bak": "newer edits\n",
+                                  f"compose.yaml.{day}-2.bak": "newest edits\n"}, r.stdout)
+                # A file as an older release installed it (its hash in the stamp) is no edit: replaced.
+                (d / "compose.yaml").write_text("an older release's\n")
+                (d / "compose.yaml.sha256").write_text(hashlib.sha256(b"an older release's\n").hexdigest() + "\n")
+                backups = sorted(p.name for p in d.glob("compose.yaml*.bak"))
+                self.log.unlink()
+                r = self.run_install("docker", "--dir", str(d), shell=shell)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(sorted(p.name for p in d.glob("compose.yaml*.bak")), backups)
+                self.assertNotIn("+ mv", r.stdout)
+                self.assertEqual((d / "compose.yaml.sha256").read_text().strip(),
+                                 hashlib.sha256((d / "compose.yaml").read_bytes()).hexdigest())
+                # A file it can't read, with no stamp, can't be told from an edit: kept.
+                (d / "compose.yaml.sha256").unlink()
+                (d / "compose.yaml").write_text("unreadable edits\n")
+                (d / "compose.yaml").chmod(0)
+                self.log.unlink()
+                r = self.run_install("docker", "--dir", str(d), shell=shell)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                kept = [p for p in d.glob("compose.yaml*.bak") if p.name not in backups]
+                self.assertEqual(len(kept), 1, r.stdout)
+                kept[0].chmod(0o644)
+                self.assertEqual(kept[0].read_text(), "unreadable edits\n")
+                both = f"docker compose -f {d}/compose.yaml -f {d}/compose.override.yaml"
+                self.assertEqual(self.calls(), [
+                    f"{both} pull",
+                    (f"{both} run --rm unifi-opnsense-sync python /app/unifi_opnsense_sync.py --check "
+                     "-c /app/config.toml"),
+                    f"{both} up -d --force-recreate"])
+                self.assertIn("docker compose restart after changing config.toml", r.stdout)
+
     # ---- opnsense ----
 
     def test_opnsense_installs(self) -> None:
@@ -568,7 +765,7 @@ class InstallTest(unittest.TestCase):
                 calls = self.calls()
                 self.assertTrue(calls[0].startswith("chown 0:0 "))
                 self.assertEqual(calls[1:], ["service configd restart",
-                                             "configctl cron restart"])
+                                             "configctl -w 15 cron restart"])
                 self.assertIn("configctl unifisync run", r.stdout)
                 self.assertIn("then:", r.stdout)
 
@@ -580,7 +777,7 @@ class InstallTest(unittest.TestCase):
                 calls = self.calls()
                 self.assertIn("--check -c", calls[-4])
                 self.assertIn(str(inc), calls[-3])
-                self.assertEqual(calls[-2:], ["service configd restart", "configctl cron restart"])
+                self.assertEqual(calls[-2:], ["service configd restart", "configctl -w 15 cron restart"])
 
     def test_opnsense_failed_check_keeps_the_job(self) -> None:
         self.opnsense()
@@ -675,6 +872,25 @@ class InstallTest(unittest.TestCase):
         self.assertIn(f"Release {TAG}", r.stdout)
         self.assertEqual((self.root / "opt/unifi-opnsense-sync/unifi_opnsense_sync.py").read_bytes(),
                          (HERE / "unifi_opnsense_sync.py").read_bytes())
+
+    def test_busybox_wget_finds_the_latest_release(self) -> None:
+        # No --max-redirect: it follows the redirect; the tag comes from the first Location line.
+        write_exe(self.bin / "wget", BUSYBOX_WGET_STUB)
+        self.py_stub("usr/bin/python3")
+        path = self.no_curl_path()
+        r = self.run_install("lxc", env={"PATH": path})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"Release {TAG}", r.stdout)
+        self.assertEqual((self.root / "opt/unifi-opnsense-sync/unifi_opnsense_sync.py").read_bytes(),
+                         (HERE / "unifi_opnsense_sync.py").read_bytes())
+        self.server.latest = None
+        r = self.run_install("lxc", env={"PATH": path})
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("No release yet", r.stderr)
+        self.server.latest_status = 503
+        r = self.run_install("lxc", env={"PATH": path})
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("/releases/latest (HTTP 503)", r.stderr)
 
     def test_sha256_and_shasum_check_the_release(self) -> None:
         shasum = shutil.which("shasum", path=SYS_PATH)
@@ -836,11 +1052,17 @@ class InstallTest(unittest.TestCase):
 
     # ---- the Docker loop and the systemd unit ----
 
-    def start_compose_loop(self, shell: str, interval: str) -> subprocess.Popen[bytes]:
+    def start_compose_loop(self, shell: str, interval: str, limit: str = "300") -> subprocess.Popen[bytes]:
         """compose.yaml's command under shell, with a stub python that logs to out: start; on
-        TERM, TERM and (a second later) done; end when it ends by itself (STUB_FAST)."""
-        lines = (HERE / "deploy/docker/compose.yaml").read_text().splitlines()
-        command = lines[lines.index("      - -c") + 1].removeprefix("      - ").replace("$$", "$")
+        TERM, TERM and (a second later) done; end when it ends by itself (STUB_FAST). timeout
+        logs its arguments to timeout_args and runs the system's timeout, limit seconds."""
+        real_timeout = shutil.which("timeout", path=SYS_PATH)
+        if real_timeout is None:
+            self.skipTest("no timeout command")
+        command = compose_command()
+        write_exe(self.bin / "timeout", '#!/bin/sh\necho "$*" > timeout_args\n'
+                  f'[ "$1 $2 $3" = "-k 90 300" ] || exit 99\nshift 3\nexec {real_timeout} -k 5 {limit} "$@"\n')
+        (self.tmp / "timeout_args").unlink(missing_ok=True)
         write_exe(self.bin / "python", '#!/bin/sh\n'
                   'trap \'echo TERM >> out; kill $! 2>/dev/null; sleep 1; echo done >> out; exit 143\' TERM\n'
                   'echo start >> out\n'
@@ -887,12 +1109,41 @@ class InstallTest(unittest.TestCase):
         # Time for a run's reloads, after the TERM.
         self.assertIn("    stop_grace_period: 90s\n", (HERE / "deploy/docker/compose.yaml").read_text())
 
+    def test_docker_run_is_stopped_after_5_minutes(self) -> None:
+        # A hung run would hold the loop for good: no later run, no alert. Stopped as on LXC and OPNsense.
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                proc = self.start_compose_loop(shell, "600", limit="1")
+                self.wait_for("done")
+                self.assertEqual((self.tmp / "out").read_text(), "start\nTERM\ndone\n")
+                self.assertEqual((self.tmp / "timeout_args").read_text(),
+                                 "-k 90 300 python /app/unifi_opnsense_sync.py -c /app/config.toml\n")
+                self.assertIsNone(proc.poll())                      # the loop goes on
+
+    def test_docker_bad_interval_stops_the_loop(self) -> None:
+        # A value sleep refuses made the runs follow each other with no pause.
+        write_exe(self.bin / "python", '#!/bin/sh\necho start >> out\n')
+        for shell in SHELLS:
+            for interval in ("abc", "10min", "5 m", "-5", "1.5", "0", "00"):
+                with self.subTest(shell=shell, interval=interval):
+                    (self.tmp / "out").unlink(missing_ok=True)
+                    r = subprocess.run([shell, "-c", compose_command()], check=False, cwd=self.tmp,
+                                       capture_output=True, text=True, timeout=10, env={"PATH": f"{self.bin}:{SYS_PATH}",
+                                                                   "SYNC_ARGS": "", "SYNC_INTERVAL": interval})
+                    self.assertEqual(r.returncode, 1)
+                    self.assertEqual(r.stderr, "SYNC_INTERVAL must be a number of seconds\n")
+                    self.assertFalse((self.tmp / "out").exists())
+
     def test_compose_shows_how_to_mount_a_ca_file(self) -> None:
         # Only the script and config.toml are in the container: a verify_tls CA file needs its own mount.
         compose = (HERE / "deploy/docker/compose.yaml").read_text()
         self.assertIn("      # - ./ca.pem:/app/ca.pem:ro          # uncomment when ca.pem is here (install.sh does it)\n",
                       compose)
         self.assertIn("Docker: a `verify_tls` CA file goes next to `compose.yaml` as `ca.pem`",
+                      (HERE / "README.md").read_text())
+
+    def test_readme_says_to_restart_after_a_config_change(self) -> None:
+        self.assertIn("- Docker: after changing `config.toml`, run `docker compose restart`",
                       (HERE / "README.md").read_text())
 
     def test_docker_mounts_a_ca_file_on_every_install(self) -> None:
@@ -967,7 +1218,7 @@ class InstallTest(unittest.TestCase):
                               "use a newer release.\n", r.stderr)
                 self.assertNotIn("+ mount", r.stdout)
                 self.assertEqual(sorted(p.name for p in d.iterdir()),
-                                 ["ca.pem", "compose.yaml", "unifi_opnsense_sync.py"])
+                                 ["ca.pem", "compose.yaml", "compose.yaml.sha256", "unifi_opnsense_sync.py"])
                 self.assertNotIn("ca.pem", (d / "compose.yaml").read_text())
 
     def test_unit_is_sandboxed(self) -> None:
@@ -1076,11 +1327,17 @@ class InstallTest(unittest.TestCase):
         self.assertIn("function unifisync_cron()", text)
         self.assertIn("return [['autocron' => "
                       "['/usr/local/sbin/configctl -d unifisync run', '*/10']]];", text)
+
+    def test_unifisync_inc_php_syntax(self) -> None:
+        # CI's image has php: missing there is a failure, not a pass.
         php = shutil.which("php")
-        if php:
-            r = subprocess.run([php, "-l", str(inc)], check=False, capture_output=True, text=True,
-                               timeout=30)
-            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        if not php:
+            if os.environ.get("CI") == "true":
+                self.fail("no php in CI")
+            self.skipTest("no php")
+        inc = HERE / "deploy/opnsense/unifisync.inc"
+        r = subprocess.run([php, "-l", str(inc)], check=False, capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
 
 if __name__ == "__main__":

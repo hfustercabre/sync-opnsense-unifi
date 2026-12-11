@@ -13,6 +13,11 @@ prototype: tested against fake servers only, not yet against a real OPNsense or 
 Alias members are whoever UniFi admins tag, and MAC addresses can be spoofed: use these aliases
 to block or group devices, not to grant access.
 
+An alias is the script's when its description is exactly `managed by unifi-sync`: keep it. An
+alias with the wanted name and another description is left alone, with a note. When a tag is
+no longer used, its alias is emptied, never deleted (rules may use it); this counts toward
+`max_deletes`.
+
 The old names direction (UniFi → OPNsense, reserving the device's current address) is still
 in the code as `names.direction = "unifi_to_opnsense"`, kept for a future two-way mode.
 
@@ -35,9 +40,12 @@ Without an API key everything goes through the classic API with a username + pas
   only the privileges it needs (**Services: Dnsmasq DNS/DHCP: Settings**, **Interfaces: VLAN**,
   plus **Firewall: Alias: Edit** if the aliases job is on), then **API keys → +**.
 - A UniFi API key: UniFi Network → Settings → Control Plane → **Integrations** → Create API Key.
+  With a key, the `vlans` job needs UniFi Network 10.0 or later.
   Only if the key is refused for client names: a local-only admin (Site Admin, no two-step login).
-- Self-hosted Network Application (`https://<address>:8443`): no API key; a local admin
-  (username + password). DHCP Guarding is not available.
+- Self-hosted Network Application (`https://<address>:8443`; its last version is 10.6, UniFi OS
+  Server replaces it): no API key; a local admin (username + password). DHCP Guarding is not
+  available. If the login takes it for UniFi OS (or the reverse), set `unifi_os = false` (or
+  `true`) in `[unifi]`; the default `"auto"` asks the server.
 
 ## Run
 
@@ -56,15 +64,34 @@ Or by hand: `cp config.example.toml config.toml`, edit it, and set `OPN_KEY`, `O
 `-c FILE` picks the config file (default: `$UNIFI_OPN_SYNC_CONFIG`, else `config.toml` in the
 current folder).
 
-Exit codes: `0` done (or dry run), `1` error (cannot connect, refused, bad config),
-`2` stopped by a safety check (too many changes or deletes, empty source), `143`
-stopped by SIGTERM (time limit or stop). Use `--force`
-only after reading the list of changes.
+Exit codes: `0` done (or dry run), `1` error (cannot connect, refused, bad config, no job
+switched on; `--check`: a FAIL line), `2` stopped by a safety check (too many changes or deletes,
+empty source), `64` wrong option, `130` `--setup` stopped (Ctrl-C or end of input), `143`
+stopped by SIGTERM (time limit or stop). Use `--force` only after reading the list of changes.
+
+## TLS
+
+The setup writes `verify_tls = false` for both servers, and `--check` notes it: any certificate
+is accepted. A device on the LAN that gets between the sync and a server (ARP or DNS spoofing)
+could then read the OPNsense key and secret and the UniFi key or password, and answer in the
+server's place. To check the certificate:
+
+1. Save the server's certificate (or the CA that signed it) as a PEM file, e.g. from the
+   browser's certificate viewer, or OPNsense's System → Trust.
+2. Set `verify_tls = "<the file's full path>"` in that server's section (Docker and LXC: see
+   the notes under Install).
+3. Write the `url` with a name the certificate holds (an IP address works only if the
+   certificate lists it), then run `--check`.
+
+Python 3.13 and later check certificates more strictly (an Authority Key Identifier, critical
+Basic Constraints): a home-made certificate that worked on 3.11 can be refused; make a new one.
 
 ## Alerts
 
 In `[alerts]`: `ntfy_url` gets a message when a run fails or stops; `healthchecks_url` gets a
 ping after every run (`…/fail` when it failed), so a run that stops happening is noticed too.
+Its text says how the run ended: `ok`, `ok: dry run, 3 change(s) not made`, with `(forced)` when
+`--force` let it past a limit.
 Write an international host name in its `xn--…` form.
 
 ## Where to run it
@@ -87,7 +114,8 @@ curl -fsSLO https://github.com/hfustercabre/sync-opnsense-unifi/releases/latest/
 sh install.sh lxc          # or: docker, opnsense
 ```
 
-(A Debian container has `wget -q` instead of `curl -fsSLO`; OPNsense has `fetch`.)
+(Without curl: `wget -qO install.sh URL` on Debian, `fetch -o install.sh URL` on OPNsense, with
+the URL above.)
 
 The installer downloads the files of one release, checks them against its `SHA256SUMS`, puts
 them in place and, the first time, starts the guided setup: addresses, keys (hidden), site,
@@ -97,7 +125,7 @@ run of the installer, it checks again first). Its last lines say how to run one
 now, read the logs and switch to `--apply`.
 
 Runs stay dry runs (they only log the plan) until `SYNC_ARGS=--apply` is set in `sync.env`.
-To update, download `install.sh` again (the `curl` line above) and run it: `config.toml` and
+To update, download `install.sh` again (as above) and run it: `config.toml` and
 `sync.env` are kept.
 
 Installer options: `--release vX.Y.Z` (default: the latest release; `--version` also works), `--dir DIR` (Docker; default
@@ -105,7 +133,7 @@ Installer options: `--release vX.Y.Z` (default: the latest release; `--version` 
 
 | | Files | Runs | Logs |
 |---|---|---|---|
-| `lxc` | `/opt/unifi-opnsense-sync/`, `/etc/unifi-opnsense-sync/` | systemd timer, as user `unifisync` | `journalctl -u unifi-opnsense-sync` |
+| `lxc` | `/opt/unifi-opnsense-sync/`, `/etc/unifi-opnsense-sync/`, `unifi-opnsense-sync.service` and `.timer` in `/etc/systemd/system/`, the system user `unifisync` | systemd timer, as user `unifisync` | `journalctl -u unifi-opnsense-sync` |
 | `docker` | the `--dir` folder | Compose, the official `python:3.15-slim` image as user `nobody` | `docker compose logs -f` |
 | `opnsense` | `/usr/local/etc/unifi-opnsense-sync/`, a configd action, a cron hook in `/usr/local/etc/inc/plugins.inc.d/unifisync.inc` | cron, as root | System → Log Files → General, filter `unifi-opnsense-sync` |
 
@@ -116,6 +144,13 @@ Notes:
 - Docker: a `verify_tls` CA file goes next to `compose.yaml` as `ca.pem`, readable by all (chmod
   644), with `verify_tls = "/app/ca.pem"`; then download `install.sh` again and run it: it mounts
   the file.
+- Docker: after changing `config.toml`, run `docker compose restart` (the container keeps the
+  file it started with).
+- Docker: each run of the installer pulls the image again and replaces `compose.yaml` (one you
+  edited is kept as `compose.yaml.bak`, or with the date if that exists; `compose.yaml.sha256`
+  tells it apart): put your own additions in `compose.override.yaml`, which it reads too.
+- Docker: runs every 600 seconds; `SYNC_INTERVAL=<seconds>` in `sync.env` changes it (then
+  `docker compose up -d --force-recreate`).
 - OPNsense: run it over SSH or in the console's shell (option 8); the setup needs a terminal. The job runs
   `configctl unifisync run` every 10 minutes; a run is stopped after 5 minutes, and one that
   starts while the last is still going is skipped. To stop it, remove `unifisync.inc` and run
@@ -124,7 +159,15 @@ Notes:
   `/run/user`: put a `verify_tls` CA file in `/etc/unifi-opnsense-sync/`. On Proxmox, if runs
   fail with status `226/NAMESPACE`, turn on the container's nesting (Options → Features).
 - `sync.env`: one `KEY=value` per line (no `export`), UTF-8 without a byte-order mark; values
-  can't hold spaces (but `SYNC_ARGS=--apply --only vlans` works), quotes or `` \ $ ` ; & | < > ( ) ``.
+  can't hold spaces (but `SYNC_ARGS=--apply --only vlans` works), quotes or `` \ $ ` ; & | < > ( ) ``,
+  or start with `~`.
+
+To remove it:
+
+- LXC: `systemctl disable --now unifi-opnsense-sync.timer`, delete the two units in
+  `/etc/systemd/system/` and run `systemctl daemon-reload`; delete `/opt/unifi-opnsense-sync/` and
+  `/etc/unifi-opnsense-sync/`; `userdel unifisync`.
+- Docker: `docker compose down` in the folder, then delete the folder.
 
 The setup files are in [`deploy/`](deploy/) for installing by hand.
 

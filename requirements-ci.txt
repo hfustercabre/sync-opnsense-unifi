@@ -1,9 +1,9 @@
 # The checkers CI installs (ruff, mypy), Hypothesis for test_properties.py
 # and everything they need, pinned and hashed: pip install --require-hashes -r requirements-ci.txt.
 # The same ruff and mypy versions as on the development Mac (Homebrew).
-# Hashes: the Linux x86_64 wheels for Python 3.11 and 3.15 (CI's matrix),
-# from `pip install --dry-run --report` per version and PyPI. Dependabot
-# keeps the dependencies current; ruff and mypy are bumped by hand.
+# Hashes: at least the Linux x86_64 wheels for Python 3.11 and 3.15 (CI's
+# matrix); Dependabot's monthly updates list every file of a release. ruff
+# and mypy are bumped by hand.
 # Technologies: python, github.
 ast-serialize==0.13.1 \
     --hash=sha256:121e1d08d58b75c15491cc3003609cbad71ac2b0016043c36d30a6b2032b6605 \
