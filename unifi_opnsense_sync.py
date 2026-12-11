@@ -258,7 +258,8 @@ class Plan:
 
 
 # The keys and passwords sent to OPNsense and UniFi (once sent): an error that quotes their answer
-# hides them. One under SHORT_SECRET characters only where it stands alone: not inside a word.
+# hides them. One under SHORT_SECRET characters only in the answer (server_text), where it stands alone:
+# not inside a word, and not in our own words ("UniFi login failed" for the password "login").
 SENT_SECRETS: set[str] = set()
 SHORT_SECRET = 8
 
@@ -267,14 +268,15 @@ def sent_secret(*values: Any) -> None:
     SENT_SECRETS.update(v for v in values if isinstance(v, str) and v)
 
 
-def hide_sent(text: str) -> str:
-    """TEXT with the sent secrets as ***, also as a quoted dict or JSON shows them (a \\ doubled)."""
+def hide_sent(text: str, short: bool = True) -> str:
+    """TEXT with the sent secrets as ***, also as a quoted dict or JSON shows them (a \\ doubled);
+    short: also those under SHORT_SECRET characters (a server's text)."""
     for secret in sorted(SENT_SECRETS, key=len, reverse=True):
         for form in (secret, repr(secret)[1:-1], json.dumps(secret)[1:-1],
                      json.dumps(secret, ensure_ascii=False)[1:-1]):
             if len(secret) >= SHORT_SECRET:
                 text = text.replace(form, "***")
-            else:                                       # no letter or digit right before or after
+            elif short:                                 # no letter or digit right before or after
                 text = re.sub(rf"(?<![^\W_]){re.escape(form)}(?![^\W_])", "***", text)
     return text
 
@@ -288,7 +290,8 @@ def server_text(value: Any) -> str:
 
 class ApiError(RuntimeError):
     def __init__(self, msg: str, status: int | None = None):
-        super().__init__(printable(hide_sent(str(msg))))    # server text: it goes to the log and the alerts
+        # It goes to the log and the alerts; the server's text in it is server_text (short secrets hidden).
+        super().__init__(printable(hide_sent(str(msg), short=False)))
         self.status = status      # HTTP status of the answer; None = no answer
 
 
@@ -373,7 +376,9 @@ class Http:
             try:
                 ctx = ssl.create_default_context(cafile=cafile)
             except OSError as err:                  # ssl.SSLError too: not a PEM file
-                raise ConfigError(f"verify_tls: cannot read CA file {verify_tls}: {err.strerror or err}") from err
+                # Root may read what RAN_AS can't: say who couldn't (only for "Permission denied").
+                reader = f" (read as {RAN_AS})" if RAN_AS and isinstance(err, PermissionError) else ""
+                raise ConfigError(f"verify_tls: cannot read CA file {verify_tls}: {err.strerror or err}{reader}") from err
         else:
             ctx = ssl.create_default_context()
         self.ctx = ctx
@@ -460,7 +465,8 @@ class OPNsense:
         path = "interfaces/vlan_settings/search_item"
         rows = self._search(path, text=("descr", "if"))
         for v in rows:
-            if not re.fullmatch(r"(\s*[0-9]+\s*)?", str(v.get("tag") or "")):     # the planner reads it as a number
+            # The planner reads it with int(): ASCII spaces only (not \x1c-\x1f), not over int()'s digit limit.
+            if not re.fullmatch(r"(\s*[0-9]{1,9}\s*)?", str(v.get("tag") or ""), re.ASCII):
                 raise ApiError(f"OPNsense POST {path}: unexpected answer {server_text(v)}")
         return rows
 
@@ -628,14 +634,14 @@ class UniFiClassic:
         self.logged_in = True
         SESSIONS.append(self)
 
-    def logout(self) -> None:
+    def logout(self, timeout: float = 10) -> None:
         """Ends the sign-in's session: POST /api/auth/logout on UniFi OS (Art-of-WiFi Client.php),
         /api/logout self-hosted (the UniFi wiki's API list). Errors are ignored."""
         if not self.logged_in:
             return
         self.logged_in = False
         try:
-            self.http.request("POST", "/api/auth/logout" if self.unifi_os else "/api/logout", timeout=10)
+            self.http.request("POST", "/api/auth/logout" if self.unifi_os else "/api/logout", timeout=timeout)
         except ApiError:
             pass
 
@@ -712,9 +718,22 @@ class UniFiClassic:
 SESSIONS: list[UniFiClassic] = []
 
 
-def sign_out() -> None:
-    while SESSIONS:
-        SESSIONS.pop().logout()
+def sign_out(ctrl_c: bool = False) -> None:
+    """After a Ctrl-C (ctrl_c): 2 s a step (connect, each read), and another Ctrl-C stops signing out."""
+    try:
+        while SESSIONS:
+            SESSIONS.pop().logout(2 if ctrl_c else 10)
+    except KeyboardInterrupt:
+        if not ctrl_c:
+            raise
+        SESSIONS.clear()
+
+
+def ctrl_c_unwinding() -> bool:
+    """In a finally: whether a Ctrl-C is leaving it, or a SIGTERM that came on top of one."""
+    err = sys.exc_info()[1]
+    return isinstance(err, KeyboardInterrupt) or (isinstance(err, Terminated)
+                                                  and isinstance(err.__context__, KeyboardInterrupt))
 
 
 class UniFiOfficial:
@@ -792,7 +811,9 @@ class UniFiOfficial:
         """The Network application's version from /info, e.g. (10, 1, 84); () when it names none."""
         if self._version is None:
             info = self._call("GET", "info")
-            found = re.match(r"\d+(\.\d+)*", str(info.get("applicationVersion", ""))) if isinstance(info, dict) else None
+            # Up to 9 digits a part (int() refuses over 4300): a longer number names no version.
+            found = (re.match(r"[0-9]{1,9}(\.[0-9]{1,9})*(?!\.?[0-9])", str(info.get("applicationVersion", "")))
+                     if isinstance(info, dict) else None)
             self._version = tuple(int(n) for n in found.group().split(".")) if found else ()
         return self._version
 
@@ -845,13 +866,16 @@ def find_site(sites: list[dict[str, Any]], ref: str) -> dict[str, Any] | None:
 
 
 def site_names(sites: list[dict[str, Any]]) -> str:
-    return (", ".join(f"{s.get('name')} ({s.get('internalReference')})" for s in sites) or "none")[:200]
+    return hide_sent(", ".join(f"{s.get('name')} ({s.get('internalReference')})" for s in sites) or "none")[:200]
+
+
+# str.strip() alone also takes \x1c-\x1f and Unicode spaces: a VLAN with them is none (OPNsense refuses it).
+ASCII_SPACE = " \t\n\r\f\v"
 
 
 def normalize_classic_network(n: dict[str, Any]) -> dict[str, Any]:
-    vlan = None
-    if n.get("vlan_enabled") and str(n.get("vlan", "")).strip().isdecimal():      # '²' is a digit int() refuses
-        vlan = int(n["vlan"])
+    text = str(n.get("vlan", "")).strip(ASCII_SPACE)
+    vlan = int(text) if n.get("vlan_enabled") and re.fullmatch(r"[0-9]{1,9}", text) else None   # int() refuses '²'
     return {"id": n.get("_id", ""), "name": n.get("name") or "", "vlan": vlan,
             "third_party": n.get("purpose") == "vlan-only", "dhcp_guard": None, "raw": n}
 
@@ -859,10 +883,11 @@ def normalize_classic_network(n: dict[str, Any]) -> dict[str, Any]:
 def normalize_official_network(n: dict[str, Any]) -> dict[str, Any]:
     raw_vlan = n.get("vlanId")
     vlan: int | None = None
-    if isinstance(raw_vlan, int):
+    text = str(raw_vlan if raw_vlan is not None else "").strip(ASCII_SPACE)
+    if isinstance(raw_vlan, int) and not isinstance(raw_vlan, bool):   # true: no VLAN, as on the classic API
         vlan = int(raw_vlan)
-    elif str(raw_vlan or "").isdecimal():
-        vlan = int(str(raw_vlan))
+    elif re.fullmatch(r"[0-9]{1,9}", text):            # int() refuses '²' and over 4300 digits
+        vlan = int(text)
     guard = (n.get("dhcpGuarding") or {}).get("trustedDhcpServerIpAddresses")
     return {"id": n.get("id", ""), "name": n.get("name") or "",
             "vlan": vlan,
@@ -1087,7 +1112,7 @@ def plan_names_to_opnsense(clients: list[dict], leases: list[dict], hosts: list[
         ip = row.get("address") or row.get("ip")
         if mac and ip and ":" not in ip:       # IPv4 only
             expire = str(row.get("expire"))
-            end = (int(expire) or float("inf")) if expire.isascii() and expire.isdigit() else -1.0   # 0 = never
+            end = (int(expire) or float("inf")) if re.fullmatch(r"[0-9]{1,18}", expire) else -1.0   # 0 = never
             ends.setdefault(mac, {})[ip] = max(end, ends.get(mac, {}).get(ip, -1.0))
     lease_ip: dict[str, str] = {}
     for mac, by_ip in ends.items():
@@ -1173,7 +1198,7 @@ def plan_names_to_opnsense(clients: list[dict], leases: list[dict], hosts: list[
             ring.append(nxt)
             mac = nxt
         if nxt == start and start == min(ring):
-            who = " and ".join(f"{waits[m][0]} ({m})" for m in ring)
+            who = " and ".join(f"{hide_sent(waits[m][0])} ({m})" for m in ring)
             raise ApiError(f"OPNsense: {who} want each other's address: delete one of their Dnsmasq host "
                            "entries by hand; later runs add it back")
 
@@ -1285,7 +1310,7 @@ def plan_aliases(clients: list[dict], aliases: list[dict], cfg: dict) -> Plan:
 def _ref(a: Action) -> str:
     """The id of the object an update or delete changes; an answer without one is refused."""
     if not a.ref:
-        raise ApiError(f"{a.summary}: the server gave this object no id; not changed")
+        raise ApiError(f"{a.summary}: the server gave this object no id; not changed")   # mostly our words
     return a.ref
 
 
@@ -1409,9 +1434,9 @@ def send_alerts(cfg: dict, ok: bool, message: str) -> None:
         return
     message = printable(message)
     urls: dict[str, str | None] = {}
+    ntfy_lead = "ntfy alerts can't be sent" if ok else "ntfy alert not sent"   # ntfy sends only on failure
     for key, name in (("healthchecks_url", "healthchecks"), ("ntfy_url", "ntfy")):
-        # ntfy sends only on failure: an ok run says it couldn't.
-        lead = "ntfy alerts can't be sent" if key == "ntfy_url" and ok else f"{name} alert not sent"
+        lead = ntfy_lead if key == "ntfy_url" else f"{name} alert not sent"
         try:                                                    # each on its own: one bad, the other goes
             value = resolve_secret(a.get(key))
         except ConfigError as err:                              # names the variable, not its value
@@ -1433,8 +1458,8 @@ def send_alerts(cfg: dict, ok: bool, message: str) -> None:
             bad_token = "alerts.ntfy_token holds a line break or control character"
         elif isinstance(token, str) and not token.isascii():    # http.client can't send it
             bad_token = "alerts.ntfy_token must be plain ASCII"
-    if bad_token and ntfy and not ok:                           # the healthchecks ping still goes
-        print(f"warning: ntfy alert not sent: {bad_token}", file=sys.stderr)
+    if bad_token and ntfy:                                      # the healthchecks ping still goes
+        print(f"warning: {ntfy_lead}: {bad_token}", file=sys.stderr)
         ntfy = None
     if hc:
         _post(_alert_path(hc, "" if ok else "/fail"), message[:10000], {})
@@ -1465,8 +1490,9 @@ def alert_url_problem(url: str) -> str | None:
     # urllib can't send another (the Host header is Latin-1), and a lookalike "/" would put the path in it.
     if not parts.netloc.isascii():
         return "must have an ASCII host (xn--… for an international name)"
-    if not url.isascii():                           # http.client can't send it (a run's "isn't valid")
-        return "isn't valid"
+    # http.client can't send it; urllib drops what follows the last # (Request), so that may be anything.
+    if not (url.rpartition("#")[0] or url).isascii():
+        return "must be ASCII (percent-encode it)"
     host = parts.hostname or ""
     if ":" not in host:
         try:
@@ -2107,7 +2133,8 @@ def config_text(a: dict[str, Any]) -> str:
         kv("api_key", "env:UNIFI_API_KEY" if a["api_key"] else "",
            "UniFi Network > Settings > Control Plane > Integrations > Create API Key"),
         login_note,
-        kv("username", "env:UNIFI_USER", "a local-only admin (Site Admin), no two-step login", on=a["login"]),
+        kv("username", "env:UNIFI_USER", "a local-only admin (Site Admin), no two-step login; "
+           "not on a UniFi Fabric member", on=a["login"]),
         kv("password", "env:UNIFI_PASS", on=a["login"]),
         kv("unifi_os", "auto", 'login only: true = UniFi OS, false = self-hosted app; "auto" asks the server', on=False),
         kv("verify_tls", False),
@@ -2619,7 +2646,8 @@ def arg_parser() -> ArgParser:
                     help="read KEY=value lines (sync.env) into unset variables; "
                          "with --setup, where to write them (default: sync.env next to the config)")
     ap.add_argument("--run-as", metavar="USER",
-                    help="started as root: run as USER once the config and env file are read (else ignored)")
+                    help="started as root: run as USER once the config and env file are read "
+                         "(else ignored; --setup ignores it)")
     return ap
 
 
@@ -2633,8 +2661,12 @@ def sync_args_apply(sync_args: str) -> bool:
         return False
 
 
+RAN_AS: str | None = None       # the user --run-as became; None: no drop
+
+
 def run_as(user: str) -> None:
     """--run-as: as root, becomes USER (its group, no others) for good; not root: nothing to give up."""
+    global RAN_AS
     if os.geteuid() != 0:
         return
     import pwd  # Unix only: imported where needed
@@ -2648,6 +2680,7 @@ def run_as(user: str) -> None:
         os.setuid(pw.pw_uid)
     except OSError as err:
         raise ConfigError(f"--run-as: cannot become {user}: {err.strerror or err}") from err
+    RAN_AS = user
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2659,10 +2692,12 @@ def main(argv: list[str] | None = None) -> int:
     jobs = [j.strip() for j in args.only.split(",") if j.strip()]
     if args.setup:
         env_file = args.env_file or os.path.join(os.path.dirname(os.path.abspath(args.config)), "sync.env")
+        rc = 1
         try:
-            return setup(args.config, env_file)
+            rc = setup(args.config, env_file)
+            return rc
         finally:
-            sign_out()
+            sign_out(rc == 130 or ctrl_c_unwinding())           # 130: setup stopped (Ctrl-C, end of input)
     if args.env_file:
         try:
             load_env_file(args.env_file)
@@ -2688,7 +2723,7 @@ def main(argv: list[str] | None = None) -> int:
             run_as(args.run_as)
         except ConfigError as err:
             print(f"error: {err}", file=sys.stderr)
-            return 1
+            return 1                                # no alert: sending it would be a request as root
     try:
         check_config(cfg)
     except ConfigError as err:
@@ -2703,10 +2738,12 @@ def main(argv: list[str] | None = None) -> int:
             print(f"error: {err}", file=sys.stderr)
             return 1
         finally:
-            sign_out()
+            sign_out(ctrl_c_unwinding())
     stops: list[str] = []
     ok_text: list[str] = []
     rc = -1                                         # -1: run has not returned
+    run_err: BaseException | None = None            # set first thing in the finally below
+    ctrl_c = False
     old_term = signal.getsignal(signal.SIGTERM)
     try:
         try:
@@ -2714,13 +2751,26 @@ def main(argv: list[str] | None = None) -> int:
             signal.signal(signal.SIGTERM, _on_sigterm)
             rc = run(cfg, jobs, do_apply=args.apply, force=args.force, stops=stops, explicit_jobs=args.only != DEFAULT_JOBS,
                      ok_text=ok_text)
-        finally:                    # after a SIGTERM, a second one must not stop the alert below
-            stopping = isinstance(sys.exc_info()[1], Terminated)
-            signal.signal(signal.SIGTERM, signal.SIG_IGN if stopping else old_term)
-            sign_out()
+        finally:                    # signed out with the handler still set: a SIGTERM there is caught too
+            try:                    # a SIGTERM from here on still reaches the sign-out below
+                run_err = sys.exc_info()[1]             # the run's own error, said with a SIGTERM after it
+                ctrl_c = ctrl_c_unwinding()
+                sign_out(ctrl_c)
+            finally:                # after a SIGTERM, a second one must not stop the alert below
+                stopping = isinstance(sys.exc_info()[1], Terminated)     # in the run or the sign-out
+                signal.signal(signal.SIGTERM, signal.SIG_IGN if stopping else old_term)
+                # A Ctrl-C in the first sign-out, or a SIGTERM before ctrl_c was noted, on a Ctrl-C.
+                ctrl_c = ctrl_c or ctrl_c_unwinding()
+                sign_out(ctrl_c)    # those a SIGTERM in the first left
     except Terminated as term:
         if rc < 0:                  # else it came after run returned: that run is reported below
             msg = "stopped by SIGTERM (time limit or stop)" + (f"; {term}" if str(term) else "")
+            if run_err is None:     # the SIGTERM came before the finally noted the run's error: its context
+                run_err = term.__context__
+            if isinstance(run_err, (ApiError, ConfigError)):
+                msg = f"{run_err}; then {msg}"
+            elif isinstance(run_err, Exception) and not isinstance(run_err, Terminated):
+                msg = f"unexpected {type(run_err).__name__}: {printable(run_err)}; then {msg}"
             try:
                 print(f"error: {msg}", file=sys.stderr)
                 send_alerts(cfg, False, msg)

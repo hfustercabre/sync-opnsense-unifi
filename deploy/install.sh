@@ -44,6 +44,8 @@ APPLY_CHECK='import sys
 sys.path.insert(0, sys.argv[1])
 from unifi_opnsense_sync import read_env_file, sync_args_apply
 sys.exit(not sync_args_apply(read_env_file(sys.argv[2]).get("SYNC_ARGS", "")))'
+# The same in the container (the script in folder argv[1]), on SYNC_ARGS as Compose hands it to the runs.
+COMPOSE_APPLY_CHECK='import os, sys; sys.path.insert(0, sys.argv[1]); from unifi_opnsense_sync import sync_args_apply; sys.exit(not sync_args_apply(os.environ.get("SYNC_ARGS", "")))'
 
 usage() {
     cat <<EOF
@@ -285,14 +287,30 @@ next_steps() {
     fi
 }
 
-# apply_line PYTHON ENVF SHOWN HOWTO: the last "Next" line: on, when the SYNC_ARGS in ENVF (SHOWN:
-# its name) make the runs apply, as the new script reads them (PYTHON, "" for none); else HOWTO.
+# apply_line SHOWN HOWTO CHECK...: the last "Next" line: on, when the command CHECK says the
+# SYNC_ARGS in SHOWN (an env file) make the runs apply; else HOWTO.
 apply_line() {
-    if [ -n "$1" ] && [ -f "$2" ] && "$1" -I -B -c "$APPLY_CHECK" "$TMP" "$2" >/dev/null 2>&1; then
-        say "  Apply:        on (SYNC_ARGS has --apply in $3)"
+    al_shown=$1 al_howto=$2
+    shift 2
+    if "$@"; then
+        say "  Apply:        on (SYNC_ARGS has --apply in $al_shown)"
     else
-        say "  Apply:        $4"
+        say "  Apply:        $al_howto"
     fi
+}
+
+# host_applies PYTHON ENVF: true when the SYNC_ARGS in ENVF make the runs apply, as the new
+# script reads them (with PYTHON).
+host_applies() {
+    [ -f "$2" ] && "$1" -I -B -c "$APPLY_CHECK" "$TMP" "$2" >/dev/null 2>&1
+}
+
+# compose_applies COMPOSE...: prints the step; true when the new script in the container of the
+# command COMPOSE says its runs apply (SYNC_ARGS as Compose reads env_file: " #" starts a comment).
+compose_applies() {
+    say "+ ask the container whether SYNC_ARGS applies"
+    [ "$DRY_RUN" = 0 ] \
+        && "$@" run --rm -T --no-deps "$NAME" python -I -B -c "$COMPOSE_APPLY_CHECK" /app </dev/null >/dev/null 2>&1
 }
 
 # compose_running COMPOSE...: true when the container of the command COMPOSE
@@ -358,7 +376,7 @@ install_lxc() {
     say "  Run one now:  systemctl start $NAME"
     say "  Logs:         journalctl -u $NAME"
     say "  Check:        $(quoted "$PY" "$APP/$SCRIPT" --check -c "$CONFIG" --env-file "$ENVF")"
-    apply_line "$PY" "$ENVF" "$ENVF" "SYNC_ARGS=--apply in $ENVF"
+    apply_line "$ENVF" "SYNC_ARGS=--apply in $ENVF" host_applies "$PY" "$ENVF"
 }
 
 install_docker() {
@@ -388,7 +406,7 @@ install_docker() {
     # A mount turned on before whose file is gone, for a config that names it: the runs would fail.
     if [ ! -f "$DIR/ca.pem" ] && grep -q '^      - \./ca\.pem:/app/ca\.pem:ro' "$DIR/compose.yaml" 2>/dev/null \
             && grep -q '^[^#]*/app/ca\.pem' "$CONFIG" 2>/dev/null; then
-        if [ -e "$DIR/ca.pem" ]; then
+        if [ -e "$DIR/ca.pem" ] || [ -L "$DIR/ca.pem" ]; then
             die "$DIR/ca.pem isn't a file: replace it with the CA file, or change verify_tls in config.toml"
         fi
         die "$DIR/ca.pem is missing: put it back, or change verify_tls in config.toml"
@@ -457,9 +475,14 @@ install_docker() {
     if ready "$@" run --rm "$NAME" python "/app/$SCRIPT" --check -c /app/config.toml; then
         run "$@" up -d --force-recreate
     fi
+    # Only with a config.toml: for a missing one, Docker would make a folder in its place.
+    APPLY_ON=0
+    if [ -f "$CONFIG" ] && [ -f "$ENVF" ] && compose_applies "$@"; then APPLY_ON=1; fi
 
     if [ -n "$COMPOSE_SET" ]; then
-        warn "${COMPOSE_SET# } set in this shell: unset them for the commands below"
+        COMPOSE_SET=${COMPOSE_SET# }
+        case $COMPOSE_SET in *" "*) cs_them=them ;; *) cs_them=it ;; esac
+        warn "$COMPOSE_SET set in this shell: unset $cs_them for the commands below"
     fi
     say ""
     say "Next (in $(quoted "$DIR")):"
@@ -467,7 +490,7 @@ install_docker() {
     say "  Run one now:  docker compose restart"
     say "  Logs:         docker compose logs -f"
     say "  Check:        docker compose run --rm $NAME python /app/$SCRIPT --check -c /app/config.toml"
-    apply_line "$HOST_PY" "$ENVF" sync.env "SYNC_ARGS=--apply in sync.env, then docker compose up -d --force-recreate"
+    apply_line sync.env "SYNC_ARGS=--apply in sync.env, then docker compose up -d --force-recreate" [ "$APPLY_ON" = 1 ]
     say "  Config edits: docker compose restart after changing config.toml"
 }
 
@@ -509,7 +532,7 @@ install_opnsense() {
     say "  Run one now:  configctl unifisync run"
     say "  Logs:         System > Log Files > General, filter $NAME"
     say "  Check:        $(quoted "$PY" "$APP/$SCRIPT" --check -c "$CONFIG" --env-file "$ENVF" "$@")"
-    apply_line "$PY" "$ENVF" "$ENVF" "SYNC_ARGS=--apply in $ENVF"
+    apply_line "$ENVF" "SYNC_ARGS=--apply in $ENVF" host_applies "$PY" "$ENVF"
 }
 
 main() {

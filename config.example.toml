@@ -17,7 +17,7 @@ url = "https://unifi.home.arpa:11443"  # UniFi OS Server (port 11443); a console
 site = "default"                     # the site's short name ("default" unless you made more sites); with api_key, its name too
 api_key = "env:UNIFI_API_KEY"        # UniFi Network > Settings > Control Plane > Integrations > Create API Key
 # Only needed if the API key is refused on the classic API (client names) or there is no key:
-# username = "env:UNIFI_USER"        # a local-only admin (Site Admin), no two-step login
+# username = "env:UNIFI_USER"        # a local-only admin (Site Admin), no two-step login; not on a UniFi Fabric member
 # password = "env:UNIFI_PASS"
 # unifi_os = "auto"                  # login only: true = UniFi OS, false = self-hosted app; "auto" asks the server
 verify_tls = false
