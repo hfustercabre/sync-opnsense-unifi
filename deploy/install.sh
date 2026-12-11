@@ -111,12 +111,23 @@ pick_tools() {
     case $BASE_URL in https://*) CURL_OPTS="--proto =https" ;; *) CURL_OPTS= ;; esac
 }
 
+# BusyBox wget's built-in TLS (no OpenSSL helper) says this and reads the page unchecked;
+# SHA256SUMS comes the same way, so it would prove nothing.
+NO_TLS_CHECK='certificate validation not implemented'
+no_tls_check() { die "this BusyBox wget doesn't check TLS certificates: install curl, then run this again"; }
+
 # download URL FILE
 download() {
     # shellcheck disable=SC2086 # CURL_OPTS: zero or two words
     case $DL in
         curl) curl -fsSL $CURL_OPTS --connect-timeout 15 --max-time 120 -o "$2" "$1" ;;
-        wget) wget -q -T 30 -t 2 -O "$2" "$1" ;;
+        wget)
+            dl_rc=0
+            wget -q -T 30 -t 2 -O "$2" "$1" 2>"${2:?}.err" || dl_rc=$?
+            if grep -q "$NO_TLS_CHECK" "${2:?}.err"; then no_tls_check; fi
+            cat "${2:?}.err" >&2
+            rm -f "${2:?}.err"
+            return "$dl_rc" ;;
         fetch) fetch -q -T 30 -o "$2" "$1" ;;
     esac
 }
@@ -152,6 +163,7 @@ resolve_tag() {
     rt_rc=0
     rt_out=$(headers "$rt_url") || rt_rc=$?
     rt_out=$(printf '%s\n' "$rt_out" | tr -d '\r')
+    case $rt_out in *"$NO_TLS_CHECK"*) no_tls_check ;; esac
     rt_codes=$(printf '%s\n' "$rt_out" | sed -n 's#^ *HTTP/[0-9.]* \([0-9][0-9][0-9]\).*#\1#p')
     # curl and wget: the last status line (after a proxy's) must be a redirect.
     rt_code=$(printf '%s\n' "$rt_codes" | tail -n 1)
