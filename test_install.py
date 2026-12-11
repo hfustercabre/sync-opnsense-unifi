@@ -8,6 +8,7 @@ file installs under a temp folder (UNIFISYNC_ROOT). Runs under sh and dash.
 import hashlib
 import http.server
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -27,6 +28,7 @@ TAG, OLD_TAG, BAD_TAG, NOSUM_TAG = "v9.9.9", "v1.2.3", "v6.6.6", "v5.5.5"
 NOCA_TAG = "v4.4.4"                                       # compose.yaml without the ca.pem line
 NOCAFN_TAG = "v3.3.3"                                     # a script before ca_file (0.1.2 and older)
 NORUNAS_TAG = "v2.2.2"                                    # a script before --run-as (0.1.3 and older)
+NOAPPLY_TAG = "v1.1.1"                                    # a script before sync_args_apply (0.1.3 and older)
 ASSETS = [
     "install.sh", "unifi_opnsense_sync.py", "config.example.toml",
     "sync.env.example", "unifi-opnsense-sync.service",
@@ -49,6 +51,12 @@ STUBS = {
     "docker": '[ -z "${STUB_NO_COMPOSE:-}" ] || exit 1\n'
               '[ -z "${COMPOSE_FILE:-}${COMPOSE_ENV_FILES:-}" ] || { echo "COMPOSE_*FILE* seen" >&2; exit 9; }\n'
               '[ -z "${COMPOSE_PROJECT_NAME:-}" ] || echo "project $COMPOSE_PROJECT_NAME" >&2\n'
+              # The Apply line's question, as Compose hands the runs SYNC_ARGS from env_file (an
+              # unquoted value cut at " #"); the real Python, with the folder's script for /app.
+              'case $* in *" run --rm -T --no-deps "*)\n'
+              '  d=$3; shift 9\n'
+              '  SYNC_ARGS=$(sed -n "s/^SYNC_ARGS=//p" "$d/sync.env" | tail -n 1 | sed "s/ #.*//") \\\n'
+              f'    exec "{sys.executable}" "$1" "$2" "$3" "$4" "$d";; esac\n'
               'case $* in *--check*) exit "${STUB_CHECK_RC:-0}";;\n'
               '  *" ps -q") [ -z "${STUB_RUNNING:-}" ] || echo 0123abcd;; esac\n',
     "python3": "exit 1\n",  # no host Python 3.11+ (docker mode)
@@ -69,6 +77,16 @@ while [ $# -gt 0 ]; do
 done
 exit "${{STUB_SETUP_RC:-0}}"
 """
+
+# What the Docker Apply line runs in the container (logged unquoted).
+APPLY_IN = re.search(r"^COMPOSE_APPLY_CHECK='(.*)'$", INSTALL.read_text(), re.MULTILINE)
+
+
+def apply_call(d: Path) -> str:
+    assert APPLY_IN, "COMPOSE_APPLY_CHECK not found"
+    return (f"docker compose --project-directory {d} run --rm -T --no-deps unifi-opnsense-sync "
+            f"python -I -B -c {APPLY_IN[1]} /app")
+
 
 # Runs argv[1:] with SIGINT at its default (an ignored SIGINT is inherited).
 DEFAULT_SIGINT = ("import os, signal, sys; signal.signal(signal.SIGINT, signal.SIG_DFL); "
@@ -254,9 +272,15 @@ class InstallTest(unittest.TestCase):
         assert script.count('"--run-as"') == 1
         (norunas / "unifi_opnsense_sync.py").write_text(script.replace('"--run-as"', '"--old-option"'))
         write_sums(norunas)
+        noapply = top / NOAPPLY_TAG
+        shutil.copytree(new, noapply)
+        script = (noapply / "unifi_opnsense_sync.py").read_text()
+        assert script.count("sync_args_apply(") == 2
+        (noapply / "unifi_opnsense_sync.py").write_text(script.replace("sync_args_apply(", "_old_apply("))
+        write_sums(noapply)
         cls.server = GitHubServer(("127.0.0.1", 0), FakeGitHub)
         cls.server.releases = {TAG: new, OLD_TAG: old, BAD_TAG: bad, NOSUM_TAG: nosum, NOCA_TAG: noca,
-                               NOCAFN_TAG: nocafn, NORUNAS_TAG: norunas}
+                               NOCAFN_TAG: nocafn, NORUNAS_TAG: norunas, NOAPPLY_TAG: noapply}
         threading.Thread(target=cls.server.serve_forever, daemon=True).start()
 
     @classmethod
@@ -612,7 +636,8 @@ class InstallTest(unittest.TestCase):
                     f"docker compose --project-directory {d} pull",                # each update: a newer image
                     (f"docker compose --project-directory {d} run --rm unifi-opnsense-sync python "
                      "/app/unifi_opnsense_sync.py --check -c /app/config.toml"),
-                    f"docker compose --project-directory {d} up -d --force-recreate"])
+                    f"docker compose --project-directory {d} up -d --force-recreate",
+                    apply_call(d)])
                 self.assertFalse((d / "compose.yaml.bak").exists())            # the same compose.yaml
 
     def test_docker_default_dir(self) -> None:
@@ -682,7 +707,8 @@ class InstallTest(unittest.TestCase):
                  "/app/unifi_opnsense_sync.py --check -c /app/config.toml")
         up = f"docker compose --project-directory {d} up -d --force-recreate"
         pull = f"docker compose --project-directory {d} pull"
-        for check_rc, calls in (("1", [setup, pull, check]), ("0", [setup, pull, check, up])):
+        for check_rc, calls in (("1", [setup, pull, check, apply_call(d)]),
+                                ("0", [setup, pull, check, up, apply_call(d)])):
             with self.subTest(check_rc=check_rc):
                 shutil.rmtree(d, ignore_errors=True)
                 self.log.unlink(missing_ok=True)
@@ -707,7 +733,8 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("install.sh: warning: docker compose pull failed: the image already here is used.\n",
                       r.stderr)
-        self.assertEqual(self.calls()[-1], f"docker compose --project-directory {d} up -d --force-recreate")
+        self.assertEqual(self.calls()[-2:], [f"docker compose --project-directory {d} up -d --force-recreate",
+                                             apply_call(d)])
 
     def test_docker_keeps_a_changed_compose_yaml_and_reads_the_override(self) -> None:
         # An update replaces compose.yaml: the user's edits go to compose.yaml.bak; additions
@@ -775,7 +802,8 @@ class InstallTest(unittest.TestCase):
                     f"{both} pull",
                     (f"{both} run --rm unifi-opnsense-sync python /app/unifi_opnsense_sync.py --check "
                      "-c /app/config.toml"),
-                    f"{both} up -d --force-recreate"])
+                    f"{both} up -d --force-recreate",
+                    apply_call(d)])
                 self.assertIn("docker compose restart after changing config.toml", r.stdout)
 
     def test_docker_reads_the_override_compose_reads(self) -> None:
@@ -800,8 +828,14 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(self.calls(), [
             f"{compose} pull",
             f"{compose} run --rm unifi-opnsense-sync python /app/unifi_opnsense_sync.py --check -c /app/config.toml",
-            f"{compose} up -d --force-recreate"])
+            f"{compose} up -d --force-recreate",
+            apply_call(d)])
         self.assertNotIn(" -f ", self.log.read_text())
+        # One of them set: "it".
+        r = self.run_install("docker", "--dir", str(d), env={"COMPOSE_FILE": "/srv/other/compose.yaml"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("install.sh: warning: COMPOSE_FILE set in this shell: unset it for the commands below\n",
+                      r.stderr)
 
     def test_docker_mount_whose_ca_pem_is_gone_stops(self) -> None:
         # Mounted by an earlier install, then deleted (or a folder Docker made in its place), with a
@@ -818,13 +852,17 @@ class InstallTest(unittest.TestCase):
                 self.assertEqual(r.returncode, 0, r.stderr)
                 compose = (d / "compose.yaml").read_bytes()
                 self.assertIn(b"\n      - ./ca.pem:/app/ca.pem:ro\n", compose)
-                for gone, why in (("deleted", "is missing: put it back"),
-                                  ("a folder", "isn't a file: replace it with the CA file")):
+                for gone, why, dry in (("deleted", "is missing: put it back", []),
+                                       ("deleted", "is missing: put it back", ["--dry-run"]),
+                                       ("a broken link", "isn't a file: replace it with the CA file", []),
+                                       ("a folder", "isn't a file: replace it with the CA file", [])):
                     (d / "ca.pem").unlink(missing_ok=True)
                     if gone == "a folder":
                         (d / "ca.pem").mkdir()
+                    elif gone == "a broken link":
+                        (d / "ca.pem").symlink_to(self.tmp / "moved.pem")
                     self.log.unlink(missing_ok=True)
-                    r = self.run_install("docker", "--dir", str(d), shell=shell)
+                    r = self.run_install("docker", *dry, "--dir", str(d), shell=shell)
                     self.assertEqual(r.returncode, 1, r.stdout)
                     self.assertIn(f"install.sh: {d}/ca.pem {why}, or change verify_tls in config.toml\n", r.stderr)
                     self.assertEqual(self.calls(), [])
@@ -836,30 +874,43 @@ class InstallTest(unittest.TestCase):
                 self.assertNotIn(b"\n      - ./ca.pem:/app/ca.pem:ro\n", (d / "compose.yaml").read_bytes())
 
     def test_apply_line_says_when_sync_args_apply(self) -> None:
-        # SYNC_ARGS read as the new script reads it: "--appl" counts, a value it refuses doesn't.
+        # SYNC_ARGS read as the new script reads it: "--appl" counts, a value it refuses doesn't. Docker
+        # asks the container: Compose cuts an inline comment, which the other runs keep (and refuse).
         self.opnsense()
         self.py_stub("usr/bin/python3")
         write_exe(self.bin / "python3", PY_STUB)                   # docker: host Python 3.11+
         etc, app, d = (self.root / "etc/unifi-opnsense-sync", self.root / "usr/local/etc/unifi-opnsense-sync",
                        self.tmp / "d")
+        d.mkdir()
+        (d / "config.toml").write_text("x\n")
         modes = (("lxc", [], etc / "sync.env", f"{etc}/sync.env", f"SYNC_ARGS=--apply in {etc}/sync.env"),
                  ("opnsense", [], app / "sync.env", f"{app}/sync.env", f"SYNC_ARGS=--apply in {app}/sync.env"),
                  ("docker", ["--dir", str(d)], d / "sync.env", "sync.env",
                   "SYNC_ARGS=--apply in sync.env, then docker compose up -d --force-recreate"))
         for mode, extra, envf, shown, howto in modes:
             envf.parent.mkdir(parents=True, exist_ok=True)
-            for args, on in (("--apply", True), ("--only vlans --appl", True), ("", False), ("--aply", False)):
-                with self.subTest(mode=mode, args=args):
+            for args, tag, on in (("--apply", TAG, True), ("--only vlans --appl", TAG, True), ("", TAG, False),
+                                  ("--aply", TAG, False), ("--apply # since May", TAG, mode == "docker"),
+                                  ("--apply", NOAPPLY_TAG, False)):    # a release without sync_args_apply
+                with self.subTest(mode=mode, args=args, tag=tag):
                     envf.write_text(f"SYNC_ARGS={args}\n")
-                    r = self.run_install(mode, *extra)
+                    r = self.run_install(mode, *extra, "--release", tag)
                     self.assertEqual(r.returncode, 0, r.stderr)
                     line = f"on (SYNC_ARGS has --apply in {shown})" if on else howto
                     self.assertIn(f"\n  Apply:        {line}\n", r.stdout)
-        # Docker without a host Python 3.11+: the how-to.
+        # Docker without a host Python 3.11+: the container answers all the same.
         write_exe(self.bin / "python3", "#!/bin/sh\nexit 1\n")
         (d / "sync.env").write_text("SYNC_ARGS=--apply\n")
         r = self.run_install("docker", "--dir", str(d))
+        self.assertIn("\n  Apply:        on (SYNC_ARGS has --apply in sync.env)\n", r.stdout)
+        # A dry run only says what it would ask.
+        self.log.unlink()
+        r = self.run_install("docker", "--dry-run", "--dir", str(d))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        assert APPLY_IN
+        self.assertIn("\n+ ask the container whether SYNC_ARGS applies\n", r.stdout)
         self.assertIn(f"\n  Apply:        {modes[2][4]}\n", r.stdout)
+        self.assertEqual(self.calls(), [])
 
     # ---- opnsense ----
 

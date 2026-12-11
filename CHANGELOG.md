@@ -10,32 +10,39 @@ versions: [Semantic Versioning](https://semver.org/).
 - OPNsense: a `verify_tls` CA file must be readable by `nobody` (`chmod 644`, in a folder others
   can enter) before you update.
 
+### Added
+
+- `--run-as USER`: started as root, a run goes on as USER once the config and env file are read
+  (OPNsense's `run.sh` passes `--run-as nobody`).
+
 ### Changed
 
 - The README, the example config and the installer's Docker Compose error no longer name a
   particular host system.
-- OPNsense: runs read `config.toml` and `sync.env` as root, then go on as `nobody` (the new
-  `--run-as USER`, which `run.sh` passes); the installer's check runs the same way. A `verify_tls`
-  CA file there must be readable by `nobody` (chmod 644, in a folder others can enter).
-- The installer's last lines say `Apply: on` when `SYNC_ARGS` in `sync.env` already applies.
+- OPNsense: runs read `config.toml` and `sync.env` as root, then go on as `nobody`; the
+  installer's check runs the same way.
+- The installer's last lines say `Apply: on` when `SYNC_ARGS` in `sync.env` already applies
+  (Docker: as the container reads it; no Python needed on the host).
 - Docker: the installer stops when `compose.yaml` mounts a `ca.pem` that is gone and the config
   still names it, instead of starting runs that fail.
 - A UniFi password sign-in is signed out when a run, `--check` or `--setup` ends, and no longer
   asks for a long session.
 - `--check` skips UniFi's root page when `unifi.unifi_os` is `true` or `false`, as runs do.
 - Networks made through the classic UniFi API are sent with `networkgroup: "LAN"`.
-- Secrets under 8 characters are hidden in errors too, where they stand alone; a secret is hidden
-  only once it has been sent.
+- Secrets under 8 characters are hidden in the server's part of errors too, where they stand
+  alone; a secret is hidden only once it has been sent.
 - Advice to add a local-only UniFi admin says a UniFi Fabric member takes API keys only.
 - `--setup` writes `unifi_os` as a commented line, as `config.example.toml` has it.
-- An alert address with a non-ASCII path is refused by `--check` and stops runs, like the other
-  refused addresses (it could never be sent).
-- An unusable `ntfy_url` on an ok run warns "ntfy alerts can't be sent".
+- An alert address with a non-ASCII path or query is refused by `--check` and stops runs, like
+  the other refused addresses ("must be ASCII (percent-encode it)"); a fragment isn't checked
+  (never sent).
+- An unusable `ntfy_url` or `ntfy_token` on an ok run warns "ntfy alerts can't be sent".
+- OPNsense: a CA file `nobody` may not read says "Permission denied (read as nobody)".
 
 ### Fixed
 
 - Docker: the installer's Compose calls read the override file Compose reads
-  (`compose.override.yml` first); they read only `compose.override.yaml`. `COMPOSE_FILE` and
+  (`compose.override.yml` first), not only `compose.override.yaml`. `COMPOSE_FILE` and
   `COMPOSE_ENV_FILES` from the shell are ignored, with a warning.
 - `--setup` reads a kept `SYNC_ARGS` as the runs do: `--appl` counts as `--apply`, a value the
   runs refuse doesn't. Its "Next" lines name the Python that ran it, not `python3`.
@@ -47,6 +54,12 @@ versions: [Semantic Versioning](https://semver.org/).
 - An emptied alias without an id no longer counts every create as a delete.
 - A managed OPNsense entry without a name is removed as "an entry", not with a blank name.
 - `--check` reports "no jobs switched on" before setting errors, as runs do.
+- A SIGTERM while a run signs out of UniFi is reported with an alert, not a silent kill.
+- After Ctrl-C, the UniFi sign-out waits 2 s a step, not 10; a second Ctrl-C ends it without a
+  traceback.
+- A VLAN number with a control character or too many digits is an "unexpected answer" (OPNsense)
+  or no VLAN (UniFi), not "unexpected ValueError"; a lease end or UniFi version with too many
+  digits is read as unknown. An official-API VLAN of `true` is no VLAN, not VLAN 1.
 
 ## [0.1.3] - 2026-12-11
 

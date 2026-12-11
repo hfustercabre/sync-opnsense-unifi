@@ -488,6 +488,26 @@ class PlanNamesToOpnsense(unittest.TestCase):
             with self.subTest(hosts=[h["uuid"] for h in hosts], prune=cfg.get("prune", True)):
                 self.assertEqual(s.plan_names_to_opnsense(clients, [], hosts, cfg).notes, [old])
 
+    def test_bool_vlan_id_is_no_vlan(self):
+        for flag in (True, False):                          # bool is an int: no VLAN, as on the classic API
+            self.assertIsNone(s.normalize_official_network({"vlanId": flag})["vlan"])
+
+    def test_huge_digit_runs_are_no_number(self):
+        # int() refuses more than 4300 digits from text: read as unknown, not "unexpected ValueError".
+        huge = "1" * 5000
+        self.assertIsNone(s.normalize_official_network({"vlanId": huge})["vlan"])
+        self.assertEqual(s.normalize_official_network({"vlanId": " 10 "})["vlan"], 10)
+        self.assertIsNone(s.normalize_official_network({"vlanId": "\x1c10"})["vlan"])   # as OPNsense refuses it
+        mac = "aa:aa:aa:aa:aa:01"
+        leases = [{"hwaddr": mac, "address": "10.0.0.5", "expire": huge}]
+        p = s.plan_names_to_opnsense([{"mac": mac, "name": "Cam"}], leases, [], self.cfg)
+        self.assertEqual([x.payload["ip"] for x in p.actions], ["10.0.0.5"])
+        for text, want in ((huge, ()), (f"10.{huge}", ()), ("10.1.84-beta", (10, 1, 84))):
+            official = s.UniFiOfficial("http://127.0.0.1:9", "key")
+            with self.subTest(version=text[:12]), \
+                    mock.patch.object(official, "_call", return_value={"applicationVersion": text}):
+                self.assertEqual(official.version(), want)
+
     def test_lease_expiry_with_other_digits_is_no_number(self):
         # "²".isdigit() is True and int() refuses it: read as no end, not a crash.
         mac = "aa:aa:aa:aa:aa:01"
@@ -1489,6 +1509,145 @@ class EndToEnd(FakeServers):
         classic.logged_in = True
         classic.logout()                                    # nothing listens there: no error either
 
+    @staticmethod
+    def sessions(*effects):
+        """Sign-ins for main to sign out (the last first): each records its logout's timeout, then runs its effect."""
+        timeouts: list = []
+
+        class Session:
+            def __init__(self, effect):
+                self.effect = effect
+
+            def logout(self, timeout=10):
+                timeouts.append(timeout)
+                if self.effect:
+                    self.effect()
+        return [Session(e) for e in effects], timeouts
+
+    def test_sigterm_during_the_sign_out_is_reported(self):
+        # The sign-out after the run (up to 10 s a read) still has main's handler: a SIGTERM there is
+        # reported as one in the run, once, and the other sessions are still signed out.
+        guard = self.sigterm_guard()
+        for result, want_rc, want in ((0, 0, {"/hc": "ok"}),
+                                      (s.ApiError("boom"), 143,
+                                       {p: "boom; then stopped by SIGTERM (time limit or stop)"
+                                        for p in ("/hc/fail", "/homelab-topic")}),
+                                      (ValueError("mac\x1b"), 143,
+                                       {p: "unexpected ValueError: mac?; then stopped by SIGTERM (time limit or stop)"
+                                        for p in ("/hc/fail", "/homelab-topic")})):
+            with self.subTest(result=result):
+                FakeAlerts.got = []
+                sessions, timeouts = self.sessions(None, lambda: signal.raise_signal(signal.SIGTERM))
+
+                def run(*a, result=result, sessions=sessions, **k):
+                    s.SESSIONS.extend(sessions)
+                    if isinstance(result, Exception):
+                        raise result
+                    return result
+                with mock.patch.object(s, "run", run):
+                    rc, out, err = self.run_main(self.with_alerts())
+                self.assertEqual(rc, want_rc, out + err)
+                self.assertEqual(len(timeouts), 2)
+                self.assertEqual({p: b for p, _, b in FakeAlerts.got}, want)
+                self.assertEqual(len(FakeAlerts.got), len(want))
+                self.assertIs(signal.getsignal(signal.SIGTERM), guard)
+                if not isinstance(result, s.ApiError):
+                    self.assertNotIn("\x1b", err)                       # stderr filtered as elsewhere
+        # A SIGTERM before the run's error is even noted (the finally's first step): reported all the
+        # same, and the sign-in still signed out.
+        FakeAlerts.got = []
+        sessions, timeouts = self.sessions(None)
+
+        class Sys:
+            first = True
+
+            def __getattr__(self, name):
+                return getattr(sys, name)
+
+            def exc_info(self):
+                if Sys.first:
+                    Sys.first = False
+                    raise s.Terminated()
+                return sys.exc_info()
+
+        def failing(*a, **k):
+            s.SESSIONS.extend(sessions)
+            raise s.ApiError("boom")
+        with mock.patch.object(s, "run", failing), mock.patch.object(s, "sys", Sys()):
+            rc, out, err = self.run_main(self.with_alerts())
+        self.assertEqual(rc, 143, out + err)
+        self.assertIn("error: boom; then stopped by SIGTERM (time limit or stop)\n", err)   # from its context
+        self.assertEqual({p: b for p, _, b in FakeAlerts.got},
+                         {p: "boom; then stopped by SIGTERM (time limit or stop)" for p in ("/hc/fail", "/homelab-topic")})
+        self.assertIs(signal.getsignal(signal.SIGTERM), guard)
+        self.assertEqual(timeouts, [10])
+        # The same SIGTERM while a Ctrl-C unwinds: the sign-out keeps the short wait of a Ctrl-C.
+        Sys.first = True
+        sessions, timeouts = self.sessions(None)
+
+        def ctrl_c(*a, **k):
+            s.SESSIONS.extend(sessions)
+            raise KeyboardInterrupt
+        with mock.patch.object(s, "run", ctrl_c), mock.patch.object(s, "sys", Sys()):
+            rc, out, err = self.run_main(self.with_alerts())
+        self.assertEqual(rc, 143, out + err)
+        self.assertEqual(timeouts, [2])
+        self.assertIn("error: stopped by SIGTERM (time limit or stop)\n", err)     # a Ctrl-C is no error to say
+
+        # A Ctrl-C in the sign-out after an ok run: the sessions left get a Ctrl-C's short sign-out, and
+        # the Ctrl-C ends it: no alert, the handler given back.
+        def ctrl_c_in_logout():
+            raise KeyboardInterrupt
+        FakeAlerts.got = []
+        sessions, timeouts = self.sessions(None, ctrl_c_in_logout, None)
+
+        def ok(*a, **k):
+            s.SESSIONS.extend(sessions)
+            return 0
+        with mock.patch.object(s, "run", ok), self.assertRaises(KeyboardInterrupt):
+            self.run_main(self.with_alerts())
+        self.assertEqual(timeouts, [10, 10, 2])
+        self.assertEqual(FakeAlerts.got, [])
+        self.assertIs(signal.getsignal(signal.SIGTERM), guard)
+        # A SIGTERM while the run itself unwinds a Ctrl-C: the first sign-out is a Ctrl-C's too.
+        sessions, timeouts = self.sessions(None)
+
+        def term_on_ctrl_c(*a, **k):
+            s.SESSIONS.extend(sessions)
+            try:
+                raise KeyboardInterrupt
+            except KeyboardInterrupt:
+                raise s.Terminated()                    # its __context__: the Ctrl-C
+        with mock.patch.object(s, "run", term_on_ctrl_c):
+            rc, out, err = self.run_main(self.with_alerts())
+        self.assertEqual(rc, 143, out + err)
+        self.assertEqual(timeouts, [2])
+
+    def test_sign_out_after_ctrl_c_is_short_and_a_second_one_ends_it(self):
+        # After Ctrl-C each sign-out waits 2 s a step; a second Ctrl-C there stops signing out without a
+        # traceback of its own: --setup still ends with 130, a run and --check with the first Ctrl-C.
+        def second_ctrl_c():
+            raise KeyboardInterrupt("second")
+        for mode in ("setup", "check", "run"):
+            with self.subTest(mode=mode):
+                sessions, timeouts = self.sessions(None, second_ctrl_c, None)
+
+                def stopped(*a, mode=mode, sessions=sessions, **k):
+                    s.SESSIONS.extend(sessions)
+                    if mode == "setup":
+                        return 130                  # setup caught the Ctrl-C: "Setup stopped; nothing written."
+                    raise KeyboardInterrupt("first")
+                args = {"setup": ["--setup"], "check": ["--check"], "run": []}[mode]
+                with mock.patch.object(s, mode, stopped):
+                    if mode == "setup":
+                        self.assertEqual(self.run_main(self.cfg, *args)[0], 130)
+                    else:
+                        with self.assertRaises(KeyboardInterrupt) as ctx:
+                            self.run_main(self.cfg, *args)
+                        self.assertEqual(str(ctx.exception), "first")
+                self.assertEqual(timeouts, [2, 2])
+                self.assertEqual(s.SESSIONS, [])
+
     def test_missing_credentials(self):
         self.cfg["unifi"] = {"url": self.u_url}
         with self.assertRaises(s.ConfigError):
@@ -2359,6 +2518,7 @@ class RunAs(FakeServers):
                 return real(*a, **k) if real else None
             return call
         user = mock.Mock(pw_uid=65534, pw_gid=65533)
+        self.addCleanup(setattr, s, "RAN_AS", None)
         with mock.patch.object(s, "load_env_file", logged("env file", s.load_env_file)), \
                 mock.patch.object(s, "load_config", logged("config", s.load_config)), \
                 mock.patch.object(s.Http, "request", logged("request", s.Http.request)), \
@@ -2377,12 +2537,40 @@ class RunAs(FakeServers):
                 self.assertEqual(events[:6], ["env file", "config", "setgroups []", "setgid 65533", "setuid 65534",
                                               "request"])
                 getpwnam.assert_called_once_with("nobody")
+                self.assertEqual(s.RAN_AS, "nobody")
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads any file")
+    def test_ca_file_error_names_the_reader_after_a_drop(self):
+        # Root, who runs the installer or the Check line, may read a CA file that nobody can't.
+        closed = os.path.join(self.enterContext(tempfile.TemporaryDirectory()), "ca.pem")
+        with open(closed, "w") as f:
+            f.write("x\n")
+        os.chmod(closed, 0)
+        for ran_as, end in ((None, "Permission denied"), ("nobody", "Permission denied (read as nobody)")):
+            with self.subTest(ran_as=ran_as), mock.patch.object(s, "RAN_AS", ran_as), \
+                    self.assertRaises(s.ConfigError) as ctx:
+                s.Http("https://127.0.0.1:9", closed)
+            self.assertEqual(str(ctx.exception), f"verify_tls: cannot read CA file {closed}: {end}")
+
+    def test_ca_file_missing_or_not_pem_names_no_reader(self):
+        # A missing file is missing for root too: no reader named.
+        with mock.patch.object(s, "RAN_AS", "nobody"), self.assertRaises(s.ConfigError) as ctx:
+            s.Http("https://127.0.0.1:9", "/nonexistent/ca.pem")
+        self.assertEqual(str(ctx.exception), "verify_tls: cannot read CA file /nonexistent/ca.pem: No such file or directory")
+        # Read, but not a CA file: who read it doesn't matter.
+        bad = os.path.join(self.enterContext(tempfile.TemporaryDirectory()), "ca.pem")
+        with open(bad, "w") as f:
+            f.write("not a certificate\n")
+        with mock.patch.object(s, "RAN_AS", "nobody"), self.assertRaises(s.ConfigError) as ctx:
+            s.Http("https://127.0.0.1:9", bad)
+        self.assertNotIn("read as", str(ctx.exception))
 
     def test_not_root_has_nothing_to_drop(self):
         rc, out, err, events, getpwnam = self.run_as("--run-as", "nobody", euid=1000)
         self.assertEqual(rc, 0, out + err)
         self.assertEqual(events[:3], ["env file", "config", "request"])
         getpwnam.assert_not_called()
+        self.assertIsNone(s.RAN_AS)
 
     def test_no_such_user_or_no_drop_stops_before_any_request(self):
         rc, out, err, events, _ = self.run_as("--run-as", "nobody",
@@ -3152,10 +3340,12 @@ class Robustness(FakeServers):
                 self.assertEqual([p for p, _, _ in FakeAlerts.got], ["/hc/fail"])
                 FakeAlerts.got = []
                 err = io.StringIO()
-                with redirect_stderr(err):                       # a run that went well: no ntfy, nothing to say
+                with redirect_stderr(err):                       # a run that went well: no ntfy, says it can't
                     s.send_alerts({"alerts": {"ntfy_url": self.a_url + "/t", "healthchecks_url": self.a_url + "/hc",
                                               "ntfy_token": f"env:{var}"}}, True, "x")
-                self.assertEqual(err.getvalue(), "")
+                self.assertTrue(err.getvalue().startswith("warning: ntfy alerts can't be sent: "), err.getvalue())
+                self.assertIn(var, err.getvalue())
+                self.assertNotIn("SECRETVAL", err.getvalue())
                 self.assertEqual([p for p, _, _ in FakeAlerts.got], ["/hc"])
 
     def test_ntfy_token_must_be_text(self):
@@ -3197,13 +3387,21 @@ class Robustness(FakeServers):
             with self.subTest(args=args):
                 rc, out, err = self.run_main(dict(self.cfg, alerts={"ntfy_url": url}), *args)
                 self.assertEqual(rc, 1, out + err)
-                self.assertIn("error: config: alerts.ntfy_url isn't valid", err)
+                self.assertIn("error: config: alerts.ntfy_url must be ASCII (percent-encode it)", err)
                 self.assertNotIn("SECRET", out + err)
         err = io.StringIO()
         with redirect_stderr(err):
             s._post(url, "t", {})
-        self.assertEqual(err.getvalue(), "warning: alert not sent: its address isn't valid\n")
+        self.assertEqual(err.getvalue(), "warning: alert not sent: its address must be ASCII (percent-encode it)\n")
         self.assertEqual(FakeAlerts.got, [])
+
+    def test_non_ascii_alert_fragment_is_not_sent_so_not_refused(self):
+        # urllib drops what follows the last #; what is before it is sent.
+        s.check_config(dict(self.cfg, alerts={"ntfy_url": self.a_url + "/t#caf\u00e9"}))
+        with redirect_stderr(io.StringIO()):
+            s.send_alerts({"alerts": {"ntfy_url": self.a_url + "/t#caf\u00e9"}}, False, "x")
+        self.assertEqual([p for p, _, _ in FakeAlerts.got], ["/t"])
+        self.assertEqual(s.alert_url_problem(self.a_url + "/t#caf\u00e9#x"), "must be ASCII (percent-encode it)")
 
     def test_alert_address_that_cant_be_parsed_is_not_sent(self):
         # Python would still look up its host part, a secret, in DNS.
@@ -3362,9 +3560,49 @@ class Robustness(FakeServers):
     def test_short_secret_is_hidden_where_it_stands_alone(self):
         # Under 8 characters only as a whole token: no letter or digit right before or after.
         s.sent_secret("pw1", "a\\b", "LONGSECRET-1234")
-        text = str(s.ApiError('refused pw1 for "pw1", pw1x, xpw1, 1pw1, _pw1_; LONGSECRET-1234x'))
+        text = s.server_text('refused pw1 for "pw1", pw1x, xpw1, 1pw1, _pw1_; LONGSECRET-1234x')
         self.assertEqual(text, 'refused *** for "***", pw1x, xpw1, 1pw1, _***_; ***x')
-        self.assertEqual(str(s.ApiError(json.dumps({"message": "a\\b"}))), '{"message": "***"}')
+        self.assertEqual(s.server_text({"message": "a\\b"}), '{"message": "***"}')
+
+    def test_short_secret_is_hidden_only_in_the_servers_text(self):
+        # A short password that is a common word: our own words and the address keep it, the answer
+        # hides it; 8 characters or more are hidden anywhere.
+        url = self.odd_server(400, raw=json.dumps({"msg": "login refused"}).encode())
+        with self.assertRaises(s.LoginError) as ctx:
+            s.UniFiClassic(url, username="admin", password="login", unifi_os=True).login()
+        self.assertEqual(str(ctx.exception), 'UniFi login failed: HTTP 400: {"msg": "*** refused"}')
+        with self.assertRaises(s.ApiError) as ctx:
+            s.UniFiClassic("http://127.0.0.1:9/login", username="admin", password="login", unifi_os=True).login()
+        self.assertTrue(str(ctx.exception).startswith("POST http://127.0.0.1:9/login/api/auth/login: cannot connect"),
+                        str(ctx.exception))
+        s.sent_secret("LONGSECRET-1234")
+        self.assertEqual(str(s.ApiError("login LONGSECRET-1234")), "login ***")
+
+    def test_short_secret_in_names_is_hidden_not_in_our_own_words(self):
+        # Names the servers sent, quoted outside server_text, are the server's text too; a summary of
+        # our own words (with a name in it) is left as it is.
+        s.sent_secret("pw1")
+        s.sent_secret("and")                    # a short password that is one of our own words
+        with self.assertRaises(s.ApiError) as ctx:
+            s._ref(s.Action("names", "update", "UniFi: name and x"))
+        self.assertEqual(str(ctx.exception), "UniFi: name and x: the server gave this object no id; not changed")
+        official = s.UniFiOfficial("http://127.0.0.1:9", "key", site="nope")
+        with mock.patch.object(official, "_paged", return_value=[{"id": "1", "name": "pw1", "internalReference": "r"}]), \
+                self.assertRaises(s.ApiError) as ctx:
+            official.site()
+        self.assertEqual(str(ctx.exception), "UniFi official API: no site 'nope'; found: *** (r)")
+        a, b = "aa:aa:aa:aa:aa:01", "aa:aa:aa:aa:aa:02"
+        hosts = [{"uuid": f"u{i}", "host": n, "domain": "home.arpa", "ip": ip, "hwaddr": m, "descr": s.HOST_MARK + m}
+                 for i, (m, n, ip) in enumerate(((a, "pw1", "10.0.0.1"), (b, "b", "10.0.0.2")))]
+        clients = [{"mac": a, "name": "pw1", "use_fixedip": True, "fixed_ip": "10.0.0.2"},
+                   {"mac": b, "name": "b", "use_fixedip": True, "fixed_ip": "10.0.0.1"}]
+        with self.assertRaises(s.ApiError) as ctx:
+            s.plan_names_to_opnsense(clients, [], hosts, {"domain": "home.arpa", "reserve_ip": True})
+        self.assertTrue(str(ctx.exception).startswith(f"OPNsense: *** ({a}) and b ({b}) want"), str(ctx.exception))
+        # A secret is hidden before the 200-character cut, so no start of it is left.
+        s.sent_secret("S" * 20)
+        cut = s.site_names([{"name": "x" * 190 + "S" * 20, "internalReference": "r"}])
+        self.assertNotIn("SSS", cut)
 
     def test_secret_is_hidden_once_sent(self):
         # An unused password (here a common word) or key hides nothing; once sent, it is hidden.
@@ -3378,7 +3616,8 @@ class Robustness(FakeServers):
             classic.known_clients()                         # the key, then the password, sent
         with self.assertRaises(s.ApiError):
             opn.leases()                                    # refused: not the fake's k:s
-        self.assertEqual(str(s.ApiError(text)), "*** *** *** ***")
+        self.assertEqual(str(s.ApiError(text)), "refused *** *** ***")      # a short one: in our own words, kept
+        self.assertEqual(s.server_text(text), "*** *** *** ***")
 
     def test_cut_answer_is_cannot_connect(self):
         # A proxy or a restarting server drops the connection inside the answer.
@@ -3494,14 +3733,18 @@ class Robustness(FakeServers):
         with self.assertRaises(s.ApiError) as ctx:
             s.UniFiClassic(url, site="default", api_key="key").known_clients()
         self.assertIn("UniFi GET rest/user: unexpected answer", str(ctx.exception))
-        url = self.odd_server(200, raw=json.dumps({"meta": {"rc": "ok"}, "data": [{"name": None, "vlan": "\u00b2",
-                                                                                  "vlan_enabled": True}]}).encode())
-        self.assertEqual([(n["name"], n["vlan"]) for n in s.UniFiClassic(url, api_key="key").networks()], [("", None)])
+        nets = [{"name": None, "vlan": "\u00b2", "vlan_enabled": True}, {"name": "a", "vlan": " 10\x1c", "vlan_enabled": True},
+                {"name": "b", "vlan": "1" * 5000, "vlan_enabled": True},  # '²', a control character, 5000 digits: no VLAN
+                {"name": "c", "vlan": " 10 ", "vlan_enabled": True}]
+        url = self.odd_server(200, raw=json.dumps({"meta": {"rc": "ok"}, "data": nets}).encode())
+        self.assertEqual([(n["name"], n["vlan"]) for n in s.UniFiClassic(url, api_key="key").networks()],
+                         [("", None), ("a", None), ("b", None), ("c", 10)])
 
         opn = s.OPNsense("http://127.0.0.1:9", "k", "s")
         reads_opn = {"vlans": opn.vlans, "hosts": opn.hosts, "leases": opn.leases, "aliases": opn.aliases}
         for read, row in (("vlans", "x"), ("vlans", {"tag": "abc"}), ("vlans", {"tag": "10.5"}), ("vlans", {"tag": " "}),
                           ("vlans", {"tag": ["10"]}), ("vlans", {"tag": "10", "descr": 5}),
+                          ("vlans", {"tag": "\x1c10"}), ("vlans", {"tag": "1" * 5000}),     # int() refuses them
                           ("hosts", {"descr": 5}), ("hosts", {"host": 5}), ("leases", {"address": 5}),
                           ("aliases", {"description": s.ALIAS_MARK, "content": "x"}), ("aliases", {"name": None})):
             with self.subTest(read=read, row=row), mock.patch.object(opn, "_call", return_value={"rows": [row]}):
@@ -3540,10 +3783,11 @@ class Robustness(FakeServers):
         self.assertEqual(o.aliases()[0]["content"], "aa:aa:aa:aa:aa:01\naa:aa:aa:aa:aa:02")
         o.del_host("nope")                                       # "not found" is done too
         self.assertEqual(len(FakeOPNsense.state["hosts"]), 3)
-        o.set_host("new-h", {"host": "x", "ip": "10.0.0.9"})
-        o.set_alias("new-a", {"name": "unifi_x", "content": ""})
-        self.assertIn({"uuid": "new-h", "host": "x", "ip": "10.0.0.9"}, FakeOPNsense.state["hosts"])
-        self.assertIn({"uuid": "new-a", "name": "unifi_x", "content": ""}, FakeOPNsense.state["aliases"])
+        new_h, new_a = "0b6c9a0e-3f1d-4c2a-9e57-1d2b3c4d5e6f", "7f3e2d1c-0b9a-4876-a543-210fedcba987"
+        o.set_host(new_h, {"host": "x", "ip": "10.0.0.9"})
+        o.set_alias(new_a, {"name": "unifi_x", "content": ""})
+        self.assertIn({"uuid": new_h, "host": "x", "ip": "10.0.0.9"}, FakeOPNsense.state["hosts"])
+        self.assertIn({"uuid": new_a, "name": "unifi_x", "content": ""}, FakeOPNsense.state["aliases"])
         auth = "Basic " + base64.b64encode(b"k:s").decode()
         conn = http.client.HTTPConnection(urlsplit(self.cfg["opnsense"]["url"]).netloc, timeout=10)
         self.addCleanup(conn.close)

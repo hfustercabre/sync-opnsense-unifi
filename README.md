@@ -94,7 +94,8 @@ In `[alerts]`: `ntfy_url` gets a message when a run fails or stops; `healthcheck
 ping after every run (`…/fail` when it failed), so a run that stops happening is noticed too.
 Its text says how the run ended: `ok`, `ok: dry run, 3 change(s) not made`, with `(forced)` when
 `--force` let it past a limit.
-Write an international host name in its `xn--…` form.
+Write an international host name in its `xn--…` form; percent-encode any other non-ASCII
+character in the address.
 
 ## Where to run it
 
