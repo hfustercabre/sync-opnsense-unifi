@@ -267,7 +267,7 @@ class PlanNamesToUnifi(unittest.TestCase):
     def test_update_create_skip(self):
         hosts = [
             {"uuid": "1", "host": "hacab", "ip": "10.20.20.10", "hwaddr": "AA:AA:AA:AA:AA:01", "descr": ""},
-            {"uuid": "2", "host": "kvmcab", "ip": "10.20.1.24", "hwaddr": "aa:aa:aa:aa:aa:02", "descr": ""},
+            {"uuid": "2", "host": "office-ap", "ip": "10.20.1.24", "hwaddr": "aa:aa:aa:aa:aa:02", "descr": ""},
             {"uuid": "3", "host": "router", "ip": "10.20.1.1", "hwaddr": "", "descr": "DNS only"},
             {"uuid": "4", "host": "secret", "ip": "10.20.10.9", "hwaddr": "aa:aa:aa:aa:aa:04",
              "descr": "keep out #nounifi"},
@@ -282,7 +282,7 @@ class PlanNamesToUnifi(unittest.TestCase):
         got = {(a.op, a.ref, json.dumps(a.payload, sort_keys=True)) for a in p.actions}
         self.assertEqual(got, {
             ("update", "c1", json.dumps({"name": "hacab"})),
-            ("create", None, json.dumps({"mac": "aa:aa:aa:aa:aa:02", "name": "kvmcab",
+            ("create", None, json.dumps({"mac": "aa:aa:aa:aa:aa:02", "name": "office-ap",
                                          "usergroup_id": "g-def"}, sort_keys=True)),
         })
 
@@ -1145,7 +1145,7 @@ class FakeServers(unittest.TestCase):
             "hosts": [{"uuid": "manual", "host": "router", "ip": "10.20.1.1", "hwaddr": "", "descr": "by hand"},
                       {"uuid": "h1", "host": "camcab", "ip": "10.20.30.20", "hwaddr": "aa:aa:aa:aa:aa:01",
                        "descr": ""},
-                      {"uuid": "h2", "host": "kvmcab", "ip": "10.20.1.24", "hwaddr": "aa:aa:aa:aa:aa:02",
+                      {"uuid": "h2", "host": "office-ap", "ip": "10.20.1.24", "hwaddr": "aa:aa:aa:aa:aa:02",
                        "descr": ""}],
             "aliases": [],
         }
@@ -1226,7 +1226,7 @@ class EndToEnd(FakeServers):
         self.assertEqual(len(FakeUniFi.state["nets"]), 2)                  # classic networks untouched
         users = self.users()
         self.assertEqual(users["aa:aa:aa:aa:aa:01"]["name"], "camcab")
-        self.assertEqual(users["aa:aa:aa:aa:aa:02"]["name"], "kvmcab")    # created
+        self.assertEqual(users["aa:aa:aa:aa:aa:02"]["name"], "office-ap")    # created
         self.assertEqual(users["aa:aa:aa:aa:aa:02"]["usergroup_id"], "g1")
         self.assertEqual(users["aa:aa:aa:aa:aa:09"]["name"], "Named by hand")
         self.assertEqual(FakeOPNsense.state["aliases"], [])               # aliases off by default
@@ -1315,7 +1315,7 @@ class EndToEnd(FakeServers):
         self.assertEqual(nets["Cameras"]["purpose"], "vlan-only")         # classic networks used
         self.assertEqual(nets["Cameras"]["vlan"], 30)
         self.assertIn("IoT", nets)
-        self.assertEqual(self.users()["aa:aa:aa:aa:aa:02"]["name"], "kvmcab")
+        self.assertEqual(self.users()["aa:aa:aa:aa:aa:02"]["name"], "office-ap")
         self.assertEqual(FakeUniFi.official_calls, [])
         self.assertGreater(FakeUniFi.csrf_n, 1)                            # each write got a new token
 
@@ -1346,7 +1346,7 @@ class EndToEnd(FakeServers):
             self.assertIsNone(s.jwt_csrf(value), value)
 
     def test_unifi_devices_are_not_added_as_clients(self):
-        # kvmcab (aa:..:02) is a reservation UniFi has no client for: an access point here.
+        # office-ap (aa:..:02) is a reservation UniFi has no client for: an access point here.
         FakeUniFi.state["devices"] = [{"_id": "d2", "mac": "AA:AA:AA:AA:AA:02", "name": "AP"}]
         for unifi in ({"url": self.u_url, "api_key": "key"}, {"url": self.u_url, "username": "u", "password": "p"}):
             with self.subTest(unifi=unifi):
@@ -1354,7 +1354,7 @@ class EndToEnd(FakeServers):
                 FakeUniFi.official_calls, FakeUniFi.classic_calls = [], []
                 rc, out = self.run_sync(jobs=["names"])
                 self.assertEqual(rc, 0, out)
-                self.assertIn("kvmcab (aa:aa:aa:aa:aa:02): a UniFi device, not a client; skipped", out)
+                self.assertIn("office-ap (aa:aa:aa:aa:aa:02): a UniFi device, not a client; skipped", out)
                 self.assertNotIn("aa:aa:aa:aa:aa:02", self.users())
                 read = (("GET", f"sites/{FakeUniFi.SITE}/devices") in FakeUniFi.official_calls
                         if "api_key" in unifi else ("GET", "/api/s/default/stat/device-basic") in FakeUniFi.classic_calls)

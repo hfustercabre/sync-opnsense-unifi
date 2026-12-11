@@ -615,7 +615,7 @@ class InstallTest(unittest.TestCase):
         d = self.tmp / "d"
         r = self.run_install("docker", "--dir", str(d), env={"STUB_NO_COMPOSE": "1"})
         self.assertEqual(r.returncode, 1)
-        self.assertIn("Compose Manager Plus", r.stderr)
+        self.assertIn("Needs Docker Compose: install it.", r.stderr)
         self.assertFalse(d.exists())
 
     def plant_link(self, d: Path, mode: int) -> Path:

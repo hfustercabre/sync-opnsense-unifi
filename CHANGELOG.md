@@ -5,6 +5,11 @@ versions: [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- The README, the example config and the installer's Docker Compose error no longer name a
+  particular host system.
+
 ## [0.1.3] - 2026-12-11
 
 ### Updating
