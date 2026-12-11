@@ -1,5 +1,6 @@
 # unifi-opnsense-sync in Docker: the official Python image as it is, no image to build.
-# The container runs the sync, waits SYNC_INTERVAL seconds (default 600), and repeats.
+# The container runs the sync, waits SYNC_INTERVAL seconds (default 600), and repeats;
+# another value is an error and no run starts (Docker restarts the container, logging it each time).
 # Install: see "Where to run it > Install" in README.md.
 services:
   unifi-opnsense-sync:
@@ -13,11 +14,12 @@ services:
       - ./config.toml:/app/config.toml:ro
       # - ./ca.pem:/app/ca.pem:ro          # uncomment when ca.pem is here (install.sh does it)
     # $$ keeps the variables for the container's shell instead of Compose. A stop
-    # (TERM) reaches a run in progress, which finishes its reloads first.
+    # (TERM) reaches a run in progress, which finishes its reloads first. A run is
+    # stopped after 5 minutes (then 90 s to finish), as on LXC and OPNsense.
     command:
       - sh
       - -c
-      - trap 'kill -TERM $$! 2>/dev/null; wait $$!; exit 143' TERM; while :; do python /app/unifi_opnsense_sync.py -c /app/config.toml $$SYNC_ARGS & wait $$!; sleep $${SYNC_INTERVAL:-600} & wait $$!; done
+      - i=$${SYNC_INTERVAL:-600}; case $$i in *[!0-9]*) i=;; esac; case $$i in *[1-9]*) ;; *) echo 'SYNC_INTERVAL must be a number of seconds' >&2; exit 1;; esac; trap 'kill -TERM $$! 2>/dev/null; wait $$!; exit 143' TERM; while :; do timeout -k 90 300 python /app/unifi_opnsense_sync.py -c /app/config.toml $$SYNC_ARGS & wait $$!; sleep $$i & wait $$!; done
     stop_grace_period: 90s
     user: "65534:65534"
     read_only: true

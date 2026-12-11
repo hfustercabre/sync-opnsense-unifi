@@ -1,6 +1,10 @@
-# Real settings and secrets stay out of git
+# Real settings and secrets stay out of git, with the setup's backups and unfinished files
 config.toml
+config.toml.bak*
+config.toml.new*
 *.env
+*.env.bak*
+*.env.new*
 .env
 __pycache__/
 *.pyc

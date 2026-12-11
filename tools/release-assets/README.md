@@ -8,7 +8,7 @@ runs no `gh` itself. Given a tag, it refuses unless the tree is clean,
 `v`; without one, it packs the working tree (for tests).
 
 ```sh
-sh tools/release-assets/make.sh /tmp/assets v0.1.0
+sh tools/release-assets/make.sh /tmp/assets vX.Y.Z
 ```
 
 Technologies: sh, github.

@@ -4,8 +4,9 @@
 #   curl -fsSLO https://github.com/hfustercabre/sync-opnsense-unifi/releases/latest/download/install.sh
 #   sh install.sh lxc            (or docker, opnsense; -h for the options)
 # Every file comes from one release and is checked against its SHA256SUMS
-# before anything is installed. Run it again to update: config.toml and
-# sync.env are kept. POSIX sh (dash, FreeBSD sh, bash).
+# before anything is installed. To update, download it again and run it:
+# config.toml and sync.env are kept (docker: an edited compose.yaml as
+# compose.yaml.bak). POSIX sh (dash, FreeBSD sh, bash).
 # Tests: UNIFISYNC_BASE_URL (another server), UNIFISYNC_ROOT (a fake /).
 set -eu
 
@@ -13,13 +14,19 @@ REPO_URL=https://github.com/hfustercabre/sync-opnsense-unifi
 NAME=unifi-opnsense-sync
 SCRIPT=unifi_opnsense_sync.py
 IMAGE=python:3.15-slim
-# Python: opens the config (argv[1]) and each CA file it names (verify_tls), under
-# the root argv[2] ("" but in tests). Exit 3: a CA path the sandboxed service can't
-# see (relative, or in a folder ProtectHome or PrivateTmp hides; as written or after
-# its symlinks).
+# Python: opens the config (argv[1]) and each CA file the script (in folder argv[3])
+# reads for it (its ca_file), under the root argv[2] ("" but in tests). Exit 3: a CA
+# path the sandboxed service can't see (relative, or in a folder ProtectHome or
+# PrivateTmp hides; as written or after its symlinks).
 READ_CHECK='import os, sys, tomllib
+sys.path.insert(0, sys.argv[3])
+try:
+    from unifi_opnsense_sync import ca_file
+except ImportError:                                  # a release before ca_file
+    def ca_file(url, v): return v if isinstance(v, str) else None
 c = tomllib.load(open(sys.argv[1], "rb"))
-cas = [v for v in (c.get(s, {}).get("verify_tls") for s in ("opnsense", "unifi")) if isinstance(v, str)]
+cas = [f for f in (ca_file(str(c.get(s, {}).get("url", "")), c.get(s, {}).get("verify_tls"))
+                   for s in ("opnsense", "unifi")) if f]
 root = os.path.realpath(sys.argv[2] or "/")
 hidden = ("/home/", "/root/", "/tmp/", "/var/tmp/", "/run/user/")
 for v in cas:
@@ -87,8 +94,11 @@ py_ok() {
 }
 
 pick_tools() {
+    WGET_FOLLOWS=
     if command -v curl >/dev/null 2>&1; then DL=curl
     elif command -v wget >/dev/null 2>&1; then DL=wget
+        # BusyBox wget has no --max-redirect: it follows the redirect.
+        if ! wget --help 2>&1 | grep -q -e --max-redirect; then WGET_FOLLOWS=1; fi
     elif command -v fetch >/dev/null 2>&1; then DL=fetch
     else die "Needs curl, wget or fetch."
     fi
@@ -111,14 +121,18 @@ download() {
     esac
 }
 
-# Prints the response headers of URL, redirects not followed (curl, wget).
+# Prints the response headers of URL, redirects not followed (curl, wget);
+# BusyBox wget follows them and prints each answer's headers.
 # fetch -A prints no redirect, so fetch follows it: -v prints "302 redirect
 # to URL" (FreeBSD lib/libfetch/http.c, http_request_body: hdr_location).
 headers() {
     # shellcheck disable=SC2086 # CURL_OPTS: zero or two words
     case $DL in
         curl) curl -sS $CURL_OPTS --connect-timeout 15 --max-time 120 -o /dev/null -D - "$1" ;;
-        wget) wget -S -T 30 -t 2 --max-redirect=0 -O /dev/null "$1" 2>&1 ;;
+        wget)
+            if [ -n "$WGET_FOLLOWS" ]; then wget -S -T 30 -O /dev/null "$1" 2>&1
+            else wget -S -T 30 -t 2 --max-redirect=0 -O /dev/null "$1" 2>&1
+            fi ;;
         fetch) fetch -v -T 30 -o /dev/null "$1" 2>&1 ;;
     esac
 }
@@ -138,9 +152,15 @@ resolve_tag() {
     rt_rc=0
     rt_out=$(headers "$rt_url") || rt_rc=$?
     rt_out=$(printf '%s\n' "$rt_out" | tr -d '\r')
+    rt_codes=$(printf '%s\n' "$rt_out" | sed -n 's#^ *HTTP/[0-9.]* \([0-9][0-9][0-9]\).*#\1#p')
     # curl and wget: the last status line (after a proxy's) must be a redirect.
-    rt_code=$(printf '%s\n' "$rt_out" \
-        | sed -n 's#^ *HTTP/[0-9.]* \([0-9][0-9][0-9]\).*#\1#p' | tail -n 1)
+    rt_code=$(printf '%s\n' "$rt_codes" | tail -n 1)
+    # BusyBox wget, which followed it: the first redirect's status and Location line.
+    if [ -n "$WGET_FOLLOWS" ]; then
+        rt_first=$(printf '%s\n' "$rt_codes" | grep '^3' | head -n 1)
+        rt_code=${rt_first:-$rt_code}
+        rt_out=$(printf '%s\n' "$rt_out" | grep -i '^ *location:' | head -n 1)
+    fi
     case $rt_code in
         '' | 3??) ;;
         *) die "Download failed: $rt_url (HTTP $rt_code)" ;;
@@ -204,7 +224,8 @@ setup() {
         # Ctrl-C stops the setup, not the installer (a handler, unlike '', is not inherited).
         trap : INT
         SETUP_RC=0
-        "$@" || SETUP_RC=$?
+        # UNIFISYNC_INSTALLER: the setup leaves its "Next" lines to the installer.
+        UNIFISYNC_INSTALLER=1 "$@" || SETUP_RC=$?
         trap 'exit 130' INT
         if [ "$SETUP_RC" != 0 ]; then say "Setup ended with exit $SETUP_RC."; fi
     fi
@@ -246,9 +267,10 @@ next_steps() {
     fi
 }
 
-# compose_running COMPOSE_FILE: true when its container runs.
+# compose_running COMPOSE...: true when the container of the command COMPOSE
+# (docker compose and its -f options) runs.
 compose_running() {
-    [ -n "$(docker compose -f "$1" ps -q 2>/dev/null)" ]
+    [ -n "$("$@" ps -q 2>/dev/null)" ]
 }
 
 install_lxc() {
@@ -263,6 +285,8 @@ install_lxc() {
     ENVF=$ETC/sync.env
 
     get_release "$SCRIPT" "$NAME.service" "$NAME.timer"
+    # su without "-" keeps the caller's PATH, which may lack useradd and runuser.
+    PATH=$PATH:/usr/sbin:/sbin
     if ! id unifisync >/dev/null 2>&1; then
         run useradd --system --no-create-home --shell /usr/sbin/nologin unifisync
     fi
@@ -281,7 +305,7 @@ install_lxc() {
         READ_RC=0
         say "+ check unifisync can read the config"
         if [ "$DRY_RUN" = 0 ]; then
-            runuser -u unifisync -- "$PY" -I -c "$READ_CHECK" "$CONFIG" "$ROOT" || READ_RC=$?
+            runuser -u unifisync -- "$PY" -I -B -c "$READ_CHECK" "$CONFIG" "$ROOT" "$APP" || READ_RC=$?
         fi
         if [ "$READ_RC" = 0 ]; then
             run systemctl enable --now "$NAME.timer"
@@ -291,9 +315,12 @@ install_lxc() {
             if systemctl is-enabled --quiet "$NAME.timer" 2>/dev/null; then
                 say "Runs set up before fail until then."
             fi
+        elif [ "$READ_RC" = 126 ] || [ "$READ_RC" = 127 ]; then
+            READY=0 NO_READ=1
+            say "The read check could not run (exit $READ_RC): fix what is reported above, then: sh install.sh lxc"
         else
             READY=0 NO_READ=1
-            say "User unifisync can't read $CONFIG or a CA file it names: chmod 644 them, then: sh install.sh lxc"
+            say "User unifisync can't read $CONFIG or a CA file it names: chgrp unifisync and chmod 640 them, then: sh install.sh lxc"
         fi
     fi
 
@@ -340,27 +367,60 @@ install_docker() {
         warn "$DIR/ca.pem isn't a file: not mounted."
     fi
     put "$SCRIPT" "$DIR/$SCRIPT" 0644
+    # An update keeps an edited compose.yaml as compose.yaml.bak, or with the date when that one
+    # exists: no backup is ever replaced. compose.yaml.sha256 holds the hash of the file this
+    # installer wrote: a file that still has it is no edit (no stamp: any difference is).
+    # A file it can't read has no hash: kept too.
+    cur=
+    stamp=
+    if [ -f "$DIR/compose.yaml" ]; then cur=$(sha256_of "$DIR/compose.yaml" 2>/dev/null) || cur=; fi
+    if [ -f "$DIR/compose.yaml.sha256" ]; then stamp=$(head -n 1 "$DIR/compose.yaml.sha256") || stamp=; fi
+    if [ -f "$DIR/compose.yaml" ] && { [ -z "$cur" ] \
+            || { [ "$cur" != "$(sha256_of "$TMP/compose.yaml")" ] && [ "$cur" != "$stamp" ]; }; }; then
+        bak="$DIR/compose.yaml.bak"
+        if [ -e "$bak" ] || [ -L "$bak" ]; then
+            day=$(date +%Y-%m-%d)
+            bak="$DIR/compose.yaml.$day.bak"
+            n=1
+            while [ -e "$bak" ] || [ -L "$bak" ]; do
+                n=$((n + 1))
+                bak="$DIR/compose.yaml.$day-$n.bak"
+            done
+        fi
+        run mv -f "$DIR/compose.yaml" "$bak"
+    fi
     put compose.yaml "$DIR/compose.yaml" 0644
+    sha256_of "$TMP/compose.yaml" > "$TMP/compose.yaml.sha256"
+    put compose.yaml.sha256 "$DIR/compose.yaml.sha256" 0644
+    # The user's additions go in compose.override.yaml: read too, as docker compose does.
+    set -- docker compose -f "$DIR/compose.yaml"
+    if [ -f "$DIR/compose.override.yaml" ]; then set -- "$@" -f "$DIR/compose.override.yaml"; fi
     if [ "$CA_MOUNT" = 1 ]; then say "+ mount $DIR/ca.pem as /app/ca.pem"; fi
     if command -v python3 >/dev/null 2>&1 && py_ok python3; then
         setup python3 "$DIR/$SCRIPT" --setup -c "$CONFIG" --env-file "$ENVF"
+        # Its checks ran on the host: the container (its names, its routes) is checked too.
+        if [ "$SETUP_RC" = 0 ]; then SETUP_RC=; fi
     else
-        setup docker run --rm -it -v "$DIR:/work" -w /work -u "$(id -u):$(id -g)" \
+        setup docker run --rm -it -e UNIFISYNC_INSTALLER=1 -v "$DIR:/work" -w /work -u "$(id -u):$(id -g)" \
             "$IMAGE" python "$SCRIPT" --setup -c config.toml --env-file sync.env
     fi
+    # The image again on each install and update, so its Python's fixes reach the runs.
+    if [ -f "$CONFIG" ]; then
+        run "$@" pull || warn "docker compose pull failed: the image already here is used."
+    fi
     # Recreated, so the container sees the new files (bind mounts keep the old ones).
-    if ready docker compose -f "$DIR/compose.yaml" run --rm "$NAME" python "/app/$SCRIPT" \
-            --check -c /app/config.toml; then
-        run docker compose -f "$DIR/compose.yaml" up -d --force-recreate
+    if ready "$@" run --rm "$NAME" python "/app/$SCRIPT" --check -c /app/config.toml; then
+        run "$@" up -d --force-recreate
     fi
 
     say ""
     say "Next (in $(quoted "$DIR")):"
-    next_steps "docker --dir $(quoted "$DIR")" compose_running "$DIR/compose.yaml"
+    next_steps "docker --dir $(quoted "$DIR")" compose_running "$@"
     say "  Run one now:  docker compose restart"
     say "  Logs:         docker compose logs -f"
     say "  Check:        docker compose run --rm $NAME python /app/$SCRIPT --check -c /app/config.toml"
     say "  Apply:        SYNC_ARGS=--apply in sync.env, then docker compose up -d --force-recreate"
+    say "  Config edits: docker compose restart after changing config.toml"
 }
 
 install_opnsense() {
@@ -389,7 +449,8 @@ install_opnsense() {
         run chown 0:0 "$PLUGINS/unifisync.inc"
     fi
     run service configd restart
-    run configctl cron restart
+    # configd's rc script waits at most 5 s for its socket; -w: up to 15 s more.
+    run configctl -w 15 cron restart
 
     say ""
     say "Next:"
@@ -401,7 +462,7 @@ install_opnsense() {
 }
 
 main() {
-    MODE='' RELEASE='' DIR='' DRY_RUN=0 NO_SETUP=0 TMP='' SETUP_RC='' SETUP_CMD='' READY=0 NO_READ='' READ_RC=0
+    MODE='' RELEASE='' DIR='' WGET_FOLLOWS='' DRY_RUN=0 NO_SETUP=0 TMP='' SETUP_RC='' SETUP_CMD='' READY=0 NO_READ='' READ_RC=0
     while [ $# -gt 0 ]; do
         case $1 in
             lxc | docker | opnsense)

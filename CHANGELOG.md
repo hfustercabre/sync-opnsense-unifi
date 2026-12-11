@@ -5,6 +5,98 @@ versions: [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- Settings the script doesn't know, or of the wrong type, are refused (with a hint for a near
+  miss); a typo was ignored and the job ran with its default.
+- `--check` and `--setup` note each server whose certificate isn't checked; the README explains
+  TLS. Certificate errors that only Python 3.13+ raises get a hint.
+- The vlans job refuses UniFi Network below 10.0 (no networks in its API); VLANs up to 4009 on
+  Network 10.1.84 and later.
+- With an API key, `unifi.site` can be the site's name or id, and the root page isn't probed.
+- Aliases: a `#tag` with a character other than letters, digits and `_` is skipped with a note; it
+  was cut short, and `#iot-cam` joined `#iot`.
+- A plan that empties every managed alias stops (`--force` allows it); an alias that loses more
+  than half its devices counts as a delete.
+- A failed reload is tried again after 10 s; then the error says how to apply it in OPNsense.
+- After a SIGTERM (a time limit or a stop), the requests left get 60 s and the alerts 20 s more, so
+  the alert usually goes out before the kill 90 s later (a slow DNS lookup isn't limited).
+- A DHCP Guarding template that gives no address (VLAN 300 in `10.20.{vlan}.1`) leaves the guard
+  alone, with a note.
+- UniFi's own devices with a reservation are no longer added as clients.
+- Docker: the installer pulls the image on each install and update, keeps a changed
+  `compose.yaml` as `compose.yaml.bak` (with the date if that one exists; `compose.yaml.sha256`
+  tells an edit from an older release's file), and reads
+  `compose.override.yaml` too.
+- LXC: when the service user can't read the config, the installer advises `chgrp unifisync` and
+  `chmod 640` instead of `chmod 644`.
+- The README says how to remove the LXC and Docker setups and how to set `SYNC_INTERVAL`.
+- A dry run that found changes pings healthchecks with "ok: dry run, N change(s) not made".
+- No job switched on is an error, with an alert, and `--check` fails (naming a job `--only` asked
+  for that is off); the run said "Everything is in sync.". `--setup` asks again when every job is
+  answered no.
+- `--force` past a limit prints a warning and marks the ping "(forced)".
+- A mistyped option exits 64; 2 stays "stopped by a safety check".
+- `--setup` run by hand ends with the next steps; a missing config points to `--setup`.
+- `--check` fails when UniFi returns no clients and the names or aliases job is on, as the runs do.
+- `--setup` refuses one file for both the config and the env file, and lists no VLAN devices as
+  interfaces.
+- Official UniFi API calls wait up to 45 s (UniFi 11.1.58 notes stalls up to 40 s).
+- Without an API key, VLANs outside 2-4000 are skipped with a note too.
+- Two VLAN networks that swap names get one note to rename one by hand.
+- `--help` shows `--only JOBS`. The README and `config.example.toml` explain `unifi.unifi_os`,
+  how the aliases job knows its own aliases, and that the self-hosted Network Application ends
+  at 10.6.
+
+### Fixed
+
+- OPNsense: the installer waits for configd's socket before `configctl cron restart`.
+- LXC: the installer's read check reads `verify_tls` as the script does: `""` and a CA file for an
+  `http://` address no longer stop the timer from starting.
+- Log lines under systemd and on OPNsense keep their order: the plan was printed after the error.
+- `--check` fails when `opnsense.url` answers with something that isn't OPNsense, and says "key
+  accepted" only for HTTP 200 or 403.
+- A UniFi sign-in limit (HTTP 429) or a wrong address is no longer reported as a wrong password;
+  `--setup` doesn't retry into the limit.
+- The aliases job's `--check` names the one privilege it needs; `--setup` says why a value
+  starting with `~` is refused.
+- A config.toml that isn't UTF-8, or a NUL in sync.env, gives an error instead of a traceback.
+- `--setup` no longer saves a refused UniFi username and password once an API key is given, and
+  asks again on a digit like "²" instead of crashing.
+- A secret typed after `env:` is no longer shown in errors or sent in alerts; a password with an
+  apostrophe is hidden in quoted server answers.
+- A cut-off error answer is "cannot connect", not a crash; answers over 32 MiB and endless paging
+  are refused.
+- A write OPNsense refused no longer triggers a reload; reloads wait up to 60 s.
+- A refused UniFi API key, and a client create refused inside an "ok" answer, are reported.
+- The password sign-in finds the CSRF token in the UniFi OS session cookie.
+- `crop` is skipped as an alias name (reserved on OPNsense 25.7 and 26.1).
+- Old direction (UniFi -> OPNsense): a Dnsmasq that stays stopped after the reload is an error,
+  and a client whose address another device holds is skipped with a note.
+- Docker: a run is stopped after 5 minutes, as on LXC and OPNsense; a hung one held the loop for
+  good.
+- Docker: a `SYNC_INTERVAL` that isn't a number of seconds is an error and no run starts (the
+  runs followed each other with no pause).
+- Docker: the installer and the README say to run `docker compose restart` after changing
+  `config.toml` (the container kept the file it started with).
+- Docker: after a guided setup on the host, the installer runs the check in the container too
+  before starting it (the container may not resolve or reach what the host does).
+- The installer finds the latest release with BusyBox wget (Alpine), which has no
+  `--max-redirect`.
+- LXC: the installer finds `useradd` and `runuser` after `su` without `-`, and says when its
+  read check could not run instead of blaming the file permissions.
+- README: the `wget` and `fetch` lines replace an existing `install.sh` (`wget -q URL` saved the
+  update as `install.sh.1`, and the old installer ran).
+- `.gitignore` covers the setup's `.bak` and `.new` files beside `config.toml` and `sync.env`.
+- An OPNsense write not answered "saved" (or "deleted") is an error; any HTTP 200 passed.
+- An odd OPNsense leases answer, an official UniFi list without a total and a classic list cut
+  short are reported instead of crashing or reading part of the list.
+- A VLAN network the server sent without an id is not changed.
+- A SIGTERM just as a run starts is reported as a stop; one just after it ended isn't.
+- Old direction: a hostname still taken after the MAC suffix is skipped with a note; of several
+  leases for one device, the address in use stays while its lease lasts, else the newest is used
+  (a note when the address is new).
+
 ## [0.1.2] - 2026-12-09
 
 ### Fixed

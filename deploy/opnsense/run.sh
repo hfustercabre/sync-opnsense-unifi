@@ -2,9 +2,10 @@
 # Runs unifi-opnsense-sync on OPNsense, with the secrets and SYNC_ARGS from
 # sync.env, and sends its output to the system log (tag unifi-opnsense-sync).
 # Started by the configd action in actions_unifisync.conf (cron or configctl).
-# Exits with the sync's status (0 done, 1 error, 2 safety stop, 143 stopped);
-# 0 when skipped because the last run is still going; 124 when stopped after
-# 5 minutes (the sync gets SIGTERM: it reloads what it changed and alerts).
+# Exits with the sync's status (0 done, 1 error, 2 safety stop, 64 wrong option
+# in SYNC_ARGS, 143 stopped); 0 when skipped because the last run is still
+# going; 124 when stopped after 5 minutes (the sync gets SIGTERM: it reloads
+# what it changed and alerts).
 set -eu
 
 DIR=/usr/local/etc/unifi-opnsense-sync
