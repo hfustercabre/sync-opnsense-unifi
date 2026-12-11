@@ -347,7 +347,7 @@ install_lxc() {
 
 install_docker() {
     docker compose version >/dev/null 2>&1 \
-        || die "Needs Docker Compose: install it (Unraid: the Compose Manager Plus plugin)."
+        || die "Needs Docker Compose: install it."
     DIR=${DIR:-$NAME}
     case $DIR in /*) ;; *) DIR=$(pwd)/${DIR#./} ;; esac
     DIR=${DIR%/}

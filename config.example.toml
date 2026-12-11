@@ -1,6 +1,6 @@
 # unifi-opnsense-sync config. Copy to config.toml and adjust (config.toml stays out of git).
 # Values written as "env:NAME" are read from environment variables, so secrets can live
-# in a password manager / an .env file / an Unraid template instead of here.
+# in a password manager or an .env file instead of here.
 
 max_deletes = 10          # safety brake: stop if a run would delete or empty more than this
 max_changes = 50          # safety brake: stop if a run would make more changes than this (--force to allow)

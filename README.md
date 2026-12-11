@@ -102,8 +102,8 @@ Every 10 minutes is plenty. Wherever it runs, it must reach the OPNsense and Uni
 
 | | Easiest when | Downside |
 |---|---|---|
-| LXC (systemd timer) | a Proxmox VE host runs OPNsense and UniFi | one more small system to update |
-| Docker | a Docker host (e.g. Unraid) is always on | further from the network it syncs; a stopped loop is only noticed through healthchecks.io |
+| LXC (systemd timer) | the host that runs OPNsense and UniFi can run a Linux container | one more small system to update |
+| Docker | a Docker host is always on | further from the network it syncs; a stopped loop is only noticed through healthchecks.io |
 | OPNsense (cron job) | no other always-on machine | not a supported OPNsense setup: puts UniFi secrets on the firewall; a reinstall or configuration restore loses it (run the installer again) |
 
 ### Install
@@ -140,8 +140,8 @@ Installer options: `--release vX.Y.Z` (default: the latest release; `--version` 
 
 Notes:
 
-- Docker needs Docker Compose (on Unraid: the Compose Manager Plus plugin). Without Python 3.11+
-  on the host, the setup runs in a throwaway `python:3.15-slim` container.
+- Docker needs Docker Compose. Without Python 3.11+ on the host, the setup runs in a throwaway
+  `python:3.15-slim` container.
 - Docker: a `verify_tls` CA file goes next to `compose.yaml` as `ca.pem`, readable by all (chmod
   644), with `verify_tls = "/app/ca.pem"`; then download `install.sh` again and run it: it mounts
   the file.
@@ -157,8 +157,8 @@ Notes:
   starts while the last is still going is skipped. To stop it, remove `unifisync.inc` and run
   `configctl cron restart`.
 - LXC: the service runs sandboxed. It can't see `/home`, `/root`, `/tmp`, `/var/tmp` or
-  `/run/user`: put a `verify_tls` CA file in `/etc/unifi-opnsense-sync/`. On Proxmox, if runs
-  fail with status `226/NAMESPACE`, turn on the container's nesting (Options → Features).
+  `/run/user`: put a `verify_tls` CA file in `/etc/unifi-opnsense-sync/`. If runs fail with
+  status `226/NAMESPACE`, allow nesting for the container on its host.
 - `sync.env`: one `KEY=value` per line (no `export`), UTF-8 without a byte-order mark; values
   can't hold spaces (but `SYNC_ARGS=--apply --only vlans` works), quotes or `` \ $ ` ; & | < > ( ) ``,
   or start with `~`.
