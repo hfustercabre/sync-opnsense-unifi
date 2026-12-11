@@ -1,7 +1,8 @@
 #!/bin/sh
 # Runs unifi-opnsense-sync on OPNsense, with the secrets and SYNC_ARGS from
 # sync.env, and sends its output to the system log (tag unifi-opnsense-sync).
-# Started by the configd action in actions_unifisync.conf (cron or configctl).
+# Started by the configd action in actions_unifisync.conf (cron or configctl),
+# as root: the sync reads config.toml and sync.env, then runs as nobody.
 # Exits with the sync's status (0 done, 1 error, 2 safety stop, 64 wrong option
 # in SYNC_ARGS, 143 stopped); 0 when skipped because the last run is still
 # going; 124 when stopped after 5 minutes (the sync gets SIGTERM: it reloads
@@ -27,7 +28,8 @@ exec 4>&1
 # shellcheck disable=SC2086
 status=$({ { rc=0
     /usr/bin/lockf -s -t 0 /var/run/unifi-opnsense-sync.lock /usr/bin/timeout -k 90 300 \
-        "$PY" "$DIR/unifi_opnsense_sync.py" -c "$DIR/config.toml" --env-file "$DIR/sync.env" $args 2>&1 3>&- || rc=$?
+        "$PY" "$DIR/unifi_opnsense_sync.py" -c "$DIR/config.toml" --env-file "$DIR/sync.env" \
+        --run-as nobody $args 2>&1 3>&- || rc=$?
     if [ "$rc" = 75 ]; then echo "skipped: the last run is still going"; rc=0; fi
     if [ "$rc" = 124 ]; then echo "stopped: the run took over 5 minutes"; fi
     echo "$rc" >&3

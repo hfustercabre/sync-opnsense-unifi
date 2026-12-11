@@ -42,7 +42,8 @@ Without an API key everything goes through the classic API with a username + pas
   plus **Firewall: Alias: Edit** if the aliases job is on), then **API keys → +**.
 - A UniFi API key: UniFi Network → Settings → Control Plane → **Integrations** → Create API Key.
   With a key, the `vlans` job needs UniFi Network 10.0 or later.
-  Only if the key is refused for client names: a local-only admin (Site Admin, no two-step login).
+  Only if the key is refused for client names: a local-only admin (Site Admin, no two-step login;
+  a UniFi Fabric member takes API keys only).
 - Self-hosted Network Application (`https://<address>:8443`; its last version is 10.6, UniFi OS
   Server replaces it): no API key; a local admin (username + password). DHCP Guarding is not
   available. If the login takes it for UniFi OS (or the reverse), set `unifi_os = false` (or
@@ -79,8 +80,8 @@ server's place. To check the certificate:
 
 1. Save the server's certificate (or the CA that signed it) as a PEM file, e.g. from the
    browser's certificate viewer, or OPNsense's System → Trust.
-2. Set `verify_tls = "<the file's full path>"` in that server's section (Docker and LXC: see
-   the notes under Install).
+2. Set `verify_tls = "<the file's full path>"` in that server's section (Docker, LXC and
+   OPNsense: see the notes under Install).
 3. Write the `url` with a name the certificate holds (an IP address works only if the
    certificate lists it), then run `--check`.
 
@@ -123,7 +124,7 @@ them in place and, the first time, starts the guided setup: addresses, keys (hid
 jobs, the LAN cards carrying the VLANs, alerts. Each sign-in is tested as you go. Then it runs
 the check and one dry run, and starts the 10-minute runs only if the check passed (on a later
 run of the installer, it checks again first). Its last lines say how to run one
-now, read the logs and switch to `--apply`.
+now, read the logs and switch to `--apply` (or that it is on).
 
 Runs stay dry runs (they only log the plan) until `SYNC_ARGS=--apply` is set in `sync.env`.
 To update, download `install.sh` again (as above) and run it: `config.toml` and
@@ -136,7 +137,7 @@ Installer options: `--release vX.Y.Z` (default: the latest release; `--version` 
 |---|---|---|---|
 | `lxc` | `/opt/unifi-opnsense-sync/`, `/etc/unifi-opnsense-sync/`, `unifi-opnsense-sync.service` and `.timer` in `/etc/systemd/system/`, the system user `unifisync` | systemd timer, as user `unifisync` | `journalctl -u unifi-opnsense-sync` |
 | `docker` | the `--dir` folder | Compose, the official `python:3.15-slim` image as user `nobody` | `docker compose logs -f` |
-| `opnsense` | `/usr/local/etc/unifi-opnsense-sync/`, a configd action, a cron hook in `/usr/local/etc/inc/plugins.inc.d/unifisync.inc` | cron, as root | System → Log Files → General, filter `unifi-opnsense-sync` |
+| `opnsense` | `/usr/local/etc/unifi-opnsense-sync/`, a configd action, a cron hook in `/usr/local/etc/inc/plugins.inc.d/unifisync.inc` | cron, as user `nobody` (after reading `sync.env` as root) | System → Log Files → General, filter `unifi-opnsense-sync` |
 
 Notes:
 
@@ -156,6 +157,8 @@ Notes:
   `configctl unifisync run` every 10 minutes; a run is stopped after 5 minutes, and one that
   starts while the last is still going is skipped. To stop it, remove `unifisync.inc` and run
   `configctl cron restart`.
+- OPNsense: a `verify_tls` CA file must be readable by `nobody` (chmod 644, in a folder others
+  can enter, e.g. `/usr/local/etc/unifi-opnsense-sync/`).
 - LXC: the service runs sandboxed. It can't see `/home`, `/root`, `/tmp`, `/var/tmp` or
   `/run/user`: put a `verify_tls` CA file in `/etc/unifi-opnsense-sync/`. If runs fail with
   status `226/NAMESPACE`, allow nesting for the container on its host.
