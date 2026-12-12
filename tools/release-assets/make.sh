@@ -10,6 +10,7 @@ set -eu
 die() { printf 'make.sh: %s\n' "$*" >&2; exit 1; }
 
 main() {
+    unset CDPATH                        # else cd may go to one of its folders, and print it
     if [ $# -lt 1 ] || [ $# -gt 2 ]; then die "Usage: sh tools/release-assets/make.sh OUT [vX.Y.Z]"; fi
     out=${1%/}
     tag=${2:-vX.Y.Z}

@@ -53,7 +53,7 @@ Without an API key everything goes through the classic API with a username + pas
 
 ```sh
 python3 unifi_opnsense_sync.py --setup           # asks the addresses and keys, writes config.toml + sync.env
-python3 unifi_opnsense_sync.py --check --env-file sync.env   # signs in, checks the privileges; changes nothing
+python3 unifi_opnsense_sync.py --check --env-file sync.env   # signs in, checks privileges and alerts; changes nothing
 python3 unifi_opnsense_sync.py --env-file sync.env           # dry run: prints the plan only
 python3 unifi_opnsense_sync.py --env-file sync.env --apply   # make the changes
 python3 unifi_opnsense_sync.py --env-file sync.env --only vlans   # just one job
@@ -153,7 +153,7 @@ Notes:
   edited is kept as `compose.yaml.bak`, or with the date if that exists; `compose.yaml.sha256`
   tells it apart): put your own additions in `compose.override.yaml`, which it reads too.
 - Docker: runs every 600 seconds; `SYNC_INTERVAL=<seconds>` in `sync.env` changes it (then
-  `docker compose up -d --force-recreate`).
+  `docker compose up -d --force-recreate`; the installer stops on 0 or one that isn't a number).
 - OPNsense: run it over SSH or in the console's shell (option 8); the setup needs a terminal. The job runs
   `configctl unifisync run` every 10 minutes; a run is stopped after 5 minutes, and one that
   starts while the last is still going is skipped. To stop it, remove `unifisync.inc` and run
@@ -164,9 +164,9 @@ Notes:
   `/run/user`: put a `verify_tls` CA file in `/etc/unifi-opnsense-sync/`. If runs fail with
   status `226/NAMESPACE`, allow nesting for the container on its host.
 - `sync.env`: one `KEY=value` per line (no `export`), UTF-8 without a byte-order mark; values
-  can't hold spaces (but `SYNC_ARGS=--apply --only vlans` works), quotes or `` \ $ ` ; & | < > ( ) ``,
-  or start with `~` (`--check --env-file`, the LXC and OPNsense installers' checks and
-  OPNsense's runs refuse a `\`).
+  can't hold spaces (but `SYNC_ARGS=--apply --only vlans` works), control characters, quotes or
+  `` \ $ ` ; & | < > ( ) ``, or start with `~` (`--check --env-file`, the LXC and OPNsense
+  installers' checks and OPNsense's runs refuse a `\`).
 
 To remove it:
 

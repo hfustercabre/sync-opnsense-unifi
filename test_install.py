@@ -58,7 +58,8 @@ STUBS = {
               'case $* in *" run --rm -T --no-deps "*)\n'
               '  d=$3; shift 9\n'
               '  SYNC_ARGS=$(sed -n "s/^SYNC_ARGS=//p" "$d/sync.env" | tail -n 1 | sed "s/ #.*//") \\\n'
-              f'    exec "{sys.executable}" "$1" "$2" "$3" "$4" "$d";; esac\n'
+              '  SYNC_INTERVAL=$(sed -n "s/^SYNC_INTERVAL=//p" "$d/sync.env" | tail -n 1) \\\n'
+              f'    exec "{sys.executable}" "$1" "$2" "$3" "$4" "$d" ${{6+"$6"}};; esac\n'
               'case $* in *--check*) exit "${STUB_CHECK_RC:-0}";;\n'
               '  *" ps -q") [ -z "${STUB_RUNNING:-}" ] || echo 0123abcd;; esac\n',
     "python3": "exit 1\n",  # no host Python 3.11+ (docker mode)
@@ -89,7 +90,7 @@ APPLY_IN = re.search(r"^COMPOSE_APPLY_CHECK='(.*)'$", INSTALL.read_text(), re.MU
 def apply_call(d: Path) -> str:
     assert APPLY_IN, "COMPOSE_APPLY_CHECK not found"
     return (f"docker compose --project-directory {d} run --rm -T --no-deps unifi-opnsense-sync "
-            f"python -I -B -c {APPLY_IN[1]} /app")
+            f"python -I -B -c {APPLY_IN[1]} /app SYNC_INTERVAL")
 
 
 # Runs argv[1:] with SIGINT at its default (an ignored SIGINT is inherited).
@@ -154,6 +155,18 @@ SHA256_STUB = f"""#!/bin/sh
 echo "sha256 $*" >> "$STUB_LOG"
 [ $# = 2 ] && [ "$1" = -q ] || exit 64
 exec "{sys.executable}" -I -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$2"
+"""
+
+
+# GNU sha256sum: a file name with a backslash or line break is escaped, and its line starts with "\\".
+GNU_SHA256SUM_STUB = f"""#!/bin/sh
+exec "{sys.executable}" -I -c '
+import hashlib, sys
+for n in sys.argv[1:]:
+    h = hashlib.sha256(open(n, "rb").read()).hexdigest()
+    e = n.replace(chr(92), chr(92) * 2).replace(chr(10), chr(92) + "n")
+    print((chr(92) if e != n else "") + h + "  " + e)
+' "$@"
 """
 
 
@@ -381,9 +394,12 @@ class InstallTest(unittest.TestCase):
                 calls = self.calls()
                 self.assertEqual(calls[0], "useradd --system --no-create-home "
                                            "--shell /usr/sbin/nologin unifisync")
-                self.assertTrue(calls[1].startswith("chown 0:0 "))
-                self.assertIn(str(self.root / app), calls[1])
-                self.assertEqual(calls[2:], ["systemctl daemon-reload"])
+                # The folders it made are root's, then the files.
+                self.assertEqual(calls[1:3], [f"chown 0:0 {self.root / 'opt/unifi-opnsense-sync'}",
+                                              f"chown 0:0 {self.root / 'etc/unifi-opnsense-sync'}"])
+                self.assertTrue(calls[3].startswith("chown 0:0 "))
+                self.assertIn(str(self.root / app), calls[3])
+                self.assertEqual(calls[4:], ["systemctl daemon-reload"])
                 cfg = self.root / "etc/unifi-opnsense-sync"
                 self.assertIn(f"--setup -c {cfg}/config.toml --env-file {cfg}/sync.env",
                               r.stdout)
@@ -433,6 +449,48 @@ class InstallTest(unittest.TestCase):
         self.assertIn("User unifisync can't read", r.stdout)
         self.assertEqual(sum(c.startswith("systemctl enable") for c in self.calls()), 0)
 
+    def test_update_keeps_the_folder_modes(self) -> None:
+        # A mode and group the admin set on a folder the installer made are kept; one group or others
+        # can write goes back to 0755, and an owner other than root becomes root (the group stays).
+        self.opnsense()
+        self.py_stub("usr/bin/python3")
+        for mode, folder in (("lxc", "etc/unifi-opnsense-sync"), ("lxc", "opt/unifi-opnsense-sync"),
+                             ("opnsense", "usr/local/etc/unifi-opnsense-sync")):
+            d = self.root / folder
+            for perm in (0o750, 0o711, 0o777, 0o775):
+                with self.subTest(mode=mode, folder=folder, perm=oct(perm)):
+                    if d.exists():
+                        shutil.rmtree(d)
+                    d.mkdir(parents=True)
+                    d.chmod(perm)
+                    self.log.unlink(missing_ok=True)
+                    r = self.run_install(mode, "--no-setup")
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    self.assertEqual(self.mode(folder), 0o755 if perm & 0o022 else perm)
+                    calls = self.calls()
+                    if os.geteuid() != 0:                           # as root, the folder is root's already
+                        self.assertIn(f"chown 0 {d}", calls)
+                    self.assertFalse([c for c in calls if c.startswith("chown 0:0") and f"{d} " in c + " "], calls)
+            shutil.rmtree(d)
+        # A folder it makes: 0755, root:root.
+        self.log.unlink(missing_ok=True)
+        r = self.run_install("opnsense", "--no-setup")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        d = self.root / "usr/local/etc/unifi-opnsense-sync"
+        self.assertEqual(self.mode("usr/local/etc/unifi-opnsense-sync"), 0o755)
+        self.assertIn(f"chown 0:0 {d}", self.calls())
+        # Root's first, then the mode: until then, its owner could open it again after the check.
+        write_exe(self.bin / "chown", '#!/bin/sh\necho "chown $*" >> "$STUB_LOG"\n'
+                                      'for a; do last=$a; done\nls -ld "$last" | cut -c1-10 >> "$STUB_LOG"\n')
+        d.chmod(0o777)
+        self.log.unlink(missing_ok=True)
+        r = self.run_install("opnsense", "--no-setup")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        lines = self.log.read_text().splitlines()
+        if os.geteuid() != 0:
+            self.assertEqual(lines[lines.index(f"chown 0 {d}") + 1], "drwxrwxrwx", lines)
+        self.assertEqual(self.mode("usr/local/etc/unifi-opnsense-sync"), 0o755)
+
     @unittest.skipIf(os.geteuid() == 0, "root reads any file")
     def test_lxc_service_user_must_read_the_ca_file(self) -> None:
         self.py_stub("usr/bin/python3")
@@ -454,6 +512,7 @@ class InstallTest(unittest.TestCase):
                 self.assertEqual(f"User unifisync can't read {etc}/config.toml or a CA file it names: "
                                  "chgrp unifisync and chmod 640 them, then: sh install.sh lxc" in r.stdout,
                                  not enabled)
+                self.assertNotIn("Traceback", r.stderr)
 
     def test_lxc_ca_file_path_the_service_can_use(self) -> None:
         # The service runs sandboxed (ProtectHome) from /: a CA under /home or /root, or a
@@ -1002,6 +1061,38 @@ class InstallTest(unittest.TestCase):
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertTrue(any(start in c for c in self.calls()), self.calls())
 
+    def test_docker_sync_interval_the_loop_refuses_stops_the_install(self) -> None:
+        # The loop would exit at once, and Docker restart it for good: no runs start.
+        d = self.tmp / "d"
+        d.mkdir()
+        (d / "config.toml").write_text("x\n")
+        envf = d / "sync.env"
+        for interval, ok in (("10min", False), ("0", False), ("5 m", False), ("", True), ("300", True)):
+            with self.subTest(interval=interval):
+                self.log.unlink(missing_ok=True)
+                envf.write_text(f"SYNC_ARGS=\nSYNC_INTERVAL={interval}\n")
+                r = self.run_install("docker", "--dir", str(d))
+                self.assertEqual(r.returncode, 0 if ok else 1, r.stdout)
+                if not ok:
+                    self.assertEqual(r.stderr, f"install.sh: SYNC_INTERVAL in {envf} must be a number of seconds\n")
+                self.assertEqual(any(" up -d" in c for c in self.calls()), ok, self.calls())
+        # A release whose loop doesn't check it: as before.
+        top = Path(self.assets_dir.name)
+        old = top / "v0.0.9"
+        shutil.copytree(top / TAG, old)
+        self.addCleanup(shutil.rmtree, old)
+        compose = (old / "compose.yaml").read_text()
+        assert compose.count("SYNC_INTERVAL must be a number of seconds") == 1
+        (old / "compose.yaml").write_text(compose.replace("SYNC_INTERVAL must be a number of seconds", "no"))
+        write_sums(old)
+        self.server.releases["v0.0.9"] = old
+        self.addCleanup(self.server.releases.pop, "v0.0.9")
+        self.log.unlink(missing_ok=True)
+        envf.write_text("SYNC_ARGS=\nSYNC_INTERVAL=10min\n")
+        r = self.run_install("docker", "--dir", str(d), "--release", "v0.0.9")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(any(" up -d" in c for c in self.calls()), self.calls())
+
     # ---- opnsense ----
 
     def test_opnsense_installs(self) -> None:
@@ -1023,8 +1114,9 @@ class InstallTest(unittest.TestCase):
                 inc = self.root / "usr/local/etc/inc/plugins.inc.d/unifisync.inc"
                 self.assertFalse(inc.exists())
                 calls = self.calls()
-                self.assertTrue(calls[0].startswith("chown 0:0 "))
-                self.assertEqual(calls[1:], ["service configd restart",
+                self.assertEqual(calls[0], f"chown 0:0 {self.root / app}")      # the folder it made
+                self.assertTrue(calls[1].startswith("chown 0:0 "))
+                self.assertEqual(calls[2:], ["service configd restart",
                                              "configctl -w 15 cron restart"])
                 self.assertIn("configctl unifisync run", r.stdout)
                 self.assertIn("then:", r.stdout)
@@ -1218,6 +1310,23 @@ class InstallTest(unittest.TestCase):
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertIn({"sha256": "sha256 -q ", "shasum": "shasum -a 256 "}[name], self.log.read_text())
                 self.assertTrue((self.root / "opt/unifi-opnsense-sync/unifi_opnsense_sync.py").is_file())
+
+    def test_gnu_sha256sum_escaped_names(self) -> None:
+        # GNU sha256sum starts the line with "\\" for a name with a backslash: the hash is the same.
+        write_exe(self.bin / "sha256sum", GNU_SHA256SUM_STUB)
+        d = self.tmp / "a\\b"
+        for _ in range(2):
+            r = self.run_install("docker", "--dir", str(d))
+            self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(sorted(p.name for p in d.iterdir()),
+                         ["compose.yaml", "compose.yaml.sha256", "unifi_opnsense_sync.py"])
+        self.assertEqual((d / "compose.yaml.sha256").read_text().strip(),
+                         hashlib.sha256((d / "compose.yaml").read_bytes()).hexdigest())
+        tmpdir = self.tmp / "t\\x"
+        tmpdir.mkdir()
+        r = self.run_install("docker", "--dir", str(d), env={"TMPDIR": str(tmpdir)})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(list(tmpdir.iterdir()), [])
 
     def test_wget_failure_is_reported(self) -> None:
         write_exe(self.bin / "wget", '#!/bin/sh\necho "failed: Connection refused." >&2\nexit 4\n')
@@ -1444,6 +1553,28 @@ class InstallTest(unittest.TestCase):
                     self.assertEqual(r.stderr, "SYNC_INTERVAL must be a number of seconds\n")
                     self.assertFalse((self.tmp / "out").exists())
 
+    def test_docker_loop_does_not_glob_sync_args(self) -> None:
+        # As run.sh: "*" in SYNC_ARGS reaches the script as it is, not as the container's file names.
+        write_exe(self.bin / "timeout", '#!/bin/sh\nshift 3\nexec "$@"\n')
+        write_exe(self.bin / "python", '#!/bin/sh\nshift 3\nprintf "%s\\n" "$@" > args.new\nmv args.new args\n')
+        (self.tmp / "match1").write_text("")
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                (self.tmp / "args").unlink(missing_ok=True)
+                proc = subprocess.Popen([shell, "-c", compose_command()], cwd=self.tmp, start_new_session=True,
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                        env={"PATH": f"{self.bin}:{SYS_PATH}", "SYNC_ARGS": "--only match?",
+                                             "SYNC_INTERVAL": "600"})
+                try:
+                    deadline = time.monotonic() + 10
+                    while not (self.tmp / "args").exists():
+                        self.assertLess(time.monotonic(), deadline, "no run")
+                        time.sleep(0.05)
+                finally:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                    proc.wait()
+                self.assertEqual((self.tmp / "args").read_text(), "--only\nmatch?\n")
+
     def test_compose_shows_how_to_mount_a_ca_file(self) -> None:
         # Only the script and config.toml are in the container: a verify_tls CA file needs its own mount.
         compose = (HERE / "deploy/docker/compose.yaml").read_text()
@@ -1558,6 +1689,22 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("not empty", r.stderr)
         self.assertEqual([p.name for p in out.iterdir()], ["keep"])
+
+    def test_make_ignores_cdpath(self) -> None:
+        # An exported CDPATH would send make.sh's cd commands to its folders (and print their names).
+        repo, decoy = self.tmp / "repo", self.tmp / "decoy"
+        shutil.copytree(HERE / "deploy", repo / "deploy")
+        shutil.copytree(HERE / "tools", repo / "tools")
+        for name in ("unifi_opnsense_sync.py", "config.example.toml"):
+            shutil.copy(HERE / name, repo / name)
+        (decoy / "tools/release-assets").mkdir(parents=True)
+        (decoy / "out").mkdir()
+        r = subprocess.run(["sh", "tools/release-assets/make.sh", "out"], check=False, capture_output=True,
+                           text=True, cwd=repo, env={**os.environ, "CDPATH": f"{decoy}:."}, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(sorted(p.name for p in (repo / "out").iterdir()), sorted(ASSETS))
+        self.assertEqual(list((decoy / "out").iterdir()), [])
+        self.assertNotIn(str(decoy), r.stdout)
 
     @unittest.skipUnless(shutil.which("git"), "no git")
     def test_make_packs_only_the_tag(self) -> None:

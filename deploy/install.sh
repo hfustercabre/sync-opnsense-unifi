@@ -24,7 +24,10 @@ try:
     from unifi_opnsense_sync import ca_file
 except ImportError:                                  # a release before ca_file
     def ca_file(url, v): return v if isinstance(v, str) else None
-c = tomllib.load(open(sys.argv[1], "rb"))
+try:
+    c = tomllib.load(open(sys.argv[1], "rb"))
+except OSError:                                      # the installer says what to do
+    sys.exit(1)
 cas = [f for f in (ca_file(str(c.get(s, {}).get("url", "")), c.get(s, {}).get("verify_tls"))
                    for s in ("opnsense", "unifi")) if f]
 root = os.path.realpath(sys.argv[2] or "/")
@@ -36,8 +39,11 @@ for v in cas:
     seen = (os.path.normpath("/" + v.lstrip("/")), real)
     if not os.path.isabs(v) or any((p + "/").startswith(h) for p in seen for h in hidden):
         sys.exit(3)
-for v in cas:
-    open(sys.argv[2] + v, "rb").close()'
+try:
+    for v in cas:
+        open(sys.argv[2] + v, "rb").close()
+except OSError:
+    sys.exit(1)'
 # Python: exit 0 when the SYNC_ARGS of the env file argv[2] make the runs apply, as the script
 # (in folder argv[1]) reads them; 3 when it refuses them (sync_args_refused: the runs would fail,
 # only print or only check; its reason printed); else (or a release without sync_args_apply) 1.
@@ -49,8 +55,9 @@ a = s.read_env_file(sys.argv[2]).get("SYNC_ARGS", "")
 why = s.sync_args_refused(a) if hasattr(s, "sync_args_refused") else None
 if why: print(why); sys.exit(3)
 sys.exit(not s.sync_args_apply(a))'
-# The same in the container (the script in folder argv[1]), on SYNC_ARGS as Compose hands it to the runs.
-COMPOSE_APPLY_CHECK='import os, sys; sys.path.insert(0, sys.argv[1]); import unifi_opnsense_sync as s; a = os.environ.get("SYNC_ARGS", ""); why = s.sync_args_refused(a) if hasattr(s, "sync_args_refused") else None; why and print(why); sys.exit(3 if why else not s.sync_args_apply(a))'
+# The same in the container (the script in folder argv[1]), on SYNC_ARGS as Compose hands it to the runs;
+# with argv[2] (a loop that checks it), 4 when the loop refuses SYNC_INTERVAL (compose.yaml's two case lines).
+COMPOSE_APPLY_CHECK='import os, re, sys; sys.path.insert(0, sys.argv[1]); import unifi_opnsense_sync as s; a = os.environ.get("SYNC_ARGS", ""); why = s.sync_args_refused(a) if hasattr(s, "sync_args_refused") else None; why and print(why); i = os.environ.get("SYNC_INTERVAL") or "600"; sys.exit(3 if why else 4 if sys.argv[2:] and not re.fullmatch("[0-9]*[1-9][0-9]*", i) else not s.sync_args_apply(a))'
 
 usage() {
     cat <<EOF
@@ -161,11 +168,12 @@ headers() {
     esac
 }
 
+# GNU sha256sum and shasum start the line with "\" for a name with a backslash: not part of the hash.
 sha256_of() {
     case $SUM in
-        sha256sum) sha256sum "$1" | cut -d ' ' -f 1 ;;
+        sha256sum) sha256sum "$1" | cut -d ' ' -f 1 | sed 's/^\\//' ;;
         sha256) sha256 -q "$1" ;;
-        shasum) shasum -a 256 "$1" | cut -d ' ' -f 1 ;;
+        shasum) shasum -a 256 "$1" | cut -d ' ' -f 1 | sed 's/^\\//' ;;
     esac
 }
 
@@ -240,10 +248,31 @@ put() {
     mv -f "$2.new" "$2"
 }
 
-# make_dir DIR [MODE]: creates DIR if missing; sets MODE if given.
+# no_others_write DIR...: stops, before anything is written, when group or others can write one of the
+# folders: they could plant files the installer writes through.
+no_others_write() {
+    for nw_d in "$@"; do
+        if [ -d "$nw_d" ] && [ -n "$(find -H "$nw_d" -prune \( -perm -0020 -o -perm -0002 \))" ]; then
+            die "$nw_d is writable by others: chmod go-w it."
+        fi
+    done
+}
+
+# make_dir DIR [MODE [own]]: creates DIR if missing, with MODE if given (own: root:root). An existing
+# one keeps the mode and group an admin set, but with own an owner other than root becomes root
+# (whoever owns it could replace what runs), then one group or others can write goes back to MODE:
+# in this order, its old owner can't open it again after the check.
 make_dir() {
-    if [ ! -d "$1" ]; then run mkdir -p "$1"; fi
-    if [ -n "${2:-}" ]; then run chmod "$2" "$1"; fi
+    if [ ! -d "$1" ]; then
+        run mkdir -p "$1"
+        if [ -n "${2:-}" ]; then run chmod "$2" "$1"; fi
+        if [ "${3:-}" = own ]; then run chown 0:0 "$1"; fi
+        return 0
+    fi
+    if [ "${3:-}" = own ] && [ -n "$(find -H "$1" -prune ! -user 0)" ]; then run chown 0 "$1"; fi
+    if [ -n "${2:-}" ] && [ -n "$(find -H "$1" -prune \( -perm -0020 -o -perm -0002 \))" ]; then
+        run chmod "$2" "$1"
+    fi
 }
 
 # setup COMMAND...: runs the guided setup when there is no config.toml yet
@@ -331,9 +360,11 @@ ask_args() {
     ARGS_WHY=$("$@" 2>/dev/null) || ARGS_RC=$?
 }
 
-# args_ok ENVF: stops when the SYNC_ARGS in ENVF are refused: the runs would fail, only print or only check.
+# args_ok ENVF: stops when the SYNC_ARGS in ENVF are refused: the runs would fail, only print or only check;
+# docker: when the loop refuses its SYNC_INTERVAL (no run would start).
 args_ok() {
     if [ "$ARGS_RC" = 3 ]; then die "SYNC_ARGS in $1 is refused: $ARGS_WHY"; fi
+    if [ "$ARGS_RC" = 4 ]; then die "SYNC_INTERVAL in $1 must be a number of seconds"; fi
 }
 
 # host_applies PYTHON ENVF: exit 0 when the SYNC_ARGS in ENVF make the runs apply, as the new
@@ -344,10 +375,13 @@ host_applies() {
 }
 
 # compose_applies COMPOSE...: the same answer from the new script in the container of the command
-# COMPOSE (SYNC_ARGS as Compose reads env_file: " #" starts a comment); 1 in a dry run.
+# COMPOSE (SYNC_ARGS as Compose reads env_file: " #" starts a comment); 4 when the new loop (one that
+# checks it) refuses SYNC_INTERVAL; 1 in a dry run.
 compose_applies() {
     [ "$DRY_RUN" = 0 ] || return 1
-    "$@" run --rm -T --no-deps "$NAME" python -I -B -c "$COMPOSE_APPLY_CHECK" /app </dev/null
+    ca_iv=
+    if grep -q 'SYNC_INTERVAL must be a number of seconds' "$TMP/compose.yaml"; then ca_iv=SYNC_INTERVAL; fi
+    "$@" run --rm -T --no-deps "$NAME" python -I -B -c "$COMPOSE_APPLY_CHECK" /app ${ca_iv:+"$ca_iv"} </dev/null
 }
 
 # compose_running COMPOSE...: true when the container of the command COMPOSE
@@ -374,13 +408,13 @@ install_lxc() {
     if ! id unifisync >/dev/null 2>&1; then
         run useradd --system --no-create-home --shell /usr/sbin/nologin unifisync
     fi
-    make_dir "$APP" 0755
-    make_dir "$ETC" 0755
+    make_dir "$APP" 0755 own
+    make_dir "$ETC" 0755 own
     make_dir "$UNITS"
     put "$SCRIPT" "$APP/$SCRIPT" 0644
     put "$NAME.service" "$UNITS/$NAME.service" 0644
     put "$NAME.timer" "$UNITS/$NAME.timer" 0644
-    run chown 0:0 "$APP" "$APP/$SCRIPT" "$ETC" "$UNITS/$NAME.service" "$UNITS/$NAME.timer"
+    run chown 0:0 "$APP/$SCRIPT" "$UNITS/$NAME.service" "$UNITS/$NAME.timer"
     run systemctl daemon-reload
     setup "$PY" "$APP/$SCRIPT" --setup -c "$CONFIG" --env-file "$ENVF"
     ask_args host_applies "$PY" "$ENVF"
@@ -441,10 +475,7 @@ install_docker() {
     get_release "$SCRIPT" compose.yaml
     no_folders "$DIR/$SCRIPT" "$DIR/compose.yaml" "$DIR/compose.yaml.sha256"
     make_dir "$DIR"
-    # Whoever can write it could plant files the installer writes through.
-    if [ -d "$DIR" ] && [ -n "$(find -H "$DIR" -prune \( -perm -0020 -o -perm -0002 \))" ]; then
-        die "$DIR is writable by others: chmod go-w it."
-    fi
+    no_others_write "$DIR"
     # The ca.pem mount is turned on at each install, as an update replaces compose.yaml.
     ca_line='^      # - \./ca\.pem:/app/ca\.pem:ro '
     # A mount turned on before whose file is gone, for a config that names it: the runs would fail.
@@ -556,13 +587,13 @@ install_opnsense() {
 
     get_release "$SCRIPT" run.sh actions_unifisync.conf unifisync.inc
     no_folders "$APP/$SCRIPT" "$APP/run.sh" "$ACTIONS/actions_unifisync.conf" "$PLUGINS/unifisync.inc"
-    make_dir "$APP" 0755
+    make_dir "$APP" 0755 own
     make_dir "$ACTIONS"
     make_dir "$PLUGINS"
     put "$SCRIPT" "$APP/$SCRIPT" 0644
     put run.sh "$APP/run.sh" 0755
     put actions_unifisync.conf "$ACTIONS/actions_unifisync.conf" 0644
-    run chown 0:0 "$APP" "$APP/$SCRIPT" "$APP/run.sh" "$ACTIONS/actions_unifisync.conf"
+    run chown 0:0 "$APP/$SCRIPT" "$APP/run.sh" "$ACTIONS/actions_unifisync.conf"
     setup "$PY" "$APP/$SCRIPT" --setup -c "$CONFIG" --env-file "$ENVF"
     # The runs read the config and sync.env as root, then go on as nobody (run.sh): the check too,
     # with a script that can (releases before have no --run-as).
