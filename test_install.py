@@ -9,6 +9,7 @@ import hashlib
 import http.server
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -29,6 +30,7 @@ NOCA_TAG = "v4.4.4"                                       # compose.yaml without
 NOCAFN_TAG = "v3.3.3"                                     # a script before ca_file (0.1.2 and older)
 NORUNAS_TAG = "v2.2.2"                                    # a script before --run-as (0.1.3 and older)
 NOAPPLY_TAG = "v1.1.1"                                    # a script before sync_args_apply (0.1.3 and older)
+NOREFUSE_TAG = "v1.1.2"                                   # a script before sync_args_refused (0.2.0)
 ASSETS = [
     "install.sh", "unifi_opnsense_sync.py", "config.example.toml",
     "sync.env.example", "unifi-opnsense-sync.service",
@@ -64,12 +66,14 @@ STUBS = {
 }
 
 # Python 3.11+ for the lxc/opnsense checks (-c, -I: the real one). Logged: a
-# "--check" run (exit $STUB_CHECK_RC) and a "--setup" run, which creates the
-# files it was given (exit $STUB_SETUP_RC), or is stopped by Ctrl-C first ($STUB_SETUP_INT).
+# "--check" run (exit $STUB_CHECK_RC; its environment in $STUB_LOG.env) and a "--setup" run, which
+# creates the files it was given (exit $STUB_SETUP_RC), or is stopped by Ctrl-C first ($STUB_SETUP_INT).
+# Started with a clean environment, it reads the STUB_* values from $HOME/stub.env (run_install).
 PY_STUB = f"""#!/bin/sh
 case $1 in -c|-I) exec "{sys.executable}" "$@";; esac
+[ -n "${{STUB_LOG:-}}" ] || . "$HOME/stub.env"
 echo "python3 $*" >> "$STUB_LOG"
-case $* in *--check*) exit "${{STUB_CHECK_RC:-0}}";; esac
+case $* in *--check*) env > "$STUB_LOG.env"; exit "${{STUB_CHECK_RC:-0}}";; esac
 if [ -n "${{STUB_SETUP_INT:-}}" ]; then kill -INT 0; sleep 2; fi
 while [ $# -gt 0 ]; do
   case $1 in -c|--env-file) shift; : > "$1";; esac
@@ -275,12 +279,18 @@ class InstallTest(unittest.TestCase):
         noapply = top / NOAPPLY_TAG
         shutil.copytree(new, noapply)
         script = (noapply / "unifi_opnsense_sync.py").read_text()
-        assert script.count("sync_args_apply(") == 2
-        (noapply / "unifi_opnsense_sync.py").write_text(script.replace("sync_args_apply(", "_old_apply("))
+        assert script.count("sync_args_apply(") == 2 and script.count("def sync_args_refused(") == 1
+        (noapply / "unifi_opnsense_sync.py").write_text(script.replace("sync_args_apply(", "_old_apply(")
+                                                        .replace("def sync_args_refused(", "def _old_refused("))
         write_sums(noapply)
+        norefuse = top / NOREFUSE_TAG
+        shutil.copytree(new, norefuse)
+        (norefuse / "unifi_opnsense_sync.py").write_text(script.replace("def sync_args_refused(", "def _old_refused("))
+        write_sums(norefuse)
         cls.server = GitHubServer(("127.0.0.1", 0), FakeGitHub)
         cls.server.releases = {TAG: new, OLD_TAG: old, BAD_TAG: bad, NOSUM_TAG: nosum, NOCA_TAG: noca,
-                               NOCAFN_TAG: nocafn, NORUNAS_TAG: norunas, NOAPPLY_TAG: noapply}
+                               NOCAFN_TAG: nocafn, NORUNAS_TAG: norunas, NOAPPLY_TAG: noapply,
+                               NOREFUSE_TAG: norefuse}
         threading.Thread(target=cls.server.serve_forever, daemon=True).start()
 
     @classmethod
@@ -323,6 +333,8 @@ class InstallTest(unittest.TestCase):
             "UNIFISYNC_BASE_URL": f"http://127.0.0.1:{self.server.server_address[1]}",
         }
         e.update(env or {})
+        (self.tmp / "stub.env").write_text("".join(f"{k}={shlex.quote(v)}\n" for k, v in e.items()
+                                                   if k.startswith("STUB_")))
         # Ctrl-C at its default, as at a terminal: a test run started with '&' by a
         # non-interactive shell ignores SIGINT, and sh can't undo that in the stub.
         r = subprocess.run([sys.executable, "-I", "-c", DEFAULT_SIGINT, shell, str(INSTALL), *args],
@@ -388,6 +400,9 @@ class InstallTest(unittest.TestCase):
         self.log.unlink()
         r = self.run_install("lxc", env={"STUB_USER_EXISTS": "1"})
         self.assertEqual(r.returncode, 0, r.stderr)
+        # The check's step line names the command, as the Check: line does, without its environment.
+        self.assertRegex(r.stdout, r"\n\+ \S+/usr/bin/python3 \S+/unifi_opnsense_sync\.py --check -c ")
+        self.assertNotIn("env -i", r.stdout)
         self.assertEqual((etc / "config.toml").read_bytes(), b"[opnsense]\nurl = 'x'\n")
         self.assertEqual((etc / "sync.env").read_bytes(), b"SYNC_ARGS=--apply\nOPN_KEY=k\n")
         self.assertEqual(self.mode("etc/unifi-opnsense-sync/sync.env"), 0o600)
@@ -634,10 +649,10 @@ class InstallTest(unittest.TestCase):
                 self.assertEqual((d / "config.toml").read_text(), "x\n")
                 self.assertEqual(self.calls(), [
                     f"docker compose --project-directory {d} pull",                # each update: a newer image
+                    apply_call(d),                                      # SYNC_ARGS first: refused stops
                     (f"docker compose --project-directory {d} run --rm unifi-opnsense-sync python "
                      "/app/unifi_opnsense_sync.py --check -c /app/config.toml"),
-                    f"docker compose --project-directory {d} up -d --force-recreate",
-                    apply_call(d)])
+                    f"docker compose --project-directory {d} up -d --force-recreate"])
                 self.assertFalse((d / "compose.yaml.bak").exists())            # the same compose.yaml
 
     def test_docker_default_dir(self) -> None:
@@ -682,6 +697,38 @@ class InstallTest(unittest.TestCase):
         self.assertFalse(script.is_symlink())
         self.assertEqual(script.read_bytes(), (HERE / "unifi_opnsense_sync.py").read_bytes())
 
+    def test_a_folder_where_a_file_goes_stops(self) -> None:
+        # Docker makes a folder for a missing bind-mount source: mv would put the file inside it.
+        # Every target is looked at before the first is written: nothing is half replaced.
+        d, units = self.tmp / "d", self.root / "etc/systemd/system"
+        app = self.root / "usr/local/etc/unifi-opnsense-sync"
+        targets = [("docker", d / n) for n in ("unifi_opnsense_sync.py", "compose.yaml", "compose.yaml.sha256")] \
+            + [("lxc", self.root / "opt/unifi-opnsense-sync/unifi_opnsense_sync.py")] \
+            + [("lxc", units / f"unifi-opnsense-sync.{n}") for n in ("service", "timer")] \
+            + [("opnsense", app / n) for n in ("unifi_opnsense_sync.py", "run.sh")] \
+            + [("opnsense", self.root / "usr/local/opnsense/service/conf/actions.d/actions_unifisync.conf"),
+               ("opnsense", self.root / "usr/local/etc/inc/plugins.inc.d/unifisync.inc")]
+        for mode, target in targets:
+            for link in (False, True):
+                with self.subTest(mode=mode, target=target.name, link=link):
+                    shutil.rmtree(d, ignore_errors=True)
+                    self.reset()
+                    self.py_stub("usr/bin/python3")
+                    if mode == "opnsense":
+                        self.opnsense()
+                    if link:
+                        (self.tmp / "elsewhere").mkdir(exist_ok=True)
+                        target.parent.mkdir(parents=True)
+                        target.symlink_to(self.tmp / "elsewhere")
+                    else:
+                        target.mkdir(parents=True)
+                    r = self.run_install(mode, *(["--dir", str(d)] if mode == "docker" else []))
+                    self.assertEqual(r.returncode, 1, r.stdout)
+                    self.assertEqual(r.stderr, f"install.sh: {target} is a folder: move it away\n")
+                    self.assertEqual(list(target.iterdir()), [])
+                    self.assertNotIn("+ install", r.stdout)
+                    self.assertEqual(self.calls(), [])
+
     def test_docker_failed_check_starts_nothing(self) -> None:
         d = self.tmp / "d"
         d.mkdir()
@@ -707,8 +754,8 @@ class InstallTest(unittest.TestCase):
                  "/app/unifi_opnsense_sync.py --check -c /app/config.toml")
         up = f"docker compose --project-directory {d} up -d --force-recreate"
         pull = f"docker compose --project-directory {d} pull"
-        for check_rc, calls in (("1", [setup, pull, check, apply_call(d)]),
-                                ("0", [setup, pull, check, up, apply_call(d)])):
+        for check_rc, calls in (("1", [setup, pull, apply_call(d), check]),
+                                ("0", [setup, pull, apply_call(d), check, up])):
             with self.subTest(check_rc=check_rc):
                 shutil.rmtree(d, ignore_errors=True)
                 self.log.unlink(missing_ok=True)
@@ -733,8 +780,7 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("install.sh: warning: docker compose pull failed: the image already here is used.\n",
                       r.stderr)
-        self.assertEqual(self.calls()[-2:], [f"docker compose --project-directory {d} up -d --force-recreate",
-                                             apply_call(d)])
+        self.assertEqual(self.calls()[-1], f"docker compose --project-directory {d} up -d --force-recreate")
 
     def test_docker_keeps_a_changed_compose_yaml_and_reads_the_override(self) -> None:
         # An update replaces compose.yaml: the user's edits go to compose.yaml.bak; additions
@@ -800,10 +846,10 @@ class InstallTest(unittest.TestCase):
                 both = f"docker compose --project-directory {d}"           # Compose finds the override
                 self.assertEqual(self.calls(), [
                     f"{both} pull",
+                    apply_call(d),
                     (f"{both} run --rm unifi-opnsense-sync python /app/unifi_opnsense_sync.py --check "
                      "-c /app/config.toml"),
-                    f"{both} up -d --force-recreate",
-                    apply_call(d)])
+                    f"{both} up -d --force-recreate"])
                 self.assertIn("docker compose restart after changing config.toml", r.stdout)
 
     def test_docker_reads_the_override_compose_reads(self) -> None:
@@ -827,9 +873,9 @@ class InstallTest(unittest.TestCase):
         compose = f"docker compose --project-directory {d}"
         self.assertEqual(self.calls(), [
             f"{compose} pull",
+            apply_call(d),
             f"{compose} run --rm unifi-opnsense-sync python /app/unifi_opnsense_sync.py --check -c /app/config.toml",
-            f"{compose} up -d --force-recreate",
-            apply_call(d)])
+            f"{compose} up -d --force-recreate"])
         self.assertNotIn(" -f ", self.log.read_text())
         # One of them set: "it".
         r = self.run_install("docker", "--dir", str(d), env={"COMPOSE_FILE": "/srv/other/compose.yaml"})
@@ -874,8 +920,9 @@ class InstallTest(unittest.TestCase):
                 self.assertNotIn(b"\n      - ./ca.pem:/app/ca.pem:ro\n", (d / "compose.yaml").read_bytes())
 
     def test_apply_line_says_when_sync_args_apply(self) -> None:
-        # SYNC_ARGS read as the new script reads it: "--appl" counts, a value it refuses doesn't. Docker
-        # asks the container: Compose cuts an inline comment, which the other runs keep (and refuse).
+        # SYNC_ARGS read as the new script reads it: "--appl" counts. Docker asks the container: Compose
+        # cuts an inline comment, which the other runs keep (and refuse: a release before
+        # sync_args_refused shows the how-to; the others stop, test_sync_args_the_runs_refuse_stop_the_install).
         self.opnsense()
         self.py_stub("usr/bin/python3")
         write_exe(self.bin / "python3", PY_STUB)                   # docker: host Python 3.11+
@@ -890,7 +937,8 @@ class InstallTest(unittest.TestCase):
         for mode, extra, envf, shown, howto in modes:
             envf.parent.mkdir(parents=True, exist_ok=True)
             for args, tag, on in (("--apply", TAG, True), ("--only vlans --appl", TAG, True), ("", TAG, False),
-                                  ("--aply", TAG, False), ("--apply # since May", TAG, mode == "docker"),
+                                  ("--apply # since May", TAG if mode == "docker" else NOREFUSE_TAG, mode == "docker"),
+                                  ("--aply", NOREFUSE_TAG, False), ("--apply", NOREFUSE_TAG, True),
                                   ("--apply", NOAPPLY_TAG, False)):    # a release without sync_args_apply
                 with self.subTest(mode=mode, args=args, tag=tag):
                     envf.write_text(f"SYNC_ARGS={args}\n")
@@ -911,6 +959,48 @@ class InstallTest(unittest.TestCase):
         self.assertIn("\n+ ask the container whether SYNC_ARGS applies\n", r.stdout)
         self.assertIn(f"\n  Apply:        {modes[2][4]}\n", r.stdout)
         self.assertEqual(self.calls(), [])
+
+    def test_sync_args_the_runs_refuse_stop_the_install(self) -> None:
+        # A typo, or an inline comment systemd and run.sh keep: every run would stop at its options
+        # (exit 64, no alert), so no runs start. Docker asks the container, whose Compose cuts the comment.
+        self.opnsense()
+        self.py_stub("usr/bin/python3")
+        etc, app, d = (self.root / "etc/unifi-opnsense-sync", self.root / "usr/local/etc/unifi-opnsense-sync",
+                       self.tmp / "d")
+        modes = (("lxc", [], etc, "systemctl enable"), ("opnsense", [], app, "unifisync.inc"),
+                 ("docker", ["--dir", str(d)], d, " up -d"))
+        for mode, extra, folder, start in modes:
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / "config.toml").write_text("x\n")
+            envf = folder / "sync.env"
+            for args, why in (("--aply", "unrecognized arguments: --aply"),
+                              ("--apply # since May", "unrecognized arguments: # since May"),
+                              ("--only", "argument --only: expected one argument")):
+                if mode == "docker" and "#" in args:
+                    continue
+                with self.subTest(mode=mode, args=args):
+                    self.log.unlink(missing_ok=True)
+                    envf.write_text(f"SYNC_ARGS={args}\n")
+                    r = self.run_install(mode, *extra)
+                    self.assertEqual(r.returncode, 1, r.stdout)
+                    self.assertEqual(r.stderr, f"install.sh: SYNC_ARGS in {envf} is refused: {why}\n")
+                    self.assertFalse(any(start in c for c in self.calls()), self.calls())
+                    if mode == "opnsense":          # the new action file is in place: configd reads it
+                        self.assertEqual(self.calls()[-2:], ["service configd restart", "configctl -w 15 cron restart"])
+            # Refused while the check fails too: the runs set up before would read them as well.
+            with self.subTest(mode=mode, args="--aply", check="fails"):
+                self.log.unlink(missing_ok=True)
+                envf.write_text("SYNC_ARGS=--aply\n")
+                r = self.run_install(mode, *extra, env={"STUB_CHECK_RC": "1"})
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertEqual(r.stderr, f"install.sh: SYNC_ARGS in {envf} is refused: unrecognized arguments: --aply\n")
+            # The same with no --apply: the runs start, as dry runs.
+            with self.subTest(mode=mode, args="--only names"):
+                self.log.unlink(missing_ok=True)
+                envf.write_text("SYNC_ARGS=--only names\n")
+                r = self.run_install(mode, *extra)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertTrue(any(start in c for c in self.calls()), self.calls())
 
     # ---- opnsense ----
 
@@ -960,6 +1050,8 @@ class InstallTest(unittest.TestCase):
         r = self.run_install("opnsense", env={"STUB_CHECK_RC": "1"})
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("Check failed: runs set up before go on, with this version.", r.stdout)
+        self.assertRegex(r.stdout, r"\n\+ \S+/usr/local/bin/python3 \S+/unifi_opnsense_sync\.py --check -c ")
+        self.assertNotIn("env -i", r.stdout)
         self.assertEqual(inc.read_text(), "<?php // set up before\n")
         self.assertFalse(any(str(inc) in c for c in self.calls()))
 
@@ -977,6 +1069,28 @@ class InstallTest(unittest.TestCase):
                 check = f"{app}/unifi_opnsense_sync.py --check -c {app}/config.toml --env-file {app}/sync.env{extra}"
                 self.assertIn(f"python3 {check}", self.calls())
                 self.assertIn(f"\n  Check:        {self.root}/usr/local/bin/python3 {check}\n", r.stdout)
+
+    def test_check_gets_the_environment_the_runs_get(self) -> None:
+        # The runs get only sync.env (systemd, configd): variables exported in the installer's shell
+        # would win over it, or change the proxy and the CA files, for the check alone.
+        shell = {"OPN_KEY": "from-shell", "UNIFI_API_KEY": "from-shell", "HC_URL": "https://hc.invalid/x",
+                 "NTFY_TOKEN": "t", "https_proxy": "http://127.0.0.1:9", "SSL_CERT_FILE": "/nowhere.pem",
+                 "LANG": "C.UTF-8", "LC_CTYPE": "C.UTF-8"}
+        for mode, folder in (("lxc", "etc/unifi-opnsense-sync"), ("opnsense", "usr/local/etc/unifi-opnsense-sync")):
+            with self.subTest(mode=mode):
+                self.reset()
+                self.opnsense()
+                self.py_stub("usr/bin/python3")
+                (self.root / folder).mkdir(parents=True)
+                (self.root / folder / "config.toml").write_text("x\n")
+                r = self.run_install(mode, env=shell)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                seen = dict(ln.split("=", 1) for ln in Path(f"{self.log}.env").read_text().splitlines())
+                for name in ("OPN_KEY", "UNIFI_API_KEY", "HC_URL", "NTFY_TOKEN", "https_proxy", "SSL_CERT_FILE",
+                             "UNIFISYNC_ROOT", "STUB_LOG"):
+                    self.assertNotIn(name, seen)
+                self.assertEqual((seen["LANG"], seen["LC_CTYPE"], seen["HOME"]), ("C.UTF-8", "C.UTF-8", str(self.tmp)))
+                self.assertIn(str(self.bin), seen["PATH"])
 
     def test_opnsense_needs_opnsense(self) -> None:
         r = self.run_install("opnsense")
