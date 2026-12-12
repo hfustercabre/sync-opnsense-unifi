@@ -5,6 +5,45 @@ versions: [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Updating
+
+- A backslash in a `sync.env` value is now refused by `--check --env-file`, the LXC and
+  OPNsense installers' checks and OPNsense's runs (systemd and Compose read it differently);
+  `--setup` never wrote one.
+
+### Changed
+
+- The installer stops when `SYNC_ARGS` would make every run fail or do nothing (an option the
+  script doesn't take, an inline `# note`, an unknown or empty `--only`, `--setup`, `--check`,
+  `--help`, `--version`), naming the reason, even when its check fails. Its check runs with the
+  environment the runs get, not the installer's shell.
+- Names: Hosts entries made by `names.direction = "unifi_to_opnsense"` are skipped in the default
+  direction, with a note, instead of overwriting UniFi names with their slugs.
+- Names (`unifi_to_opnsense`): Hosts entries that share one mark, or whose MAC was edited away from
+  their mark, are left alone, with a note.
+- `--setup` on a terminal that can't show a name goes on, showing it escaped, instead of stopping.
+- A second `--setup` says when it can't read the old `sync.env` and so can't keep `SYNC_ARGS` and
+  `SYNC_INTERVAL`.
+- A UniFi network whose VLAN the config leaves out (`vlans.exclude_tags`, `vlans.parents`) is noted as
+  left out, not as stale.
+
+### Fixed
+
+- Names (`unifi_to_opnsense`): an own entry edited to another MAC, or with words typed after the MAC
+  in its description, no longer makes the run plan a second entry OPNsense refuses.
+- Names (`unifi_to_opnsense`): an own entry keeps its name while it holds it (copies, a skipped
+  device, or with `prune = false`): another device named the same gets the longer name or waits,
+  and takes the name on the run after the entry gives it up.
+- `--setup`: an odd site list is an "unexpected answer" and writes nothing; a folder as the config or
+  env file is refused; undecodable typed text is asked again; an error after writing is one line.
+- `--check` reads the UniFi Network version as runs do, and ends an unexpected error with one line.
+- No traceback from: a server answer nested too deep, a UniFi root page with a lone surrogate, a CA
+  path with a control character, a config `tomllib` can't read, a name the terminal can't show.
+- Alerts are sent and the next reload runs when the output pipe is gone.
+- The installer refuses a folder where it writes a file, before it writes any.
+- An empty `--only` (`--only ,`, `--only=`) says so, instead of "no jobs switched on" (with
+  `--check`'s hint to switch one on in the config).
+
 ## [0.2.0] - 2026-12-11
 
 ### Updating

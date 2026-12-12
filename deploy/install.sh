@@ -39,13 +39,18 @@ for v in cas:
 for v in cas:
     open(sys.argv[2] + v, "rb").close()'
 # Python: exit 0 when the SYNC_ARGS of the env file argv[2] make the runs apply, as the script
-# (in folder argv[1]) reads them; else (or a release without sync_args_apply) 1.
+# (in folder argv[1]) reads them; 3 when it refuses them (sync_args_refused: the runs would fail,
+# only print or only check; its reason printed); else (or a release without sync_args_apply) 1.
+# A release without sync_args_refused: 0 or 1, as before.
 APPLY_CHECK='import sys
 sys.path.insert(0, sys.argv[1])
-from unifi_opnsense_sync import read_env_file, sync_args_apply
-sys.exit(not sync_args_apply(read_env_file(sys.argv[2]).get("SYNC_ARGS", "")))'
+import unifi_opnsense_sync as s
+a = s.read_env_file(sys.argv[2]).get("SYNC_ARGS", "")
+why = s.sync_args_refused(a) if hasattr(s, "sync_args_refused") else None
+if why: print(why); sys.exit(3)
+sys.exit(not s.sync_args_apply(a))'
 # The same in the container (the script in folder argv[1]), on SYNC_ARGS as Compose hands it to the runs.
-COMPOSE_APPLY_CHECK='import os, sys; sys.path.insert(0, sys.argv[1]); from unifi_opnsense_sync import sync_args_apply; sys.exit(not sync_args_apply(os.environ.get("SYNC_ARGS", "")))'
+COMPOSE_APPLY_CHECK='import os, sys; sys.path.insert(0, sys.argv[1]); import unifi_opnsense_sync as s; a = os.environ.get("SYNC_ARGS", ""); why = s.sync_args_refused(a) if hasattr(s, "sync_args_refused") else None; why and print(why); sys.exit(3 if why else not s.sync_args_apply(a))'
 
 usage() {
     cat <<EOF
@@ -216,8 +221,17 @@ get_release() {
     done
 }
 
+# no_folders DEST...: stops, before anything is written, when one of the files put later is a folder.
+no_folders() {
+    for nf_d in "$@"; do
+        if [ -d "$nf_d" ]; then die "$nf_d is a folder: move it away"; fi
+    done
+}
+
 # put NAME DEST MODE: installs the downloaded file NAME as DEST.
 put() {
+    # mv would put the file inside it (Docker makes a folder for a missing bind-mount source).
+    if [ -d "$2" ]; then die "$2 is a folder: move it away"; fi
     say "+ install $3 $2"
     if [ "$DRY_RUN" = 1 ]; then return 0; fi
     rm -f "$2.new"
@@ -252,6 +266,17 @@ setup() {
     if [ ! -f "$CONFIG" ]; then SETUP_CMD=$(quoted "$@"); fi
 }
 
+# shown COMMAND...: COMMAND quoted, without a leading "env -i NAME=value..." (the runs' environment).
+shown() {
+    if [ "$1" = env ] && [ "${2-}" = -i ]; then
+        shift 2
+        while [ $# -gt 0 ]; do
+            case $1 in *=*) shift ;; *) break ;; esac
+        done
+    fi
+    quoted "$@"
+}
+
 # ready CHECK...: true when the runs may start: there is a config and the
 # setup just passed its checks, or CHECK (the --check command) passes.
 ready() {
@@ -260,7 +285,7 @@ ready() {
     if [ -n "$SETUP_RC" ]; then
         [ "$SETUP_RC" = 0 ] || return 1
     else
-        say "+ $(quoted "$@")"
+        say "+ $(shown "$@")"
         if [ "$DRY_RUN" = 0 ]; then "$@" || return 1; fi
     fi
     READY=1
@@ -299,18 +324,30 @@ apply_line() {
     fi
 }
 
-# host_applies PYTHON ENVF: true when the SYNC_ARGS in ENVF make the runs apply, as the new
-# script reads them (with PYTHON).
-host_applies() {
-    [ -f "$2" ] && "$1" -I -B -c "$APPLY_CHECK" "$TMP" "$2" >/dev/null 2>&1
+# ask_args ASK...: runs the command ASK, which says how the runs read SYNC_ARGS: ARGS_RC 0 when
+# they apply, 3 when the script refuses them (ARGS_WHY: its reason), else 1.
+ask_args() {
+    ARGS_RC=0
+    ARGS_WHY=$("$@" 2>/dev/null) || ARGS_RC=$?
 }
 
-# compose_applies COMPOSE...: prints the step; true when the new script in the container of the
-# command COMPOSE says its runs apply (SYNC_ARGS as Compose reads env_file: " #" starts a comment).
+# args_ok ENVF: stops when the SYNC_ARGS in ENVF are refused: the runs would fail, only print or only check.
+args_ok() {
+    if [ "$ARGS_RC" = 3 ]; then die "SYNC_ARGS in $1 is refused: $ARGS_WHY"; fi
+}
+
+# host_applies PYTHON ENVF: exit 0 when the SYNC_ARGS in ENVF make the runs apply, as the new
+# script reads them (with PYTHON); 3 refused (the reason printed); else 1.
+host_applies() {
+    [ -f "$2" ] || return 1
+    "$1" -I -B -c "$APPLY_CHECK" "$TMP" "$2"
+}
+
+# compose_applies COMPOSE...: the same answer from the new script in the container of the command
+# COMPOSE (SYNC_ARGS as Compose reads env_file: " #" starts a comment); 1 in a dry run.
 compose_applies() {
-    say "+ ask the container whether SYNC_ARGS applies"
-    [ "$DRY_RUN" = 0 ] \
-        && "$@" run --rm -T --no-deps "$NAME" python -I -B -c "$COMPOSE_APPLY_CHECK" /app </dev/null >/dev/null 2>&1
+    [ "$DRY_RUN" = 0 ] || return 1
+    "$@" run --rm -T --no-deps "$NAME" python -I -B -c "$COMPOSE_APPLY_CHECK" /app </dev/null
 }
 
 # compose_running COMPOSE...: true when the container of the command COMPOSE
@@ -331,6 +368,7 @@ install_lxc() {
     ENVF=$ETC/sync.env
 
     get_release "$SCRIPT" "$NAME.service" "$NAME.timer"
+    no_folders "$APP/$SCRIPT" "$UNITS/$NAME.service" "$UNITS/$NAME.timer"
     # su without "-" keeps the caller's PATH, which may lack useradd and runuser.
     PATH=$PATH:/usr/sbin:/sbin
     if ! id unifisync >/dev/null 2>&1; then
@@ -345,7 +383,11 @@ install_lxc() {
     run chown 0:0 "$APP" "$APP/$SCRIPT" "$ETC" "$UNITS/$NAME.service" "$UNITS/$NAME.timer"
     run systemctl daemon-reload
     setup "$PY" "$APP/$SCRIPT" --setup -c "$CONFIG" --env-file "$ENVF"
-    if ready "$PY" "$APP/$SCRIPT" --check -c "$CONFIG" --env-file "$ENVF"; then
+    ask_args host_applies "$PY" "$ENVF"
+    # The service gets sync.env alone: no secrets, proxies or CA settings from this shell, only the locale.
+    if ready env -i PATH="$PATH" HOME="${HOME:-/}" ${LANG+"LANG=$LANG"} ${LC_ALL+"LC_ALL=$LC_ALL"} \
+            ${LC_CTYPE+"LC_CTYPE=$LC_CTYPE"} "$PY" "$APP/$SCRIPT" --check -c "$CONFIG" --env-file "$ENVF"; then
+        args_ok "$ENVF"
         # The check ran as root; the service runs as unifisync: it must read the
         # config and each CA file (verify_tls) it names.
         READ_RC=0
@@ -369,6 +411,7 @@ install_lxc() {
             say "User unifisync can't read $CONFIG or a CA file it names: chgrp unifisync and chmod 640 them, then: sh install.sh lxc"
         fi
     fi
+    args_ok "$ENVF"                 # a failed check too: runs set up before would read them as well
 
     say ""
     say "Next:"
@@ -376,7 +419,7 @@ install_lxc() {
     say "  Run one now:  systemctl start $NAME"
     say "  Logs:         journalctl -u $NAME"
     say "  Check:        $(quoted "$PY" "$APP/$SCRIPT" --check -c "$CONFIG" --env-file "$ENVF")"
-    apply_line "$ENVF" "SYNC_ARGS=--apply in $ENVF" host_applies "$PY" "$ENVF"
+    apply_line "$ENVF" "SYNC_ARGS=--apply in $ENVF" [ "$ARGS_RC" = 0 ]
 }
 
 install_docker() {
@@ -396,6 +439,7 @@ install_docker() {
     ENVF=$DIR/sync.env
 
     get_release "$SCRIPT" compose.yaml
+    no_folders "$DIR/$SCRIPT" "$DIR/compose.yaml" "$DIR/compose.yaml.sha256"
     make_dir "$DIR"
     # Whoever can write it could plant files the installer writes through.
     if [ -d "$DIR" ] && [ -n "$(find -H "$DIR" -prune \( -perm -0020 -o -perm -0002 \))" ]; then
@@ -471,13 +515,18 @@ install_docker() {
     if [ -f "$CONFIG" ]; then
         run "$@" pull || warn "docker compose pull failed: the image already here is used."
     fi
+    # Only with a config.toml: for a missing one, Docker would make a folder in its place.
+    ARGS_RC=1
+    if [ -f "$CONFIG" ] && [ -f "$ENVF" ]; then
+        say "+ ask the container whether SYNC_ARGS applies"
+        ask_args compose_applies "$@"
+    fi
     # Recreated, so the container sees the new files (bind mounts keep the old ones).
     if ready "$@" run --rm "$NAME" python "/app/$SCRIPT" --check -c /app/config.toml; then
+        args_ok "$ENVF"
         run "$@" up -d --force-recreate
     fi
-    # Only with a config.toml: for a missing one, Docker would make a folder in its place.
-    APPLY_ON=0
-    if [ -f "$CONFIG" ] && [ -f "$ENVF" ] && compose_applies "$@"; then APPLY_ON=1; fi
+    args_ok "$ENVF"                 # a failed check too: the container's next start would read them
 
     if [ -n "$COMPOSE_SET" ]; then
         COMPOSE_SET=${COMPOSE_SET# }
@@ -490,7 +539,7 @@ install_docker() {
     say "  Run one now:  docker compose restart"
     say "  Logs:         docker compose logs -f"
     say "  Check:        docker compose run --rm $NAME python /app/$SCRIPT --check -c /app/config.toml"
-    apply_line sync.env "SYNC_ARGS=--apply in sync.env, then docker compose up -d --force-recreate" [ "$APPLY_ON" = 1 ]
+    apply_line sync.env "SYNC_ARGS=--apply in sync.env, then docker compose up -d --force-recreate" [ "$ARGS_RC" = 0 ]
     say "  Config edits: docker compose restart after changing config.toml"
 }
 
@@ -506,6 +555,7 @@ install_opnsense() {
     ENVF=$APP/sync.env
 
     get_release "$SCRIPT" run.sh actions_unifisync.conf unifisync.inc
+    no_folders "$APP/$SCRIPT" "$APP/run.sh" "$ACTIONS/actions_unifisync.conf" "$PLUGINS/unifisync.inc"
     make_dir "$APP" 0755
     make_dir "$ACTIONS"
     make_dir "$PLUGINS"
@@ -517,14 +567,19 @@ install_opnsense() {
     # The runs read the config and sync.env as root, then go on as nobody (run.sh): the check too,
     # with a script that can (releases before have no --run-as).
     if grep -q -e '"--run-as"' "$TMP/$SCRIPT"; then set -- --run-as nobody; else set --; fi
-    # The 10-minute job only once the config passes the check: else every run fails.
-    if ready "$PY" "$APP/$SCRIPT" --check -c "$CONFIG" --env-file "$ENVF" "$@"; then
+    # The 10-minute job only once the config and SYNC_ARGS pass the checks: else every run fails.
+    # configd's runs get sync.env alone: the check too (only the locale from this shell).
+    ask_args host_applies "$PY" "$ENVF"
+    if ready env -i PATH="$PATH" HOME="${HOME:-/}" ${LANG+"LANG=$LANG"} ${LC_ALL+"LC_ALL=$LC_ALL"} \
+            ${LC_CTYPE+"LC_CTYPE=$LC_CTYPE"} "$PY" "$APP/$SCRIPT" --check -c "$CONFIG" --env-file "$ENVF" "$@" \
+            && [ "$ARGS_RC" != 3 ]; then
         put unifisync.inc "$PLUGINS/unifisync.inc" 0644
         run chown 0:0 "$PLUGINS/unifisync.inc"
     fi
     run service configd restart
     # configd's rc script waits at most 5 s for its socket; -w: up to 15 s more.
     run configctl -w 15 cron restart
+    args_ok "$ENVF"                 # after the restart: configd reads the action file just put
 
     say ""
     say "Next:"
@@ -532,11 +587,11 @@ install_opnsense() {
     say "  Run one now:  configctl unifisync run"
     say "  Logs:         System > Log Files > General, filter $NAME"
     say "  Check:        $(quoted "$PY" "$APP/$SCRIPT" --check -c "$CONFIG" --env-file "$ENVF" "$@")"
-    apply_line "$ENVF" "SYNC_ARGS=--apply in $ENVF" host_applies "$PY" "$ENVF"
+    apply_line "$ENVF" "SYNC_ARGS=--apply in $ENVF" [ "$ARGS_RC" = 0 ]
 }
 
 main() {
-    MODE='' RELEASE='' DIR='' WGET_FOLLOWS='' DRY_RUN=0 NO_SETUP=0 TMP='' SETUP_RC='' SETUP_CMD='' READY=0 NO_READ='' READ_RC=0
+    MODE='' RELEASE='' DIR='' WGET_FOLLOWS='' DRY_RUN=0 NO_SETUP=0 TMP='' SETUP_RC='' SETUP_CMD='' READY=0 NO_READ='' READ_RC=0 ARGS_RC=1 ARGS_WHY=
     while [ $# -gt 0 ]; do
         case $1 in
             lxc | docker | opnsense)

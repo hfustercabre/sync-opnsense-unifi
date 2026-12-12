@@ -123,8 +123,8 @@ the URL above.)
 The installer downloads the files of one release, checks them against its `SHA256SUMS`, puts
 them in place and, the first time, starts the guided setup: addresses, keys (hidden), site,
 jobs, the LAN cards carrying the VLANs, alerts. Each sign-in is tested as you go. Then it runs
-the check and one dry run, and starts the 10-minute runs only if the check passed (on a later
-run of the installer, it checks again first). Its last lines say how to run one
+the check and one dry run, and starts the 10-minute runs only if the check passed and the script
+takes `SYNC_ARGS` (on a later run of the installer, it checks again first). Its last lines say how to run one
 now, read the logs and switch to `--apply` (or that it is on).
 
 Runs stay dry runs (they only log the plan) until `SYNC_ARGS=--apply` is set in `sync.env`.
@@ -165,7 +165,8 @@ Notes:
   status `226/NAMESPACE`, allow nesting for the container on its host.
 - `sync.env`: one `KEY=value` per line (no `export`), UTF-8 without a byte-order mark; values
   can't hold spaces (but `SYNC_ARGS=--apply --only vlans` works), quotes or `` \ $ ` ; & | < > ( ) ``,
-  or start with `~`.
+  or start with `~` (`--check --env-file`, the LXC and OPNsense installers' checks and
+  OPNsense's runs refuse a `\`).
 
 To remove it:
 

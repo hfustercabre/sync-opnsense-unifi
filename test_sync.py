@@ -161,6 +161,16 @@ class PlanVlans(unittest.TestCase):
         self.assertEqual([(a.op, a.payload["vlan"]) for a in p.actions], [("create", 10), ("create", 20)])
         self.assertFalse(any("30" in n for n in p.notes), p.notes)
 
+    def test_networks_left_out_by_the_config_are_not_called_stale(self):
+        opn = [*self.opn, {"if": "vtnet0", "tag": "40", "descr": "WAN2"}]
+        unifi = official([{"id": f"n{t}", "name": n, "management": "UNMANAGED", "vlanId": t, "enabled": True}
+                          for t, n in ((30, "mgmt"), (40, "wan2"), (99, "old"))])
+        p = s.plan_vlans(opn, unifi, {"parents": ["vtnet1"], "exclude_tags": [30]})
+        self.assertEqual([n for n in p.notes if "UniFi network" in n], [
+            "UniFi network 'mgmt' (VLAN 30): left out by vlans.exclude_tags",
+            "UniFi network 'wan2' (VLAN 40): left out by vlans.parents",
+            "UniFi network 'old' (VLAN 99) has no matching OPNsense VLAN. Left as is; delete it in UniFi if it is stale."])
+
     def test_rename_off_keeps_the_name(self):
         unifi = official([{"id": "a", "name": "iot-old", "management": "UNMANAGED", "vlanId": 10, "enabled": True}])
         cfg = {"parents": ["vtnet1"], "rename": False, "dhcp_guard": "10.20.{vlan}.1"}
@@ -291,11 +301,26 @@ class PlanNamesToUnifi(unittest.TestCase):
 
     def test_no_create_and_description_names(self):
         hosts = [{"host": "tv", "hwaddr": "aa:aa:aa:aa:aa:01", "descr": "Living room TV"},
-                 {"host": "nas", "hwaddr": "aa:aa:aa:aa:aa:02", "descr": "unifi-sync:aa:aa:aa:aa:aa:02"}]
+                 {"host": "nas", "hwaddr": "aa:aa:aa:aa:aa:02", "descr": "NAS"}]
         clients = [{"_id": "c1", "mac": "aa:aa:aa:aa:aa:01", "name": ""},
                    {"_id": "c2", "mac": "aa:aa:aa:aa:aa:02", "name": "x"}]
         p = s.plan_names_to_unifi(hosts, clients, [], {"name_from": "description", "create_missing": False})
-        self.assertEqual({(a.ref, a.payload["name"]) for a in p.actions}, {("c1", "Living room TV"), ("c2", "nas")})
+        self.assertEqual({(a.ref, a.payload["name"]) for a in p.actions}, {("c1", "Living room TV"), ("c2", "NAS")})
+
+    def test_entries_of_the_old_direction_are_skipped(self):
+        # Written by names.direction = "unifi_to_opnsense": their host is a slug of the UniFi name.
+        macs = ["aa:aa:aa:aa:aa:01", "aa:aa:aa:aa:aa:02"]
+        hosts = [{"host": "zoes-iphone-15", "hwaddr": m, "descr": s.HOST_MARK + m} for m in macs]
+        clients = [{"_id": f"c{i}", "mac": m, "name": "Zo\u00eb's iPhone 15"} for i, m in enumerate(macs)]
+        for name_from in ("host", "description"):
+            for n in (1, 2):
+                with self.subTest(name_from=name_from, n=n):
+                    p = s.plan_names_to_unifi(hosts[:n], clients, self.groups, {"name_from": name_from})
+                    self.assertEqual(p.actions, [])
+                    entries, them = ("1 Hosts entry", "it") if n == 1 else (f"{n} Hosts entries", "them")
+                    note = (f'names: {entries} made by names.direction = "unifi_to_opnsense" skipped '
+                            f"(delete {them} if that direction is no longer used)")
+                    self.assertEqual(p.notes, [note])
 
     def test_multi_mac_and_conflicts(self):
         hosts = [{"host": "phone", "hwaddr": "aa:aa:aa:aa:aa:01,aa:aa:aa:aa:aa:02"},
@@ -403,6 +428,101 @@ class PlanNamesToOpnsense(unittest.TestCase):
         self.assertEqual(len(p.actions), 3)
         self.assertFalse(any("already reserves" in n for n in p.notes), p.notes)
 
+    def test_own_entry_edited_to_another_mac_is_the_users(self):
+        # Its MAC edited by hand: the entry is the user's now, never updated or removed, and its
+        # client gets no second entry on that address; the marked device may get a new one.
+        a, b = "00:11:22:33:44:01", "00:11:22:33:44:02"
+        lab = {"mac": a, "name": "Lab", "use_fixedip": True, "fixed_ip": "10.0.0.6"}
+        cam = {"mac": b, "name": "Cam", "use_fixedip": True, "fixed_ip": "10.0.0.7"}
+        own = {"uuid": "h2", "host": "lab", "domain": "home.arpa", "ip": "10.0.0.6", "hwaddr": a,
+               "descr": s.HOST_MARK + b}
+        edited = f"names: Hosts entry lab holds {a}, not the device in its mark ({b}): left alone; fix the MAC or delete its description"
+        for clients in ([lab], [lab, cam]):                     # the marked device gone, or still named
+            with self.subTest(named=len(clients)):
+                p = s.plan_names_to_opnsense(clients, [], [own], self.cfg)
+                self.assertFalse([x for x in p.actions if x.ref == "h2"], p.actions)
+                self.assertEqual([(x.op, x.payload.get("hwaddr")) for x in p.actions],
+                                 [("create", b)] * (len(clients) - 1))
+                self.assertEqual(p.notes, [edited, f"Lab ({a}): skipped, it already has a hand-made Dnsmasq host entry"])
+
+    def test_entries_that_stay_keep_their_names(self):
+        # An own entry left as it is (its device no longer named with prune off, or skipped this run)
+        # keeps its name: another device named the same gets the fallback name, not a second entry.
+        x, y = "00:11:22:33:44:02", "00:11:22:33:44:01"
+        door = {"uuid": "u2", "host": "door", "domain": "home.arpa", "ip": "10.0.0.5", "hwaddr": x,
+                "descr": s.HOST_MARK + x}
+        hand = {"uuid": "h1", "host": "lab", "domain": "home.arpa", "ip": "10.0.0.9", "hwaddr": "00:11:22:33:44:99",
+                "descr": ""}
+        fallback = f"door-{y.replace(':', '')[-4:]}"
+        cases = (("not named, prune off", [], dict(self.cfg, prune=False)),
+                 ("skipped", [{"mac": x, "name": "Door", "use_fixedip": True, "fixed_ip": "10.0.0.9"}], self.cfg))
+        for what, more, cfg in cases:
+            with self.subTest(what):
+                clients = [{"mac": y, "name": "Door", "use_fixedip": True, "fixed_ip": "10.0.0.7"}] + more
+                p = s.plan_names_to_opnsense(clients, [], [door, hand], cfg)
+                self.assertEqual([(a.op, a.payload.get("host")) for a in p.actions], [("create", fallback)])
+
+    def test_a_renamed_entrys_name_passes_on_the_next_run(self):
+        # A's entry door is renamed gate while B is named Door: B takes door-xxxx, then door.
+        a, b = "00:11:22:33:44:01", "00:11:22:33:44:02"
+        clients = [{"mac": a, "name": "Gate", "use_fixedip": True, "fixed_ip": "10.0.0.5"},
+                   {"mac": b, "name": "Door", "use_fixedip": True, "fixed_ip": "10.0.0.6"}]
+        hosts = [{"uuid": "u1", "host": "door", "domain": "home.arpa", "ip": "10.0.0.5", "hwaddr": a,
+                  "descr": s.HOST_MARK + a}]
+        p = s.plan_names_to_opnsense(clients, [], hosts, self.cfg)
+        self.assertEqual([(x.op, x.payload["host"]) for x in p.actions], [("update", "gate"), ("create", "door-4402")])
+        hosts = [dict(hosts[0], host="gate"), {"uuid": "u2", "host": "door-4402", "domain": "home.arpa",
+                                               "ip": "10.0.0.6", "hwaddr": b, "descr": s.HOST_MARK + b}]
+        p = s.plan_names_to_opnsense(clients, [], hosts, self.cfg)
+        self.assertEqual([(x.op, x.ref, x.payload["host"]) for x in p.actions], [("update", "u2", "door")])
+        p = s.plan_names_to_opnsense(clients, [], [hosts[0], dict(hosts[1], host="door")], self.cfg)
+        self.assertEqual(p.actions, [])
+
+    def test_words_after_the_mark_keep_the_entry_the_devices(self):
+        a = "00:11:22:33:44:01"
+        own = {"uuid": "u1", "host": "cam", "domain": "home.arpa", "ip": "10.0.0.5", "hwaddr": a,
+               "descr": f"{s.HOST_MARK}{a} kitchen"}
+        clients = [{"mac": a, "name": "Cam"}]
+        leases = [{"hwaddr": a, "address": "10.0.0.5", "expire": "0"}]
+        for reserve in (True, False):
+            with self.subTest(reserve_ip=reserve):
+                p = s.plan_names_to_opnsense(clients, leases, [own], dict(self.cfg, reserve_ip=reserve))
+                self.assertEqual([x.op for x in p.actions if x.op != "update"], [])     # no create, no remove
+                self.assertTrue(all(x.ref == "u1" for x in p.actions), p.actions)
+
+    def test_one_mark_on_several_entries_leaves_them_alone(self):
+        a, b, c = "00:11:22:33:44:01", "00:11:22:33:44:02", "00:11:22:33:44:03"
+        hosts = [{"uuid": "u1", "host": "cam", "domain": "home.arpa", "ip": "10.0.0.5", "hwaddr": a,
+                  "descr": s.HOST_MARK + a},
+                 {"uuid": "u2", "host": "door", "domain": "home.arpa", "ip": "10.0.0.6", "hwaddr": a,
+                  "descr": s.HOST_MARK + a}]                   # a copy, MAC and mark as they were
+        clients = [{"mac": a, "name": "Cam"}, {"mac": b, "name": "Door"},
+                   {"mac": c, "name": "Hall", "use_fixedip": True, "fixed_ip": "10.0.0.5"}]
+        leases = [{"hwaddr": a, "address": "10.0.0.5"}, {"hwaddr": b, "address": "10.0.0.6"}]
+        note = f"names: Hosts entries cam, door both carry the mark for {a}: left alone; delete the copy or its description"
+        for named in (clients, clients[1:]):                    # a named, or no longer named (no prune)
+            for reserve in (True, False):
+                with self.subTest(named=len(named), reserve_ip=reserve):
+                    p = s.plan_names_to_opnsense(named, leases, hosts, dict(self.cfg, reserve_ip=reserve))
+                    self.assertFalse(any(x.ref in ("u1", "u2") for x in p.actions), p.actions)
+                    self.assertFalse(any(x.payload.get("hwaddr") in (a, b) for x in p.actions), p.actions)
+                    self.assertEqual(p.notes.count(note), 1, p.notes)
+                    if reserve:                                 # they still reserve their addresses
+                        self.assertEqual(p.actions, [])
+                        self.assertIn(f"Hall ({c}): skipped, OPNsense already reserves 10.0.0.5 for another device",
+                                      p.notes)
+        # The copies keep their names: another device gets its own (with no reservation to stop it).
+        p = s.plan_names_to_opnsense(clients, leases, hosts, dict(self.cfg, reserve_ip=False))
+        self.assertEqual([x.payload["host"] for x in p.actions if x.op == "create" and b in x.summary],
+                         [f"door-{b.replace(':', '')[-4:]}"])
+        # The copy edited to the other device's MAC is the user's entry; the first is the device's again.
+        hosts[1]["hwaddr"] = b
+        p = s.plan_names_to_opnsense(clients, leases, hosts, self.cfg)
+        self.assertNotIn(note, p.notes)
+        self.assertIn(f"names: Hosts entry door holds {b}, not the device in its mark ({a}): left alone; "
+                      "fix the MAC or delete its description", p.notes)
+        self.assertFalse(any(x.ref == "u2" for x in p.actions), p.actions)
+
     def test_odd_rows(self):
         # A client without a MAC is passed over; a name with nothing a host name can hold, and an
         # IPv6 lease only, are notes.
@@ -425,15 +545,15 @@ class PlanNamesToOpnsense(unittest.TestCase):
         self.assertEqual(p.actions, [])
 
     def test_suffixed_name_in_use_is_skipped(self):
-        # Three "TV"s whose MACs end alike: the third would be a second tv-1234.
+        # Three "TV"s whose MACs end alike: the third's entry keeps tv-1234, so the second waits.
         macs = ["aa:aa:aa:aa:12:34", "bb:bb:bb:bb:12:34", "cc:cc:cc:cc:12:34"]
         clients = [{"mac": m, "name": "TV"} for m in macs]
         leases = [{"hwaddr": m, "address": f"192.168.10.{i}"} for i, m in enumerate(macs, 1)]
         hosts = [{"uuid": "h3", "host": "tv-1234", "domain": "home.arpa", "ip": "192.168.10.3",
                   "hwaddr": macs[2], "descr": f"unifi-sync:{macs[2]}"}]
         p = s.plan_names_to_opnsense(clients, leases, hosts, self.cfg)
-        self.assertEqual([(a.op, a.payload.get("host")) for a in p.actions], [("create", "tv"), ("create", "tv-1234")])
-        self.assertIn(f"TV ({macs[2]}): skipped, hostname tv-1234 is already used", p.notes)   # h3 kept
+        self.assertEqual([(a.op, a.payload.get("host")) for a in p.actions], [("create", "tv")])
+        self.assertIn(f"TV ({macs[1]}): skipped, hostname tv-1234 is already used", p.notes)   # h3 kept
 
     def test_several_leases_for_one_mac(self):
         # The newest lease wins (0: never ends); without lease times, the first address. Row order doesn't matter.
@@ -719,6 +839,40 @@ class ApplyReloads(unittest.TestCase):
         self.assertIn("dnsmasq HTTP 500; apply it in OPNsense: Services > Dnsmasq DNS & DHCP > Apply",
                       str(ctx.exception))
         self.assertIn("alias HTTP 500; apply it in OPNsense: Firewall > Aliases > Apply", str(ctx.exception))
+
+    def test_output_gone_after_a_reload_still_runs_the_next(self):
+        # The pipe closed after the writes: the line after the Dnsmasq reload must not skip the aliases'.
+        opn, calls = self.opn({})
+
+        class Gone(io.StringIO):
+            def write(self, text):
+                if "apply_dnsmasq" in calls:
+                    raise BrokenPipeError(32, "Broken pipe")
+                return super().write(text)
+        plan = s.Plan([s.Action("names", "create", "add host", {"host": "h"}),
+                       s.Action("aliases", "update", "set a", {"name": "a"}, ref="a1")])
+        with redirect_stdout(Gone()):
+            s.apply(plan, opn, None, None, "unifi_to_opnsense")
+        self.assertEqual(calls, ["add_host", "set_alias", "apply_dnsmasq", "apply_aliases"])
+
+    def test_output_gone_keeps_a_bugs_own_error(self):
+        # A bug in a write, a failed reload, then a dead stderr: the bug's error goes on up, not the pipe's.
+        opn, calls = self.opn({"apply_dnsmasq": "dnsmasq HTTP 500"})
+
+        class Gone(io.StringIO):
+            def write(self, text):
+                raise BrokenPipeError(32, "Broken pipe")
+
+        def bug(*a):
+            calls.append("set_alias")
+            raise TypeError("a bug")
+        opn.set_alias = bug
+        plan = s.Plan([s.Action("names", "create", "add host", {"host": "h"}),
+                       s.Action("aliases", "update", "set a", {"name": "a"}, ref="a1")])
+        with mock.patch.object(s, "RELOAD_RETRY", 0), redirect_stdout(io.StringIO()), \
+                redirect_stderr(Gone()), self.assertRaises(TypeError):
+            s.apply(plan, opn, None, None, "unifi_to_opnsense")
+        self.assertEqual(calls, ["add_host", "set_alias", "apply_dnsmasq", "apply_dnsmasq", "apply_aliases"])
 
     def test_sigterm_ends_the_wait_before_a_second_try(self):
         # Stopped while waiting: no second try, the next reload still runs, the error says how to apply.
@@ -2030,6 +2184,35 @@ class EndToEnd(FakeServers):
         self.assertIn("/hc/fail", paths)
         self.assertIn("unexpected KeyError", paths.get("/homelab-topic", ""))
 
+    def test_main_check_unexpected_error_is_one_line_no_alert(self):
+        FakeAlerts.got = []
+        with mock.patch.object(s, "check", side_effect=KeyError("x")):
+            rc, out, err = self.run_main(self.with_alerts(), "--check")
+        self.assertEqual(rc, 1, out + err)
+        self.assertEqual(err, "error: unexpected KeyError: 'x'\n")
+        self.assertEqual(FakeAlerts.got, [])
+
+    def test_main_alert_goes_when_the_output_is_gone(self):
+        # run.sh's logger gone: a print to the closed pipe must not stop the alert.
+        class Gone(io.StringIO):
+            def write(self, text):
+                raise BrokenPipeError(32, "Broken pipe")
+        alerts = self.with_alerts()
+        warned = dict(alerts, alerts={"healthchecks_url": "env:SURELY_UNSET_44", "ntfy_url": self.a_url + "/topic"})
+        for cfg, error, sent in ((alerts, s.ApiError("x"), "/hc/fail"), (alerts, KeyError("x"), "/hc/fail"),
+                                 (alerts, BrokenPipeError(32, "Broken pipe"), "/hc/fail"),
+                                 (warned, s.ApiError("x"), "/topic")):       # after a warning
+            with self.subTest(error=error, sent=sent), tempfile.TemporaryDirectory() as d:
+                FakeAlerts.got = []
+                path = os.path.join(d, "config.toml")
+                with open(path, "w") as f:
+                    f.write(to_toml(cfg))
+                with mock.patch.object(s, "run", side_effect=error), redirect_stdout(Gone()), \
+                        redirect_stderr(Gone()):
+                    rc = s.main(["-c", path])
+                self.assertEqual(rc, 1)
+                self.assertIn(sent, [p for p, _, _ in FakeAlerts.got])
+
     def test_main_safety_stop_alerts_with_reason(self):
         cfg = self.with_alerts()
         cfg["max_changes"] = 1
@@ -2068,6 +2251,21 @@ class EndToEnd(FakeServers):
         self.assertEqual(rc, 1)
         self.assertEqual(err.getvalue(), f"error: cannot read config {path}: not UTF-8\n")
 
+    def test_main_config_tomllib_cannot_read_is_an_error_not_a_traceback(self):
+        # Besides TOMLDecodeError, tomllib raises ValueError (int's digit limit) and RecursionError.
+        for text, why in (("max_deletes = " + "1" * 4301, "Exceeds the limit"),
+                          ("x = " + "[" * 1000 + "]" * 1000, "maximum recursion depth")):
+            with self.subTest(why=why), tempfile.TemporaryDirectory() as d:
+                path = os.path.join(d, "config.toml")
+                with open(path, "w") as f:
+                    f.write(text + "\n" + to_toml(self.cfg))
+                out, err = io.StringIO(), io.StringIO()
+                with redirect_stdout(out), redirect_stderr(err):
+                    rc = s.main(["-c", path])
+                self.assertEqual(rc, 1)
+                self.assertTrue(err.getvalue().startswith(f"error: cannot read config {path}: "), err.getvalue())
+                self.assertIn(why, err.getvalue())
+
     def test_main_output_keeps_its_order_through_a_pipe(self):
         # Under systemd and run.sh stdout is a pipe: the plan lines must not come after the error.
         cfg = dict(self.cfg, unifi=dict(self.cfg["unifi"], url="http://127.0.0.1:9"))
@@ -2085,6 +2283,23 @@ class EndToEnd(FakeServers):
         note = lines.index("note: switched off in the config, skipped: aliases")
         error = next(i for i, x in enumerate(lines) if x.startswith("error: "))
         self.assertLess(note, error, done.stdout)
+
+    def test_main_name_stdout_cannot_encode_is_escaped(self):
+        # A Latin-1 locale (Python 3.11): a name it can't show must not fail a run or --check.
+        def show(*args, **kwargs):
+            print("C\u00e1mara \U0001f4f7")
+            return 0
+        for target, args in (("run", ()), ("check", ("--check",))):
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as d:
+                path = os.path.join(d, "config.toml")
+                with open(path, "w") as f:
+                    f.write(to_toml(self.cfg))
+                out, err = io.TextIOWrapper(io.BytesIO(), encoding="latin-1"), io.StringIO()
+                with mock.patch.object(s, target, show), redirect_stdout(out), redirect_stderr(err):
+                    rc = s.main(["-c", path, *args])
+                out.flush()
+                self.assertEqual(rc, 0, err.getvalue())
+                self.assertIn(b"C\xe1mara \\U0001f4f7\n", out.buffer.getvalue())
 
     def test_main_secret_after_env_is_not_shown(self):
         # The secret itself written after "env:": not in the error nor in the alerts.
@@ -2203,6 +2418,11 @@ class EndToEnd(FakeServers):
         self.assertEqual(out, "note  switched off in the config, skipped: aliases\n"
                               "FAIL  no jobs switched on -> switch one on in the config\n")
         self.assertNotIn("max_deletes", err)
+        # An --only that names no job: the option is the cause, not the config.
+        rc, out, err = self.run_main(self.cfg, "--check", "--only", ",")
+        self.assertEqual(rc, 1, out + err)
+        self.assertNotIn("switch one on in the config", out)
+        self.assertIn("--only names no job", out + err)
 
     def test_sigterm_during_a_run_alerts_and_exits_143(self):
         guard = self.sigterm_guard()
@@ -2351,16 +2571,18 @@ class EndToEnd(FakeServers):
 
     def test_main_no_job_to_run_is_an_error(self):
         off = dict(self.with_alerts(), vlans={"enabled": False}, names={"enabled": False})
-        for cfg, args in ((off, ()), (self.with_alerts(), ("--only", "")), (self.with_alerts(), ("--only", ",")),
-                          (self.with_alerts(), ("--only", "aliases"))):              # aliases: off by default
+        none = "--only names no job"
+        for cfg, args, why in ((off, (), "no jobs switched on"), (self.with_alerts(), ("--only", ""), none),
+                               (self.with_alerts(), ("--only", ","), none),
+                               (self.with_alerts(), ("--only", "aliases"), "no jobs switched on")):  # aliases: off by default
             with self.subTest(args=args):
                 FakeAlerts.got, FakeOPNsense.calls = [], []
                 rc, out, err = self.run_main(cfg, *args)
                 self.assertEqual(rc, 1, out + err)
-                self.assertIn("error: no jobs switched on\n", err)
+                self.assertIn(f"error: {why}\n", err)
                 self.assertNotIn("in sync", out)
                 alerts = {p: b for p, _, b in FakeAlerts.got}
-                self.assertEqual(alerts.get("/homelab-topic"), "error: no jobs switched on")
+                self.assertEqual(alerts.get("/homelab-topic"), f"error: {why}")
                 self.assertIn("/hc/fail", alerts)
                 self.assertEqual(FakeOPNsense.calls, [])
 
@@ -2440,7 +2662,9 @@ class EnvFile(unittest.TestCase):
 
     def test_refuses_what_the_runs_would_misread(self):
         # sh fails on a byte-order mark (OPNsense); systemd ignores 'export' lines (LXC).
-        for text, msg in (("\ufeffA=1\n", "byte-order mark"), ("A=1\nexport B=2\n", "line 2: no 'export'")):
+        # A backslash: systemd reads it as an escape, Compose keeps it.
+        for text, msg in (("\ufeffA=1\n", "byte-order mark"), ("A=1\nexport B=2\n", "line 2: no 'export'"),
+                          ("A=1\nB=a\\b\n", "line 2: B: no backslashes")):
             with self.subTest(text=text):
                 with self.assertRaises(s.ConfigError) as ctx:
                     s.read_env_file(self.write(text))
@@ -2495,6 +2719,27 @@ class EnvFile(unittest.TestCase):
                                   ("--only", False)):
                 with self.subTest(args=args):
                     self.assertEqual(s.sync_args_apply(args), applies)
+        self.assertEqual((out.getvalue(), err.getvalue()), ("", ""))       # nothing printed
+
+    def test_sync_args_refused_says_why(self):
+        # install.sh stops on a value every run would stop at, or that makes them only print or check;
+        # no --apply: not refused.
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            for args, why in (("--apply", None), ("", None), ("--only names", None),
+                              ("--apply --help", "the runs would only print the help or the version"),
+                              ("--version", "the runs would only print the help or the version"),
+                              ("--only vlan", "unknown job(s): vlan"),
+                              ("--only names,", None),
+                              ("--only ,", "--only names no job"), ("--only=", "--only names no job"),
+                              ("--check", "--check is not for the scheduled runs"),
+                              ("--setup", "--setup is not for the scheduled runs"),
+                              ("--aply", "unrecognized arguments: --aply"),
+                              ("--apply # since May", "unrecognized arguments: # since May"),
+                              ("--only", "argument --only: expected one argument"),
+                              ("--apply --setup", "argument --setup: not allowed with argument --apply")):
+                with self.subTest(args=args):
+                    self.assertEqual(s.sync_args_refused(args), why)
         self.assertEqual((out.getvalue(), err.getvalue()), ("", ""))       # nothing printed
 
 
@@ -2644,6 +2889,14 @@ class Check(FakeServers):
             self.cfg["vlans"]["enabled"] = False
             rc, out = self.check()
             self.assertEqual(rc, 0, out)
+
+    def test_network_version_read_as_runs_read_it(self):
+        # --check and the runs agree on odd versions: "9" or 9 is too old, Unicode digits name none.
+        for version, old in (("9", True), (9, True), ("٩.1", False)):
+            with self.subTest(version=version), mock.patch.object(FakeUniFi, "version", version):
+                rc, out = self.check()
+                self.assertEqual(rc, 1 if old else 0, out)
+                self.assertEqual("the vlans job needs 10.0 or later" in out, old, out)
 
     def test_api_key_needs_no_root_page(self):
         # Newer UniFi OS firmware redirects / (not to /manage): a key proves UniFi OS anyway.
@@ -2953,6 +3206,18 @@ class Check(FakeServers):
                     self.assertEqual(rc, 1, out + err)
                     self.assertIn(f"error: {text}", err)
 
+    def test_ca_file_path_with_a_control_character_is_refused(self):
+        # TOML's "\u0000": ssl would raise ValueError (embedded null byte).
+        for section in ("opnsense", "unifi"):
+            for args in ((), ("--check",)):
+                with self.subTest(section=section, args=args):
+                    cfg = dict(self.cfg, **{section: dict(self.cfg[section], url="https://127.0.0.1:9",
+                                                          verify_tls="/etc/ca\0.pem")})
+                    rc, out, err = self.run_main(cfg, *args)
+                    self.assertEqual(rc, 1, out + err)
+                    self.assertIn(f"error: config: {section}.verify_tls holds a line break or control character",
+                                  err)
+
     def test_verify_tls_of_another_type_is_refused(self):
         for section in ("opnsense", "unifi"):
             for args in ((), ("--check",)):
@@ -3041,6 +3306,11 @@ class Robustness(FakeServers):
             s.UniFiClassic(url, username="u", password="p")
         self.assertIn("no time left after SIGTERM", str(ctx.exception))
         self.assertEqual(Root.got, 1)
+
+    def test_unifi_os_probe_of_a_lone_surrogate_is_no_crash(self):
+        # "\ud800" in a JSON string parses, but can't be encoded.
+        url = self.odd_server(200, raw=b'"\\ud800"')
+        self.assertTrue(s.UniFiClassic(url, username="u", password="p").unifi_os)
 
     def test_unifi_os_probe_sends_no_accept_and_keeps_no_cookies(self):
         # As 0.1.2 and other clients probe: a JSON Accept could change the answer, the root page's
@@ -3655,6 +3925,26 @@ class Robustness(FakeServers):
         url = self.odd_server(200, raw=b"[" * 100000 + b"]" * 100000)
         self.assertEqual(s.Http(url).request("GET", "/x")[0], 200)
 
+    def test_answer_too_deep_to_print_is_an_unexpected_answer(self):
+        # 3.14+ parse nesting that json.dumps and str() can't print back: kept as text, refused as odd.
+        deep = b'{"a": ' * 80000 + b"1" + b"}" * 80000
+        url = self.odd_server(200, raw=b'{"rows": [{"descr": ' + deep + b"}]}")
+        self.assertIsInstance(s.Http(url).request("POST", "/x")[2], str)
+        with self.assertRaises(s.ApiError) as ctx:
+            s.OPNsense(url, "k", "s").vlans()
+        self.assertIn("unexpected answer", str(ctx.exception))
+        for depth, kind in ((s.MAX_DEPTH, list), (s.MAX_DEPTH + 1, str)):
+            url = self.odd_server(200, raw=b"[" * depth + b"]" * depth)
+            self.assertIsInstance(s.Http(url).request("GET", "/x")[2], kind)
+
+    def test_depth_check_of_a_long_flat_answer_takes_little_memory(self):
+        import tracemalloc
+        flat = [0] * 200_000
+        tracemalloc.start()
+        self.addCleanup(tracemalloc.stop)
+        self.assertFalse(s.too_deep({"rows": flat}))
+        self.assertLess(tracemalloc.get_traced_memory()[1], 100_000)        # bytes: not one per value
+
     def test_official_api_paging_stops(self):
         official = s.UniFiOfficial("http://127.0.0.1:9", "key")
         calls = []
@@ -4266,6 +4556,19 @@ class Setup(FakeServers):
             self.assertEqual(f.read(), "old sync.env")
         self.assertIn("SYNC_ARGS", s.read_env_file(self.env))
 
+    def test_written_sync_env_names_its_rules(self):
+        # As the example does: the values read_env_file refuses are named in the file itself.
+        self.assertIn("# no quotes or backslashes, no spaces around", s.env_text({}))
+
+    def test_unreadable_old_sync_env_says_the_run_settings_are_not_kept(self):
+        with open(self.env, "w") as f:
+            f.write("SYNC_ARGS=--apply\nUNIFI_PASS=a\\b\n")       # a backslash: refused
+        rc, out, _ = self.setup("y", *self.happy())
+        self.assertEqual(rc, 0, out)
+        self.assertRegex(out, r"\nCouldn't read the old sync\.env \(.*backslash.*\): SYNC_ARGS and "
+                              r"SYNC_INTERVAL not kept\.\n")
+        self.assertEqual(s.read_env_file(self.env)["SYNC_ARGS"], "")
+
     def test_new_sync_env_keeps_the_run_settings(self):
         # The setup asks for neither: a second --setup keeps how and how often Docker runs.
         with open(self.env, "w") as f:
@@ -4613,6 +4916,32 @@ class Setup(FakeServers):
         self.assertIn("UniFi: no sites found. Nothing written.", out)
         self.assertEqual(os.listdir(self.dir.name), [])
 
+    def test_odd_site_lists_write_nothing(self):
+        # A site field that isn't text would be written as `site = 5` or invalid TOML.
+        for odd in ({"a": 1}, 5, float("nan")):
+            for key in ("internalReference", "id", "name"):
+                row = {"id": "x", "internalReference": "default", "name": "Default", key: odd}
+                with self.subTest(odd=odd, key=key), mock.patch.object(s.UniFiOfficial, "_paged", return_value=[row]):
+                    rc, out, _ = self.setup(*self.happy())
+                    self.assertEqual(rc, 1, out)
+                    self.assertIn("unexpected answer", out)
+                    self.assertTrue(out.endswith(" Nothing written.\n"), out)
+                    self.assertEqual(os.listdir(self.dir.name), [])
+        request = s.Http.request
+        answers = list(self.happy())
+        answers[4:5] = ["", "u", "p"]                       # local admin: the classic list
+        for rows in (["default"], [{"name": "default", "desc": 5}], [{"name": {"a": 1}}]):
+            def odd_sites(http, method, path, *args, rows=rows, **kwargs):
+                if path.endswith("/api/self/sites"):
+                    return 200, {}, {"data": rows}
+                return request(http, method, path, *args, **kwargs)
+            with self.subTest(rows=rows), mock.patch.object(s.Http, "request", odd_sites):
+                rc, out, _ = self.setup(*answers)
+                self.assertEqual(rc, 1, out)
+                self.assertIn("api/self/sites: unexpected answer", out)
+                self.assertTrue(out.endswith(" Nothing written.\n"), out)
+                self.assertEqual(os.listdir(self.dir.name), [])
+
     def test_answer_that_is_not_yes_or_no_asked_again(self):
         answers = list(self.happy())
         answers[5:5] = ["sure"]                             # the vlans question
@@ -4635,6 +4964,19 @@ class Setup(FakeServers):
         self.assertEqual(rc, 1, out)
         self.assertIn("error: UniFi GET stat/sta: HTTP 502", out)
         self.assertTrue(os.path.exists(self.config) and os.path.exists(self.env))
+
+    def test_unexpected_error_after_writing_is_no_traceback(self):
+        for name, error, line in (
+                ("load_config", tomllib.TOMLDecodeError("Invalid value"),
+                 f"error: cannot read config {self.config}: Invalid value\n"),
+                ("load_config", ValueError("odd"), "error: unexpected ValueError: odd\n"),
+                ("check", RuntimeError("boom"), "error: unexpected RuntimeError: boom\n")):
+            with self.subTest(name=name, error=error), mock.patch.object(s, name, side_effect=error):
+                replace = ("y",) if os.path.exists(self.config) else ()      # "Replace …?" from the 2nd on
+                rc, out, _ = self.setup(*replace, *self.happy())
+                self.assertEqual(rc, 1, out)
+                self.assertTrue(out.endswith(line), out)
+                self.assertTrue(os.path.exists(self.config) and os.path.exists(self.env))
 
     def test_key_refused_for_names_signs_in_on_unifi_os(self):
         # The key proved UniFi OS: no root-page probe, which newer firmware redirects.
@@ -4751,6 +5093,20 @@ class Setup(FakeServers):
                 self.assertEqual((out.getvalue(), feed.prompts), ("", []))
                 self.assertEqual(os.listdir(self.dir.name), [])
 
+    def test_folder_for_config_or_env_is_refused(self):
+        # Replacing it would move the folder to .bak and narrow it to a file's mode.
+        folder = os.path.join(self.dir.name, "conf")
+        os.mkdir(folder)
+        for argv in (["-c", folder, "--env-file", self.env], ["-c", self.config, "--env-file", folder]):
+            with self.subTest(argv=argv):
+                feed, out, err = Answers("y"), io.StringIO(), io.StringIO()
+                with mock.patch("builtins.input", feed), redirect_stdout(out), redirect_stderr(err):
+                    rc = s.main(["--setup", *argv])
+                self.assertEqual(rc, 1, out.getvalue())
+                self.assertEqual(err.getvalue(), f"error: {folder} is a folder: move it away\n")
+                self.assertEqual((out.getvalue(), feed.prompts), ("", []))
+                self.assertEqual(os.listdir(self.dir.name), ["conf"])
+
     def test_setup_by_hand_ends_with_next_steps(self):
         rc, out, _ = self.setup(*self.happy())
         self.assertEqual(rc, 0, out)
@@ -4822,6 +5178,18 @@ class ConfigText(FakeServers):
         # A C locale hands undecodable bytes over as lone surrogates, which no UTF-8 file can hold.
         with mock.patch("builtins.input", side_effect=["igb\udcff0", "igb0"]), redirect_stdout(io.StringIO()):
             self.assertEqual(s.ask("Card"), "igb0")
+
+    def test_undecodable_input_asked_again(self):
+        # Python 3.11 under a UTF-8 locale that isn't C reads stdin strictly: a Latin-1 byte raises.
+        bad = UnicodeDecodeError("utf-8", b"caf\xe9", 3, 4, "invalid continuation byte")
+        for name, call, typed in (("builtins.input", lambda: s.ask("Card"), "igb0"),
+                                  ("builtins.input", lambda: s.ask_yes("Go?", False), True),
+                                  ("getpass.getpass", lambda: s.ask_secret("Key"), "k")):
+            with self.subTest(name=name, typed=typed), redirect_stdout(io.StringIO()) as out, \
+                    mock.patch.object(sys.stdin, "isatty", return_value=True), \
+                    mock.patch(name, side_effect=[bad, "y" if typed is True else typed]):
+                self.assertEqual(call(), typed)
+                self.assertEqual(out.getvalue(), "Not valid text in this terminal. Type it again.\n")
 
     def test_any_typed_text_reads_back(self):
         typed = "https://h\U0001F600st/\u00e9\x7f\x01\t\\\"x"
