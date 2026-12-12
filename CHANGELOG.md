@@ -10,6 +10,11 @@ versions: [Semantic Versioning](https://semver.org/).
 - A backslash in a `sync.env` value is now refused by `--check --env-file`, the LXC and
   OPNsense installers' checks and OPNsense's runs (systemd and Compose read it differently);
   `--setup` never wrote one.
+- The config check refuses `opnsense.url` or `unifi.url` with a user or password in it (`user:pw@`),
+  and a relative CA path in `verify_tls` (scheduled runs start in another folder): use a full path.
+- `--check` fails when an alert's `env:` variable isn't set: no alert could go out.
+- An unreadable UniFi VLAN stops the run as an unexpected answer, instead of counting as "no VLAN"
+  (which planned a duplicate network).
 
 ### Changed
 
@@ -26,6 +31,13 @@ versions: [Semantic Versioning](https://semver.org/).
   `SYNC_INTERVAL`.
 - A UniFi network whose VLAN the config leaves out (`vlans.exclude_tags`, `vlans.parents`) is noted as
   left out, not as stale.
+- The Docker installer stops on a `SYNC_INTERVAL` the run loop can't use, naming it.
+- The LXC and OPNsense installers keep the mode and group set on their folders on updates; a folder
+  group or others can write goes back to 0755, and one not owned by root becomes root's.
+- Names (`unifi_to_opnsense`): a UniFi fixed IP that isn't one IPv4 address skips the device, with
+  a note; an address held by an entry that moves in this run is noted so.
+- `--setup` asks again for a server address that answers, but not as OPNsense or UniFi, and for
+  values with control characters.
 
 ### Fixed
 
@@ -43,6 +55,22 @@ versions: [Semantic Versioning](https://semver.org/).
 - The installer refuses a folder where it writes a file, before it writes any.
 - An empty `--only` (`--only ,`, `--only=`) says so, instead of "no jobs switched on" (with
   `--check`'s hint to switch one on in the config).
+- The site is matched by short name, then id, then display name: a site displayed "default" can't
+  win over the real one.
+- A UniFi site or an id with a space or accent is quoted in request paths; a 3xx without an address
+  is an unexpected answer, not "redirect to None"; answers without a length are read in steps.
+- DHCP Guarding lists are compared as addresses: no update every run for a duplicate or another
+  IPv6 spelling.
+- VLANs: a rename frees its old name in the same run.
+- A sign-in secret whose `env:` variable is empty says "environment variable X is empty" (UniFi:
+  when no other sign-in is left).
+- `SYNC_ARGS` is split on spaces and tabs only, as `sh` does; `sync.env` lines are read as
+  systemd reads them; ntfy text is cut at 4000 bytes, never inside a character.
+- No traceback from: a menu answer with thousands of digits, `exclude_tags` with a huge number,
+  `python -OO`, the installer's read check on a file it can't open.
+- Ctrl-C while `--setup` keeps the old files leaves them as they were.
+- The installer: a backslash in its folder no longer makes a backup on every update; the Docker
+  loop no longer expands `*` in `SYNC_ARGS`.
 
 ## [0.2.0] - 2026-12-11
 

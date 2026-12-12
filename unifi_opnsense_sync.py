@@ -102,7 +102,7 @@ DEFAULT_JOBS = ",".join(JOBS)
 class Setting:
     """One config key. kind, what check_config takes: text; secret (text; control characters refused, as
     in env: values); bool; list; count (a whole number, 0 or more); tls (true, false or a CA file's
-    path); guard (text or a list of text); url (an alert address); choice (one of allowed).
+    full path); guard (text or a list of text); url (an alert address); choice (one of allowed).
     default: what a run takes when the key is missing; required: every run needs it."""
     kind: str
     default: Any = None
@@ -216,15 +216,19 @@ def say(text: str, file: Any = None) -> None:
         pass
 
 
-def resolve_secret(value: Any) -> Any:
-    """Config values of the form 'env:NAME' are read from the environment."""
+def resolve_secret(value: Any, empty_ok: bool = True) -> Any:
+    """Config values of the form 'env:NAME' are read from the environment. empty_ok False: a sign-in's
+    secret, which an empty variable (KEY= in sync.env) can't be."""
     if isinstance(value, str) and value.startswith("env:"):
         name = value[4:]
         if not ENV_KEY_RE.fullmatch(name):          # maybe the secret itself: not in the error, nor the alerts
             raise ConfigError("config: a value starts with env: but no variable name follows")
-        if name not in os.environ:
+        if name not in os.environ or not (empty_ok or os.environ[name]):
+            what = "is not set" if name not in os.environ else "is empty"
             if not ENV_NAME_SHOWN_RE.fullmatch(name):   # a token or key of letters and digits looks like a name
-                raise ConfigError("config: a variable after env: is not set (its name isn't shown: it may be the secret)")
+                raise ConfigError(f"config: a variable after env: {what} (its name isn't shown: it may be the secret)")
+            if what == "is empty":
+                raise ConfigError(f"environment variable {name} is empty")
             raise ConfigError(f"config refers to environment variable {name}, which is not set")
         if CONTROL_RE.search(os.environ[name]):
             # http.client would refuse it and put the whole value in the error text and the alert.
@@ -235,15 +239,19 @@ def resolve_secret(value: Any) -> Any:
 
 def opnsense_client(o: dict) -> OPNsense:
     """The OPNsense client of the [opnsense] section (the runs and --check)."""
-    return OPNsense(o["url"], resolve_secret(o["key"]), resolve_secret(o["secret"]),
+    return OPNsense(o["url"], resolve_secret(o["key"], empty_ok=False), resolve_secret(o["secret"], empty_ok=False),
                     setting(o, "opnsense", "verify_tls"))
 
 
 def unifi_sign_in(u: dict) -> tuple[str | None, str | None, str | None]:
-    """The [unifi] section's api_key, username and password, resolved; None when unset."""
-    return (resolve_secret(u.get("api_key")) or None,
-            resolve_secret(u.get("username")) if u.get("username") else None,
-            resolve_secret(u.get("password")) if u.get("password") else None)
+    """The [unifi] section's api_key, username and password, resolved; None when unset or empty. An
+    empty env: variable is an error only when no sign-in is left (UNIFI_API_KEY= beside a login is no key)."""
+    keys = ("api_key", "username", "password")
+    api_key, username, password = (resolve_secret(u.get(k)) or None for k in keys)
+    if not api_key and not (username and password):
+        for k in keys:
+            resolve_secret(u.get(k), empty_ok=False)        # names an empty variable
+    return api_key, username, password
 
 
 @dataclass
@@ -335,10 +343,16 @@ def checked_rows(rows: Any, where: str, text: tuple[str, ...] = (), need: tuple[
     return rows
 
 
+def path_part(ref: Any) -> str:
+    """An id or name from an answer or the config, as one part of a request path."""
+    return urllib.parse.quote(str(ref), safe="")
+
+
 # --------------------------------------------------------------------------- HTTP
 
 MAX_ANSWER = 32 * 1024 * 1024        # bytes; the largest real answers are a few MB
 MAX_DEPTH = 64                       # real answers nest a few levels; 3.14+ parse depths str() can't print
+READ_STEP = 64 * 1024                # bytes read at a time
 
 
 def too_deep(value: Any) -> bool:
@@ -357,9 +371,18 @@ def too_deep(value: Any) -> bool:
 
 def _read_capped(resp: Any) -> bytes:
     """The body, at most MAX_ANSWER + 1 bytes. read(n) returns a cut-off body as it is; the read()
-    after it raises IncompleteRead then, as a plain read() does."""
-    raw = resp.read(MAX_ANSWER + 1)
-    if len(raw) <= MAX_ANSWER:
+    after it raises IncompleteRead then, as a plain read() does. In steps: for an answer ended by closing
+    the connection, read(n) reserves n bytes at once."""
+    parts: list[bytes] = []
+    size = 0
+    while size <= MAX_ANSWER:
+        step = min(READ_STEP, MAX_ANSWER + 1 - size)
+        parts.append(resp.read(step))
+        size += len(parts[-1])
+        if len(parts[-1]) < step:          # the end, or a cut-off body (another read() would close it quietly)
+            break
+    raw = b"".join(parts)
+    if size <= MAX_ANSWER:
         raw += resp.read()
     return raw
 
@@ -447,10 +470,10 @@ class Http:
         if len(raw) > MAX_ANSWER:
             raise ApiError(f"{method} {self.base}{path}: answer over {MAX_ANSWER // 2**20} MiB", status)
         if 300 <= status < 400:
-            raise Redirected(f"{method} {self.base}{path}: HTTP {status}, redirect to "
-                             f"{server_text(resp_headers.get('location'))} not followed: use the final address as url",
-                             status,
-                             resp_headers.get("location") or "")
+            location = resp_headers.get("location") or ""
+            raise Redirected(f"{method} {self.base}{path}: HTTP {status}, redirect to {server_text(location)} "
+                             "not followed: use the final address as url" if location else
+                             f"{method} {self.base}{path}: HTTP {status}: unexpected answer", status, location)
         try:
             parsed = json.loads(raw) if raw else None
             if too_deep(parsed):                        # text, as 3.11's parse gives: every caller refuses it
@@ -522,10 +545,10 @@ class OPNsense:
         self._write("dnsmasq/settings/add_host", {"host": host})
 
     def set_host(self, uuid: str, host: dict[str, Any]) -> None:
-        self._write(f"dnsmasq/settings/set_host/{uuid}", {"host": host})
+        self._write(f"dnsmasq/settings/set_host/{path_part(uuid)}", {"host": host})
 
     def del_host(self, uuid: str) -> None:
-        self._write(f"dnsmasq/settings/del_host/{uuid}", {}, ("deleted", "not found"))
+        self._write(f"dnsmasq/settings/del_host/{path_part(uuid)}", {}, ("deleted", "not found"))
 
     # Seconds for a reload: OPNsense allows each backend step 120 (Core/Backend.php), but one running
     # when a SIGTERM comes must end within STOP_WORK, before the stop's 90 s grace runs out.
@@ -564,7 +587,7 @@ class OPNsense:
         self._write("firewall/alias/add_item", {"alias": alias})
 
     def set_alias(self, uuid: str, alias: dict[str, Any]) -> None:
-        self._write(f"firewall/alias/set_item/{uuid}", {"alias": alias})
+        self._write(f"firewall/alias/set_item/{path_part(uuid)}", {"alias": alias})
 
     def apply_aliases(self) -> None:
         self._reconfigure("firewall/alias/reconfigure", messages_warn=True)
@@ -673,7 +696,7 @@ class UniFiClassic:
     def _call(self, method: str, path: str, body: Any = None) -> list[dict[str, Any]]:
         if not self.api_key and not self.logged_in:
             self.login()
-        full = f"{self.prefix}/api/s/{self.site}/{path.lstrip('/')}"
+        full = f"{self.prefix}/api/s/{path_part(self.site)}/{path.lstrip('/')}"
         status, headers, data = self.http.request(method, full, body)
         if status in (401, 403) and self.api_key and not self.logged_in and self.can_login():
             # The API key was refused on the classic API: fall back to the local admin login.
@@ -701,8 +724,14 @@ class UniFiClassic:
 
     # Networks (Settings > Networks)
     def networks(self) -> list[dict[str, Any]]:
-        return [normalize_classic_network(n)
+        nets = [normalize_classic_network(n)
                 for n in checked_rows(self._call("GET", "rest/networkconf"), "UniFi GET rest/networkconf", ("name",))]
+        for net in nets:
+            # As OPNsense.vlans: a VLAN read as none would have the plan make a second network for it.
+            n = net["raw"]
+            if net["vlan"] is None and (net["third_party"] or n.get("vlan_enabled") and n.get("vlan") not in (None, "")):
+                raise ApiError(f"UniFi GET rest/networkconf: unexpected answer {server_text(n)}")
+        return nets
 
     def create_network(self, name: str, vlan: int, dhcp_guard: list[str] | None) -> None:
         # networkgroup as go-unifi (ubiquiti-community) sends it with a VLAN-only network.
@@ -711,7 +740,7 @@ class UniFiClassic:
 
     def update_network(self, net: dict[str, Any], name: str, dhcp_guard: list[str] | None) -> None:
         # The server rejects partial payloads here; send the whole object back.
-        self._call("PUT", f"rest/networkconf/{net['id']}", dict(net["raw"], name=name))
+        self._call("PUT", f"rest/networkconf/{path_part(net['id'])}", dict(net["raw"], name=name))
 
     # Clients (Client Devices)
     def known_clients(self) -> list[dict[str, Any]]:
@@ -727,7 +756,7 @@ class UniFiClassic:
         return {norm_mac(d.get("mac")) for d in rows} - {""}
 
     def set_client_name(self, client_id: str, name: str) -> None:
-        self._call("POST", f"upd/user/{client_id}", {"name": name})
+        self._call("POST", f"upd/user/{path_part(client_id)}", {"name": name})
 
     def create_client(self, mac: str, usergroup_id: str, name: str) -> None:
         data = self._call("POST", "group/user",
@@ -825,12 +854,13 @@ class UniFiOfficial:
         return self._site
 
     def site_id(self) -> str:
-        return self.site()["id"]
+        """The site's id, as a path part."""
+        return path_part(self.site()["id"])
 
     def short_name(self) -> str:
         """The site's short name (internalReference), which the classic API's paths take."""
         ref = self.site().get("internalReference")
-        return urllib.parse.quote(ref, safe="") if isinstance(ref, str) and ref else self.site_ref
+        return ref if isinstance(ref, str) and ref else self.site_ref
 
     def version(self) -> tuple[int, ...]:
         """The Network application's version from /info, e.g. (10, 1, 84); () when it names none."""
@@ -859,7 +889,7 @@ class UniFiOfficial:
         for n in checked_rows(self._paged(path), where, need=("id",)):
             if n.get("management") == "UNMANAGED":
                 # The list leaves out DHCP Guarding; read the details of the networks we may manage.
-                n = self._call("GET", f"{path}/{n['id']}") or n
+                n = self._call("GET", f"{path}/{path_part(n['id'])}") or n
             nets.append(n)
         for n in checked_rows(nets, where, ("name",), ("id",)):
             guard = n.get("dhcpGuarding") or {}
@@ -867,7 +897,12 @@ class UniFiOfficial:
             if not isinstance(guard, dict) or not (ips is None or isinstance(ips, list)
                                                    and all(isinstance(a, str) for a in ips)):
                 raise ApiError(f"{where}: unexpected answer {server_text(n)}")
-        return [normalize_official_network(n) for n in nets]
+        normalized = [normalize_official_network(n) for n in nets]
+        for net in normalized:
+            # As OPNsense.vlans: a VLAN read as none would have the plan make a second network for it.
+            if net["vlan"] is None and (net["third_party"] or net["raw"].get("vlanId") is not None):
+                raise ApiError(f"{where}: unexpected answer {server_text(net['raw'])}")
+        return normalized
 
     @staticmethod
     def _body(name: str, vlan: int, enabled: bool, dhcp_guard: list[str] | None) -> dict[str, Any]:
@@ -881,13 +916,14 @@ class UniFiOfficial:
 
     def update_network(self, net: dict[str, Any], name: str, dhcp_guard: list[str] | None) -> None:
         guard = dhcp_guard if dhcp_guard is not None else net.get("dhcp_guard")
-        self._call("PUT", f"sites/{self.site_id()}/networks/{net['id']}",
+        self._call("PUT", f"sites/{self.site_id()}/networks/{path_part(net['id'])}",
                    self._body(name, net["vlan"], bool(net["raw"].get("enabled", True)), guard))
 
 
 def find_site(sites: list[dict[str, Any]], ref: str) -> dict[str, Any] | None:
-    """The site whose short name (internalReference), id or name is ref."""
-    return next((s for s in sites if ref in (s.get("internalReference"), s.get("id"), s.get("name"))), None)
+    """The site whose short name (internalReference), else id, else name is ref: a site named
+    "default" doesn't beat the one whose short name is default."""
+    return next((s for key in ("internalReference", "id", "name") for s in sites if s.get(key) == ref), None)
 
 
 def site_names(sites: list[dict[str, Any]]) -> str:
@@ -917,7 +953,7 @@ def normalize_official_network(n: dict[str, Any]) -> dict[str, Any]:
     return {"id": n.get("id", ""), "name": n.get("name") or "",
             "vlan": vlan,
             "third_party": n.get("management") == "UNMANAGED",
-            "dhcp_guard": sorted(guard) if guard else [], "raw": n}
+            "dhcp_guard": guard_list(guard or []), "raw": n}
 
 
 # --------------------------------------------------------------------------- planning (pure)
@@ -927,7 +963,12 @@ def dhcp_guard_for(template: str | list | None, tag: int) -> list[str] | None:
     if not template:
         return None
     templates = template if isinstance(template, list) else [template]
-    return sorted(t.replace("{vlan}", str(tag)) for t in templates)
+    return guard_list(t.replace("{vlan}", str(tag)) for t in templates)
+
+
+def guard_list(addresses: Any) -> list[str]:
+    """DHCP Guarding addresses as compared: each once, written the one way (fd00:40:0::1 is fd00:40::1)."""
+    return sorted({str(ipaddress.ip_address(a)) if is_address(a) else a for a in addresses})
 
 
 def is_address(text: str) -> bool:
@@ -1037,6 +1078,9 @@ def plan_vlans(opn_vlans: list[dict], unifi_nets: list[dict], cfg: dict,
                 plan.notes.append(f"VLAN {tag}: not renaming '{existing.get('name')}' to '{name}', "
                                   "that name is already used by another UniFi network")
             else:
+                old = existing.get("name", "").lower()
+                if taken.get(old) == existing.get("id"):        # the rename goes first: a later create may take it
+                    del taken[old]
                 taken[name.lower()] = existing.get("id", "")
                 new_name = name
                 changes.append(f"rename '{existing.get('name')}' -> '{name}'")
@@ -1242,6 +1286,13 @@ def plan_names_to_opnsense(clients: list[dict], leases: list[dict], hosts: list[
         used_names.add(host)
 
         fixed = c.get("fixed_ip") if c.get("use_fixedip") else None
+        if fixed:
+            try:
+                fixed = str(ipaddress.IPv4Address(fixed.strip(ASCII_SPACE) if isinstance(fixed, str) else ""))
+            except ValueError:
+                plan.notes.append(f"{name} ({mac}): skipped, fixed IP {printable(c['fixed_ip'])} is not an IPv4 address")
+                skipped.add(mac)
+                continue
         ip = fixed or lease_ip.get(mac)
         in_use = next(iter(split_multi(managed[mac].get("ip"))), None) if mac in managed else None
         if not fixed and in_use in ends.get(mac, {}):
@@ -1298,13 +1349,19 @@ def plan_names_to_opnsense(clients: list[dict], leases: list[dict], hosts: list[
             plan.actions.append(Action("names", "delete",
                                        f"OPNsense: remove {have.get('host') or 'an entry'} ({mac}), no longer named/tagged in UniFi",
                                        ref=have.get("uuid")))
-    # Deletes go after creates: an address held only by entries removed here is free next run.
+    # Deletes go after creates: an address held only by entries removed or moved here is free next run.
     gone = {id(managed[m]) for m in removed}
     for mac, (i, ip) in wait_notes.items():
         held = holders.get(ip, [])
-        if held and all(id(h) in gone for h in held):
-            who = f"{held[0]['host']}'s entry," if held[0].get("host") else "an entry"
-            plan.notes[i] = f"{waits[mac][0]} ({mac}): skipped this run: {ip} is still held by {who} removed in this run"
+        moves = {id(managed[m]) for m, want in desired.items() if m in managed and want["ip"] != ip}
+        if not held or not all(id(h) in gone | moves for h in held):
+            continue
+        holder = held[0].get("host")
+        if id(held[0]) in gone:
+            why = f"is still held by {holder}'s entry, removed" if holder else "is still held by an entry removed"
+        else:
+            why = f"is held by {holder}'s entry, which moves" if holder else "is held by an entry that moves"
+        plan.notes[i] = f"{waits[mac][0]} ({mac}): skipped this run: {ip} {why} in this run"
     return plan
 
 
@@ -1542,7 +1599,8 @@ def send_alerts(cfg: dict, ok: bool, message: str) -> None:
         headers = {"Title": "unifi-opnsense-sync failed", "Tags": "warning", "Priority": "high"}
         if token:
             headers["Authorization"] = f"Bearer {token}"
-        _post(_alert_path(ntfy), message[:4000], headers)
+        # ntfy's limit is 4,096 bytes (a longer text goes as an attachment): cut in bytes, not in a character.
+        _post(_alert_path(ntfy), message.encode()[:4000].decode(errors="ignore"), headers)
 
 
 def alert_url_problem(url: str) -> str | None:
@@ -1635,28 +1693,31 @@ def read_env_file(path: str) -> dict[str, str]:
     """sync.env: KEY=value lines, '#' comments and blank lines skipped; value may be empty.
     One pair of matching quotes around a value is removed, as systemd and Compose do. Refused, so
     that a check fails where the real runs would: a byte-order mark (so the file reads the same
-    everywhere), 'export' (systemd ignores the line) and a backslash (systemd reads it as an escape)."""
+    everywhere), 'export' (systemd ignores the line) and a backslash (systemd reads it as an escape).
+    Lines end at \n or \r and only ASCII blanks are stripped, as systemd does."""
     values: dict[str, str] = {}
     try:
         with open(path, encoding="utf-8") as f:
-            lines = f.read().splitlines()
+            lines = f.read().split("\n")          # \r and \r\n read as \n
     except UnicodeDecodeError as err:
         raise ConfigError(f"{path} is not UTF-8") from err
     if lines and lines[0].startswith("\ufeff"):
         raise ConfigError(f"{path} starts with a byte-order mark; save it without one")
     for n, line in enumerate(lines, 1):
-        line = line.strip()
+        line = line.strip(" \t")
         if "\0" in line:                            # the environment can't hold it
             raise ConfigError(f"{path}, line {n}: holds a NUL character")
+        if re.search(r"[\v\f\x1c-\x1e\x85\u2028\u2029]", line):      # line ends to Python, not to systemd
+            raise ConfigError(f"{path}, line {n}: holds a line break or control character")
         if line.startswith("export "):
             raise ConfigError(f"{path}, line {n}: no 'export'; just KEY=value")
         if not line or line.startswith("#"):
             continue
         key, sep, value = line.partition("=")
-        key = key.strip()
+        key = key.strip(" \t")
         if not sep or not ENV_KEY_RE.fullmatch(key):
             raise ConfigError(f"{path}, line {n}: expected KEY=value")
-        value = value.strip()
+        value = value.strip(" \t")
         if "\\" in value:
             raise ConfigError(f"{path}, line {n}: {key}: no backslashes; systemd and Compose read them differently")
         if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
@@ -1702,7 +1763,8 @@ class Report:
 
 
 def check(cfg: dict, jobs: list[str], explicit_jobs: bool = False) -> int:
-    """Signs in and checks the privileges of the enabled jobs; changes nothing. 0 = no FAIL."""
+    """Signs in and checks the privileges of the enabled jobs and the alerts' variables; changes
+    nothing. 0 = no FAIL."""
     check_jobs(jobs)
     off = [j for j in jobs if not job_enabled(cfg, j)]
     jobs = [j for j in jobs if j not in off]
@@ -1715,6 +1777,18 @@ def check(cfg: dict, jobs: list[str], explicit_jobs: bool = False) -> int:
     check_settings(cfg, jobs)                       # after, as in run
     check_opnsense(cfg, jobs, rep)
     check_unifi(cfg, jobs, rep)
+    alerts = cfg.get("alerts", {})                  # a table: check_config
+    ntfy_on = False
+    for key, name in (("healthchecks_url", "healthchecks"), ("ntfy_url", "ntfy"), ("ntfy_token", "ntfy")):
+        if key == "ntfy_token" and not ntfy_on:     # no ntfy (or its address failed): the token isn't used
+            continue
+        try:                                        # check_config left these to the runs, which only warn
+            value = resolve_secret(alerts.get(key))
+        except ConfigError as err:                  # names the variable, not its value
+            rep.fail(f"{name} alerts can't be sent: {err}", f"set it, or remove alerts.{key}")
+            continue
+        if key == "ntfy_url":
+            ntfy_on = bool(value)
     for section, name in (("opnsense", "OPNsense"), ("unifi", "UniFi")):
         if setting(cfg[section], section, "verify_tls") is False:
             rep.note(f"{name}: certificate not checked (verify_tls = false)")
@@ -1728,21 +1802,19 @@ def opn_answer(opn: OPNsense, method: str, path: str, body: Any = None) -> tuple
     return status, data
 
 
-def opn_status(opn: OPNsense, method: str, path: str, body: Any = None) -> int:
-    return opn_answer(opn, method, path, body)[0]
-
-
 def not_opnsense(opn: OPNsense, method: str, path: str, rep: Report) -> None:
     """A 200 that isn't OPNsense's answer: a web page or another server at opnsense.url."""
     rep.fail(f"OPNsense: {method} {opn.http.base}/api/{path.partition('?')[0]}: not an OPNsense answer",
              "check opnsense.url")
 
 
-def unifi_version(official: UniFiOfficial) -> tuple[int, str]:
-    """HTTP status of the official API's /info and the Network version it names."""
+def unifi_version(official: UniFiOfficial) -> tuple[int, str | None]:
+    """HTTP status of the official API's /info and the Network version it names; None: an answer
+    without one (a web page or another server at the address)."""
     status, _, info = official.http.request("GET", official.base + "/info")
-    version = info.get("applicationVersion", "?") if isinstance(info, dict) else "?"
-    return status, printable(server_text(version))
+    if not isinstance(info, dict) or "applicationVersion" not in info:
+        return status, None
+    return status, printable(server_text(info["applicationVersion"]))
 
 
 def check_opnsense(cfg: dict, jobs: list[str], rep: Report) -> None:
@@ -1836,6 +1908,9 @@ def check_unifi(cfg: dict, jobs: list[str], rep: Report) -> None:
                 rep.fail("UniFi: API key refused", "check UNIFI_API_KEY")
             elif status != 200:
                 rep.fail(f"UniFi: official API answered HTTP {status}", "use UniFi OS (server or console)")
+            elif version is None:                      # a 200 from another server
+                rep.fail(f"UniFi: GET {official.http.base}{official.base}/info: not a UniFi answer", "check unifi.url")
+                return
             else:
                 rep.ok(f"UniFi: API key accepted (Network {version})")
                 if "vlans" in jobs and () < official.version() < (10,):     # as run: no networks below 10.0
@@ -1943,6 +2018,9 @@ def _env_safe(value: str) -> bool:
     if ENV_BAD_RE.search(value):
         print("Not possible in sync.env: spaces, quotes or \\ $ ` ; & | < > ( ). Use another.")
         return False
+    if CONTROL_RE.search(value):                    # the runs refuse them
+        print("Not possible in sync.env: control characters. Use another.")
+        return False
     return True
 
 
@@ -1980,7 +2058,7 @@ def pick(prompt: str, items: list[str], default: list[int], several: bool) -> li
     while True:
         answer = ask(prompt, shown)
         parts = [p.strip() for p in answer.split(",") if p.strip()]
-        if parts and all(p.isascii() and p.isdigit() and 1 <= int(p) <= len(items) for p in parts) \
+        if parts and all(re.fullmatch(r"[0-9]{1,4}", p) and 1 <= int(p) <= len(items) for p in parts) \
                 and (several or len(parts) == 1):
             return sorted({int(p) - 1 for p in parts})
 
@@ -2028,7 +2106,7 @@ def setup_opnsense() -> tuple[str, str, str, OPNsense]:
             secret = ask_secret("OPNsense API secret")
         opn = OPNsense(url, key, secret, False)
         try:
-            status = opn_status(opn, "GET", OPN_PROBES["vlans"][0])
+            status, data = opn_answer(opn, "GET", OPN_PROBES["vlans"][0])
         except ApiError as err:
             print(f"Cannot connect to {url}: {err}")
             url = ""
@@ -2039,6 +2117,10 @@ def setup_opnsense() -> tuple[str, str, str, OPNsense]:
             continue
         if status not in (200, 403):
             print(f"{url} answered HTTP {status}; is it OPNsense?")
+            url = ""
+            continue
+        if status == 200 and not (isinstance(data, dict) and isinstance(data.get("rows"), list)):
+            print(f"{url}: not an OPNsense answer.")   # a 200 from another server
             url = ""
             continue
         print("OPNsense: key accepted.")
@@ -2075,8 +2157,9 @@ def setup_unifi() -> dict[str, str]:
                 tries = _tried(tries, "API key")
                 key = None
                 continue
-            if status != 200:
-                print(f"{url} answered HTTP {status}; is it UniFi OS?")
+            if status != 200 or version is None:
+                print(f"{url} answered HTTP {status}; is it UniFi OS?" if status != 200 else
+                      f"{url}: not a UniFi answer; is it UniFi OS?")
                 url, key = "", None                      # the key again too: blank = local admin
                 continue
             print(f"UniFi: API key accepted (Network {printable(version)}).")
@@ -2293,6 +2376,7 @@ def write_files(files: list[tuple[str, str, int]]) -> list[str]:
     new: list[str] = []
     done: list[tuple[str, str]] = []           # renames made, undone on a failure
     kept: list[tuple[str, int]] = []
+    modes: list[tuple[str, int]] = []          # .bak files narrowed, with their old mode
     try:
         for path, text, mode in files:
             tmp = free_name(path, ".new")
@@ -2309,7 +2393,16 @@ def write_files(files: list[tuple[str, str, int]]) -> list[str]:
                 kept.append((bak, mode))
             done.append((tmp, path))
             os.rename(tmp, path)
-    except BaseException:
+        for bak, mode in kept:                 # old secrets no more readable than the new file
+            with contextlib.suppress(OSError):
+                st = os.lstat(bak)
+                if not stat.S_ISLNK(st.st_mode):
+                    modes.append((bak, stat.S_IMODE(st.st_mode)))
+                    os.chmod(bak, stat.S_IMODE(st.st_mode) & mode)
+    except BaseException:                      # a Ctrl-C too: the old files go back as they were
+        for bak, old in modes:
+            with contextlib.suppress(OSError):
+                os.chmod(bak, old)
         for src, dst in reversed(done):
             with contextlib.suppress(OSError):
                 os.rename(dst, src)
@@ -2317,11 +2410,6 @@ def write_files(files: list[tuple[str, str, int]]) -> list[str]:
             with contextlib.suppress(OSError):
                 os.remove(tmp)
         raise
-    for bak, mode in kept:                     # old secrets no more readable than the new file
-        with contextlib.suppress(OSError):
-            st = os.lstat(bak)
-            if not stat.S_ISLNK(st.st_mode):
-                os.chmod(bak, stat.S_IMODE(st.st_mode) & mode)
     return [bak for bak, _ in kept]
 
 
@@ -2469,6 +2557,10 @@ def check_config(cfg: dict) -> None:
     for section, key in keys_of("text"):
         if key in cfg.get(section, {}) and not isinstance(cfg[section][key], str):
             raise ConfigError(f"config: {section}.{key} must be text")
+    for section in ("opnsense", "unifi"):               # every error quotes the URL: the password with it
+        url = cfg[section]["url"]
+        if "@" in re.split(r"[/?#]", url.partition("://")[2] or url, maxsplit=1)[0]:
+            raise ConfigError(f"config: {section}.url must not hold a user or password (…@)")
     guard = setting(cfg.get("vlans", {}), "vlans", "dhcp_guard")
     if not isinstance(guard, str) and not (isinstance(guard, list) and all(isinstance(g, str) for g in guard)):
         raise ConfigError("config: vlans.dhcp_guard must be text or a list of text")
@@ -2495,7 +2587,7 @@ def check_config(cfg: dict) -> None:
     if isinstance(vlans, dict) and not all(isinstance(p, str) for p in vlans.get("parents") or []):
         raise ConfigError("config: vlans.parents must be a list of card names")
     if isinstance(vlans, dict) and not all((isinstance(t, int) and not isinstance(t, bool))
-                                           or (isinstance(t, str) and t.isdigit() and t.isascii())
+                                           or (isinstance(t, str) and re.fullmatch(r"[0-9]{1,9}", t))
                                            for t in vlans.get("exclude_tags") or []):
         raise ConfigError("config: vlans.exclude_tags must be a list of VLAN numbers")
     unifi_os = setting(cfg["unifi"], "unifi", "unifi_os")
@@ -2507,6 +2599,8 @@ def check_config(cfg: dict) -> None:
             raise ConfigError(f"config: {section}.{key} must be true, false or a CA file's full path")
         if isinstance(value, str) and CONTROL_RE.search(value):        # ssl: ValueError for a NUL
             raise ConfigError(f"config: {section}.{key} holds a line break or control character")
+        if isinstance(value, str) and value and not os.path.isabs(value):   # scheduled runs start elsewhere
+            raise ConfigError(f"config: {section}.{key}: use a full path")
     alerts = cfg.get("alerts")
     for _, key in keys_of("url"):
         try:
@@ -2734,7 +2828,7 @@ class ArgParser(argparse.ArgumentParser):
 
 
 def arg_parser() -> ArgParser:
-    ap = ArgParser(description=__doc__.split("\n\n")[0])
+    ap = ArgParser(description=(__doc__ or "").split("\n\n")[0])      # python -OO: no __doc__
     ap.add_argument("--version", action="version", version=f"unifi-opnsense-sync {__version__}")
     ap.add_argument("-c", "--config", default=os.environ.get("UNIFI_OPN_SYNC_CONFIG", "config.toml"),
                     help="config file (default: $UNIFI_OPN_SYNC_CONFIG, else ./config.toml)")
@@ -2756,23 +2850,28 @@ def arg_parser() -> ArgParser:
     return ap
 
 
+def sync_args_words(sync_args: str) -> list[str]:
+    """SYNC_ARGS as the runs get it: sh splits on space, tab and newline only (a no-break space stays)."""
+    return [w for w in re.split(r"[ \t\n]+", sync_args) if w]
+
+
 def sync_args_apply(sync_args: str) -> bool:
-    """Whether runs given SYNC_ARGS (split on whitespace, as the runs get it) make changes, read by
-    the script's own option parser: "--appl" counts; a value it refuses doesn't (install.sh asks too)."""
+    """Whether runs given SYNC_ARGS make changes, read by the script's own option parser: "--appl"
+    counts; a value it refuses doesn't (install.sh asks too)."""
     try:
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            return bool(arg_parser().parse_args(sync_args.split()).apply)
+            return bool(arg_parser().parse_args(sync_args_words(sync_args)).apply)
     except SystemExit:                              # refused, or --help / --version
         return False
 
 
 def sync_args_refused(sync_args: str) -> str | None:
-    """Why SYNC_ARGS (split on whitespace, as the runs get it) are refused: every run would stop at them,
+    """Why SYNC_ARGS (as the runs get them) are refused: every run would stop at them,
     fail on an unknown job or none, or only print or check; install.sh stops there. None when they're fine."""
     err = io.StringIO()
     try:
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
-            args = arg_parser().parse_args(sync_args.split())
+            args = arg_parser().parse_args(sync_args_words(sync_args))
     except SystemExit as stop:
         if not stop.code:                           # --help, --version
             return "the runs would only print the help or the version"
