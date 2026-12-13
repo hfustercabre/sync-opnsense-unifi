@@ -67,7 +67,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, NoReturn
 
-__version__ = "0.2.0"                 # set by each release commit
+__version__ = "0.2.1"                 # set by each release commit
 
 HOST_MARK = "unifi-sync:"          # dnsmasq host descr = "unifi-sync:<mac>": written by unifi_to_opnsense;
                                    # the default direction skips those entries
