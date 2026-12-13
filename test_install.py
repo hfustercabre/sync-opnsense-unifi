@@ -1629,6 +1629,23 @@ class InstallTest(unittest.TestCase):
         self.addCleanup(stop)
         return proc
 
+    @staticmethod
+    def processes(root: int, groups: set[int] | None = None) -> tuple[set[int], str]:
+        """ps lines of root's descendants (and of every process in groups: those orphaned since), with
+        their process groups. For a failure that is hard to reproduce: where a signal went."""
+        rows = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,pgid=,stat=,etime=,command="], capture_output=True,
+                              text=True, check=False).stdout.splitlines()
+        kids: dict[int, list[str]] = {}
+        for row in rows:
+            kids.setdefault(int(row.split()[1]), []).append(row)
+        found, todo = [], [root]
+        while todo:
+            for row in kids.get(todo.pop(), []):
+                found.append(row)
+                todo.append(int(row.split()[0]))
+        found += [r for r in rows if r not in found and groups and int(r.split()[2]) in groups]
+        return {int(r.split()[2]) for r in found}, "\n".join(found) or "(none)"
+
     def wait_for(self, text: str) -> None:
         out = self.tmp / "out"
         deadline = time.monotonic() + 10
@@ -1641,9 +1658,16 @@ class InstallTest(unittest.TestCase):
             with self.subTest(shell=shell, phase="run"):
                 proc = self.start_compose_loop(shell, "600")
                 self.wait_for("start")
+                groups, before = self.processes(proc.pid)
+                started = time.monotonic()
                 proc.send_signal(signal.SIGTERM)
                 self.assertEqual(proc.wait(timeout=10), 143)
-                self.assertEqual((self.tmp / "out").read_text(), "start\nTERM\ndone\n")
+                took = time.monotonic() - started
+                out = (self.tmp / "out").read_text()
+                if out != "start\nTERM\ndone\n":              # flaky once (2026-12-12): where the TERM went
+                    _, after = self.processes(proc.pid, groups)
+                    self.fail(f"out {out!r}, the loop ended {took:.2f} s after TERM\nbefore TERM:\n{before}\n"
+                              f"after the loop ended:\n{after}")
             with self.subTest(shell=shell, phase="sleep"):
                 proc = self.start_compose_loop(shell, "30")
                 self.wait_for("end")
