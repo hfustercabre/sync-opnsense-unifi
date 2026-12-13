@@ -14,9 +14,8 @@ services:
       - ./config.toml:/app/config.toml:ro
       # - ./ca.pem:/app/ca.pem:ro          # uncomment when ca.pem is here (install.sh does it)
     # $$ keeps the variables for the container's shell instead of Compose; set -f: SYNC_ARGS
-    # isn't matched against file names. A stop
-    # (TERM) reaches a run in progress, which finishes its reloads first. A run is
-    # stopped after 5 minutes (then 90 s to finish), as on LXC and OPNsense.
+    # isn't matched against file names. A stop (TERM) reaches a run in progress, which finishes
+    # its reloads first. A run is stopped after 5 minutes (then 90 s to finish), as on LXC and OPNsense.
     command:
       - sh
       - -c

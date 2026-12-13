@@ -14,16 +14,19 @@ REPO_URL=https://github.com/hfustercabre/sync-opnsense-unifi
 NAME=unifi-opnsense-sync
 SCRIPT=unifi_opnsense_sync.py
 IMAGE=python:3.15-slim
-# Python: opens the config (argv[1]) and each CA file the script (in folder argv[3])
-# reads for it (its ca_file), under the root argv[2] ("" but in tests). Exit 3: a CA
+# Python: opens the script (in folder argv[3]; exit 4 when it can't), the config (argv[1]) and each
+# CA file the script reads for it (its ca_file), under the root argv[2] ("" but in tests). Exit 3: a CA
 # path the sandboxed service can't see (relative, or in a folder ProtectHome or
 # PrivateTmp hides; as written or after its symlinks).
-READ_CHECK='import os, sys, tomllib
-sys.path.insert(0, sys.argv[3])
-try:
-    from unifi_opnsense_sync import ca_file
-except ImportError:                                  # a release before ca_file
-    def ca_file(url, v): return v if isinstance(v, str) else None
+READ_CHECK='import importlib.util, os, sys, tomllib
+try:                                                 # by its path: a folder it may only enter is no import error
+    spec = importlib.util.spec_from_file_location("unifi_opnsense_sync", sys.argv[3] + "/unifi_opnsense_sync.py")
+    s = sys.modules[spec.name] = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(s)
+except OSError:
+    sys.exit(4)
+def ca_file(url, v): return v if isinstance(v, str) else None
+ca_file = getattr(s, "ca_file", ca_file)             # a release before ca_file: the shim
 try:
     c = tomllib.load(open(sys.argv[1], "rb"))
 except OSError:                                      # the installer says what to do
@@ -46,18 +49,24 @@ except OSError:
     sys.exit(1)'
 # Python: exit 0 when the SYNC_ARGS of the env file argv[2] make the runs apply, as the script
 # (in folder argv[1]) reads them; 3 when it refuses them (sync_args_refused: the runs would fail,
-# only print or only check; its reason printed); else (or a release without sync_args_apply) 1.
-# A release without sync_args_refused: 0 or 1, as before.
+# only print or only check; its reason printed); 5 when it can't read the file (why printed);
+# else (or a release without sync_args_apply) 1. A release without sync_args_refused: 0, 1 or 5.
+# Printed in any locale: control characters as "?", what the locale can't encode escaped.
 APPLY_CHECK='import sys
 sys.path.insert(0, sys.argv[1])
 import unifi_opnsense_sync as s
-a = s.read_env_file(sys.argv[2]).get("SYNC_ARGS", "")
+sys.stdout.reconfigure(errors="backslashreplace")
+p = getattr(s, "printable", str)
+try:
+    a = s.read_env_file(sys.argv[2]).get("SYNC_ARGS", "")
+except (OSError, s.ConfigError) as e:
+    print(p(e)); sys.exit(5)
 why = s.sync_args_refused(a) if hasattr(s, "sync_args_refused") else None
-if why: print(why); sys.exit(3)
+if why: print(p(why)); sys.exit(3)
 sys.exit(not s.sync_args_apply(a))'
 # The same in the container (the script in folder argv[1]), on SYNC_ARGS as Compose hands it to the runs;
 # with argv[2] (a loop that checks it), 4 when the loop refuses SYNC_INTERVAL (compose.yaml's two case lines).
-COMPOSE_APPLY_CHECK='import os, re, sys; sys.path.insert(0, sys.argv[1]); import unifi_opnsense_sync as s; a = os.environ.get("SYNC_ARGS", ""); why = s.sync_args_refused(a) if hasattr(s, "sync_args_refused") else None; why and print(why); i = os.environ.get("SYNC_INTERVAL") or "600"; sys.exit(3 if why else 4 if sys.argv[2:] and not re.fullmatch("[0-9]*[1-9][0-9]*", i) else not s.sync_args_apply(a))'
+COMPOSE_APPLY_CHECK='import os, re, sys; sys.path.insert(0, sys.argv[1]); import unifi_opnsense_sync as s; a = os.environ.get("SYNC_ARGS", ""); why = s.sync_args_refused(a) if hasattr(s, "sync_args_refused") else None; why and print(s.printable(why)); i = os.environ.get("SYNC_INTERVAL") or "600"; sys.exit(3 if why else 4 if sys.argv[2:] and not re.fullmatch("[0-9]*[1-9][0-9]*", i) else not s.sync_args_apply(a))'
 
 usage() {
     cat <<EOF
@@ -275,6 +284,17 @@ make_dir() {
     fi
 }
 
+# not_roots DIR: warns about each file in DIR (a folder make_dir own keeps root's) that tells the runs what
+# to do (config.toml, sync.env, ca.pem) and isn't root's: its owner could still change that.
+not_roots() {
+    for nr_f in "$1/config.toml" "$1/sync.env" "$1/ca.pem"; do
+        if [ -e "$nr_f" ] && [ -n "$(find -H "$nr_f" -prune ! -user 0)" ]; then
+            # shellcheck disable=SC2012 # one known file, only its owner column read (stat differs on FreeBSD)
+            warn "$nr_f is owned by $(ls -dLl "$nr_f" | awk '{ print $3 }'), not root: chown root it."
+        fi
+    done
+}
+
 # setup COMMAND...: runs the guided setup when there is no config.toml yet
 # and someone is at the keyboard (SETUP_RC: its exit code); else keeps the
 # command for "Next".
@@ -295,14 +315,16 @@ setup() {
     if [ ! -f "$CONFIG" ]; then SETUP_CMD=$(quoted "$@"); fi
 }
 
-# shown COMMAND...: COMMAND quoted, without a leading "env -i NAME=value..." (the runs' environment).
+# runs_env COMMAND...: runs COMMAND in the environment the runs get (systemd, configd: sync.env alone):
+# no secrets, proxies or CA settings from this shell, only PATH, HOME and the locale.
+runs_env() {
+    env -i PATH="$PATH" HOME="${HOME:-/}" ${LANG+"LANG=$LANG"} ${LC_ALL+"LC_ALL=$LC_ALL"} \
+        ${LC_CTYPE+"LC_CTYPE=$LC_CTYPE"} "$@"
+}
+
+# shown COMMAND...: COMMAND quoted, without a leading runs_env.
 shown() {
-    if [ "$1" = env ] && [ "${2-}" = -i ]; then
-        shift 2
-        while [ $# -gt 0 ]; do
-            case $1 in *=*) shift ;; *) break ;; esac
-        done
-    fi
+    if [ "$1" = runs_env ]; then shift; fi
     quoted "$@"
 }
 
@@ -341,12 +363,15 @@ next_steps() {
     fi
 }
 
-# apply_line SHOWN HOWTO CHECK...: the last "Next" line: on, when the command CHECK says the
-# SYNC_ARGS in SHOWN (an env file) make the runs apply; else HOWTO.
+# apply_line SHOWN HOWTO CHECK...: the last "Next" line: unknown when the script can't read the env file
+# (ARGS_RC 5, ARGS_WHY: why); on, when the command CHECK says the SYNC_ARGS in SHOWN (that file) make the
+# runs apply; else HOWTO.
 apply_line() {
     al_shown=$1 al_howto=$2
     shift 2
-    if "$@"; then
+    if [ "$ARGS_RC" = 5 ]; then
+        say "  Apply:        unknown: $ARGS_WHY"
+    elif "$@"; then
         say "  Apply:        on (SYNC_ARGS has --apply in $al_shown)"
     else
         say "  Apply:        $al_howto"
@@ -354,7 +379,8 @@ apply_line() {
 }
 
 # ask_args ASK...: runs the command ASK, which says how the runs read SYNC_ARGS: ARGS_RC 0 when
-# they apply, 3 when the script refuses them (ARGS_WHY: its reason), else 1.
+# they apply, 3 when the script refuses them (ARGS_WHY: its reason), 5 when it can't read the env
+# file (ARGS_WHY: why), else 1.
 ask_args() {
     ARGS_RC=0
     ARGS_WHY=$("$@" 2>/dev/null) || ARGS_RC=$?
@@ -364,11 +390,11 @@ ask_args() {
 # docker: when the loop refuses its SYNC_INTERVAL (no run would start).
 args_ok() {
     if [ "$ARGS_RC" = 3 ]; then die "SYNC_ARGS in $1 is refused: $ARGS_WHY"; fi
-    if [ "$ARGS_RC" = 4 ]; then die "SYNC_INTERVAL in $1 must be a number of seconds"; fi
+    if [ "$ARGS_RC" = 4 ]; then die "SYNC_INTERVAL in $1 must be a number of seconds over 0"; fi
 }
 
 # host_applies PYTHON ENVF: exit 0 when the SYNC_ARGS in ENVF make the runs apply, as the new
-# script reads them (with PYTHON); 3 refused (the reason printed); else 1.
+# script reads them (with PYTHON); 3 refused (the reason printed); 5 ENVF unreadable (why printed); else 1.
 host_applies() {
     [ -f "$2" ] || return 1
     "$1" -I -B -c "$APPLY_CHECK" "$TMP" "$2"
@@ -410,6 +436,7 @@ install_lxc() {
     fi
     make_dir "$APP" 0755 own
     make_dir "$ETC" 0755 own
+    not_roots "$ETC"
     make_dir "$UNITS"
     put "$SCRIPT" "$APP/$SCRIPT" 0644
     put "$NAME.service" "$UNITS/$NAME.service" 0644
@@ -417,13 +444,13 @@ install_lxc() {
     run chown 0:0 "$APP/$SCRIPT" "$UNITS/$NAME.service" "$UNITS/$NAME.timer"
     run systemctl daemon-reload
     setup "$PY" "$APP/$SCRIPT" --setup -c "$CONFIG" --env-file "$ENVF"
+    # Its checks ran in this shell's environment: checked again in the service's.
+    if [ "$SETUP_RC" = 0 ]; then SETUP_RC=; fi
     ask_args host_applies "$PY" "$ENVF"
-    # The service gets sync.env alone: no secrets, proxies or CA settings from this shell, only the locale.
-    if ready env -i PATH="$PATH" HOME="${HOME:-/}" ${LANG+"LANG=$LANG"} ${LC_ALL+"LC_ALL=$LC_ALL"} \
-            ${LC_CTYPE+"LC_CTYPE=$LC_CTYPE"} "$PY" "$APP/$SCRIPT" --check -c "$CONFIG" --env-file "$ENVF"; then
+    if ready runs_env "$PY" "$APP/$SCRIPT" --check -c "$CONFIG" --env-file "$ENVF"; then
         args_ok "$ENVF"
-        # The check ran as root; the service runs as unifisync: it must read the
-        # config and each CA file (verify_tls) it names.
+        # The check ran as root; the service runs as unifisync: it must open the script
+        # and read the config and each CA file (verify_tls) it names.
         READ_RC=0
         say "+ check unifisync can read the config"
         if [ "$DRY_RUN" = 0 ]; then
@@ -437,12 +464,15 @@ install_lxc() {
             if systemctl is-enabled --quiet "$NAME.timer" 2>/dev/null; then
                 say "Runs set up before fail until then."
             fi
+        elif [ "$READ_RC" = 4 ]; then
+            READY=0 NO_READ=1
+            say "User unifisync can't open $APP/$SCRIPT: let it into $APP and the folders above it (chmod o+x); then: sh install.sh lxc"
         elif [ "$READ_RC" = 126 ] || [ "$READ_RC" = 127 ]; then
             READY=0 NO_READ=1
             say "The read check could not run (exit $READ_RC): fix what is reported above, then: sh install.sh lxc"
         else
             READY=0 NO_READ=1
-            say "User unifisync can't read $CONFIG or a CA file it names: chgrp unifisync and chmod 640 them, then: sh install.sh lxc"
+            say "User unifisync can't read $CONFIG or a CA file it names: chgrp unifisync and chmod 640 them, and let it into their folders (chmod o+x); then: sh install.sh lxc"
         fi
     fi
     args_ok "$ENVF"                 # a failed check too: runs set up before would read them as well
@@ -588,6 +618,7 @@ install_opnsense() {
     get_release "$SCRIPT" run.sh actions_unifisync.conf unifisync.inc
     no_folders "$APP/$SCRIPT" "$APP/run.sh" "$ACTIONS/actions_unifisync.conf" "$PLUGINS/unifisync.inc"
     make_dir "$APP" 0755 own
+    not_roots "$APP"
     make_dir "$ACTIONS"
     make_dir "$PLUGINS"
     put "$SCRIPT" "$APP/$SCRIPT" 0644
@@ -595,14 +626,14 @@ install_opnsense() {
     put actions_unifisync.conf "$ACTIONS/actions_unifisync.conf" 0644
     run chown 0:0 "$APP/$SCRIPT" "$APP/run.sh" "$ACTIONS/actions_unifisync.conf"
     setup "$PY" "$APP/$SCRIPT" --setup -c "$CONFIG" --env-file "$ENVF"
+    # Its checks ran in this shell's environment: checked again in configd's.
+    if [ "$SETUP_RC" = 0 ]; then SETUP_RC=; fi
     # The runs read the config and sync.env as root, then go on as nobody (run.sh): the check too,
     # with a script that can (releases before have no --run-as).
     if grep -q -e '"--run-as"' "$TMP/$SCRIPT"; then set -- --run-as nobody; else set --; fi
     # The 10-minute job only once the config and SYNC_ARGS pass the checks: else every run fails.
-    # configd's runs get sync.env alone: the check too (only the locale from this shell).
     ask_args host_applies "$PY" "$ENVF"
-    if ready env -i PATH="$PATH" HOME="${HOME:-/}" ${LANG+"LANG=$LANG"} ${LC_ALL+"LC_ALL=$LC_ALL"} \
-            ${LC_CTYPE+"LC_CTYPE=$LC_CTYPE"} "$PY" "$APP/$SCRIPT" --check -c "$CONFIG" --env-file "$ENVF" "$@" \
+    if ready runs_env "$PY" "$APP/$SCRIPT" --check -c "$CONFIG" --env-file "$ENVF" "$@" \
             && [ "$ARGS_RC" != 3 ]; then
         put unifisync.inc "$PLUGINS/unifisync.inc" 0644
         run chown 0:0 "$PLUGINS/unifisync.inc"

@@ -528,6 +528,57 @@ class PlanNamesToOpnsense(unittest.TestCase):
                 self.assertEqual([x.op for x in p.actions if x.op != "update"], [])     # no create, no remove
                 self.assertTrue(all(x.ref == "u1" for x in p.actions), p.actions)
 
+    def test_text_glued_to_the_mac_in_the_mark_keeps_the_entry_the_devices(self):
+        a = "00:11:22:33:44:01"
+        clients = [{"mac": a, "name": "Kitchen"}]
+        leases = [{"hwaddr": a, "address": "10.0.0.5", "expire": "0"}]
+        for reserve in (True, False):
+            for prune in (True, False):
+                own = {"uuid": "u1", "host": "kitchen", "domain": "home.arpa", "ip": "10.0.0.5",
+                       "hwaddr": a if reserve else "", "descr": f"{s.HOST_MARK}{a}(fridge)"}
+                with self.subTest(reserve_ip=reserve, prune=prune):
+                    cfg = dict(self.cfg, reserve_ip=reserve, prune=prune)
+                    p = s.plan_names_to_opnsense(clients, leases, [own], cfg)
+                    self.assertEqual([(x.op, x.ref) for x in p.actions], [("update", "u1")])
+                    self.assertEqual(p.actions[0].payload["descr"], s.HOST_MARK + a)
+                    self.assertEqual(p.notes, [])
+
+    def test_a_mark_with_no_mac_is_the_users_entry(self):
+        # Nothing readable after the mark: whose it is can't be told, so it is the user's.
+        a, b = "00:11:22:33:44:01", "00:11:22:33:44:02"
+        clients = [{"mac": a, "name": "Kitchen"}, {"mac": b, "name": "Hall"}]
+        leases = [{"hwaddr": a, "address": "10.0.0.5", "expire": "0"},
+                  {"hwaddr": b, "address": "10.0.0.6", "expire": "0"}]
+        for descr in (s.HOST_MARK, s.HOST_MARK + "fridge", s.HOST_MARK + " (fridge)"):
+            for reserve in (True, False):
+                hosts = [{"uuid": "u1", "host": "kitchen", "domain": "home.arpa", "ip": "10.0.0.5",
+                          "hwaddr": a if reserve else "", "descr": descr},
+                         {"uuid": "u2", "host": "hall", "domain": "home.arpa", "ip": "10.0.0.6",
+                          "hwaddr": b if reserve else "", "descr": descr}]
+                with self.subTest(descr=descr, reserve_ip=reserve):
+                    p = s.plan_names_to_opnsense(clients, leases, hosts, dict(self.cfg, reserve_ip=reserve, prune=True))
+                    self.assertFalse([x for x in p.actions if x.ref], p.actions)        # not updated, not removed
+                    notes = [f"names: Hosts entry {h} has no MAC the sync can read after its mark: left alone; "
+                             "fix the mark or delete its description" for h in ("kitchen", "hall")]
+                    if reserve:
+                        self.assertEqual(p.actions, [])
+                        notes += [f"{n} ({m}): skipped, it already has a hand-made Dnsmasq host entry"
+                                  for n, m in (("Kitchen", a), ("Hall", b))]
+                    else:                               # their names stay the user's
+                        self.assertEqual([x.payload["host"] for x in p.actions], ["kitchen-4401", "hall-4402"])
+                    self.assertEqual(p.notes, notes)
+
+    def test_a_mark_after_blanks_is_read_as_in_the_other_direction(self):
+        a = "00:11:22:33:44:01"
+        own = {"uuid": "u1", "host": "cam", "domain": "home.arpa", "ip": "10.0.0.5", "hwaddr": a,
+               "descr": f" {s.HOST_MARK}{a}"}
+        p = s.plan_names_to_opnsense([{"mac": a, "name": "Cam", "use_fixedip": True, "fixed_ip": "10.0.0.5"}],
+                                     [], [own], self.cfg)
+        self.assertEqual([(x.op, x.ref, x.payload["descr"]) for x in p.actions], [("update", "u1", s.HOST_MARK + a)])
+        self.assertEqual(p.notes, [])
+        p = s.plan_names_to_unifi([own], [{"_id": "c1", "mac": a, "name": "x"}], [], {})
+        self.assertEqual(p.actions, [])                 # made by this direction: skipped
+
     def test_one_mark_on_several_entries_leaves_them_alone(self):
         a, b, c = "00:11:22:33:44:01", "00:11:22:33:44:02", "00:11:22:33:44:03"
         hosts = [{"uuid": "u1", "host": "cam", "domain": "home.arpa", "ip": "10.0.0.5", "hwaddr": a,
@@ -865,6 +916,30 @@ class ApplyReloads(unittest.TestCase):
             self.assertIn(text, str(ctx.exception))
         self.assertEqual(calls, ["add_host", "set_alias", "apply_dnsmasq", "apply_dnsmasq", "apply_aliases",
                                  "apply_aliases"])                         # each tried twice
+
+    def test_full_disk_at_the_retry_line_still_tries_again(self):
+        # The output fails at "trying again": the second try and the next job's reload still run.
+        opn, calls = self.opn({})
+
+        def flaky():
+            calls.append("apply_dnsmasq")
+            if calls.count("apply_dnsmasq") == 1:
+                raise s.ApiError("dnsmasq HTTP 500")
+        opn.apply_dnsmasq = flaky
+
+        class FullFrom(io.StringIO):
+            full = False
+
+            def write(self, text):
+                FullFrom.full = FullFrom.full or "reload failed" in text
+                if FullFrom.full:
+                    raise OSError(errno.ENOSPC, "No space left on device")
+                return super().write(text)
+        plan = s.Plan([s.Action("names", "create", "add host", {"host": "h"}),
+                       s.Action("aliases", "update", "set a", {"name": "a"}, ref="a1")])
+        with redirect_stdout(FullFrom()):
+            s.apply(plan, opn, None, None, "unifi_to_opnsense")
+        self.assertEqual(calls, ["add_host", "set_alias", "apply_dnsmasq", "apply_dnsmasq", "apply_aliases"])
 
     def test_failed_reload_is_tried_again(self):
         opn, calls = self.opn({})
@@ -1959,6 +2034,18 @@ class EndToEnd(FakeServers):
                     self.run_sync(jobs=["aliases"])
                 self.assertIn(answer["errorMessage"], str(ctx.exception))
 
+    def test_alias_reload_warning_with_the_output_gone(self):
+        # run.sh's logger gone: the warning must not end the run with a BrokenPipeError.
+        class Gone(io.StringIO):
+            def write(self, text):
+                raise BrokenPipeError(32, "Broken pipe")
+        self.cfg["aliases"] = {"enabled": True, "prefix": "unifi_"}
+        FakeOPNsense.state["aliases"] = []
+        FakeOPNsense.reload_answer = {"errorMessage": "Alias hand_made: download failed", "errorTitle": "Alias"}
+        with redirect_stderr(Gone()):
+            rc, out = self.run_sync(jobs=["aliases"])
+        self.assertEqual(rc, 0, out)
+
     def test_emptied_alias_counts_as_a_delete(self):
         self.cfg["aliases"] = {"enabled": True, "prefix": "unifi_"}
         self.cfg["max_deletes"] = 0
@@ -2352,6 +2439,107 @@ class EndToEnd(FakeServers):
         note = lines.index("note: switched off in the config, skipped: aliases")
         error = next(i for i, x in enumerate(lines) if x.startswith("error: "))
         self.assertLess(note, error, done.stdout)
+
+    def test_exit_status_kept_when_the_output_is_gone(self):
+        # run.sh's logger gone: Python's flush at exit must not turn main's status into 120.
+        script = os.path.dirname(os.path.abspath(__file__))
+        said = ("import sys; sys.path.insert(0, sys.argv[1]); import unifi_opnsense_sync as s; "
+                "sys.stdout.reconfigure(line_buffering=True); s.say('applying: x'); sys.exit(int(sys.argv[2]))")
+        cfg = dict(self.cfg, unifi=dict(self.cfg["unifi"], url="http://127.0.0.1:9"))
+        env = {k: v for k, v in os.environ.items() if k != "PYTHONUNBUFFERED"}
+        main_py = os.path.join(script, "unifi_opnsense_sync.py")
+        with tempfile.TemporaryDirectory() as d:
+            path, good = os.path.join(d, "config.toml"), os.path.join(d, "good.toml")
+            with open(path, "w") as f:
+                f.write(to_toml(cfg))
+            with open(good, "w") as f:                          # the fake servers: the run itself ends 0
+                f.write(to_toml(self.cfg))
+            for args, rc in (((sys.executable, "-c", said, script, "0"), 0),
+                             ((sys.executable, main_py, "-c", good), 0),            # a dry run goes on
+                             ((sys.executable, main_py, "-c", good, "--check"), 0),
+                             ((sys.executable, main_py, "--setup", "-c", path, "--env-file", path), 1),
+                             ((sys.executable, "-c", said, script, "2"), 2),
+                             ((sys.executable, os.path.join(script, "unifi_opnsense_sync.py"), "-c", path,
+                               "--only", "names,aliases"), 1),
+                             ((sys.executable, os.path.join(script, "unifi_opnsense_sync.py"), "--nope"), 64),
+                             ((sys.executable, os.path.join(script, "unifi_opnsense_sync.py"), "-c",
+                               os.path.join(d, "missing.toml")), 1)):
+                with self.subTest(args=args[2:]):
+                    r, w = os.pipe()
+                    os.close(r)                                 # the reader is gone before the first line
+                    try:
+                        done = subprocess.run(args, stdout=w, stderr=w, env=env, timeout=60, check=False)
+                    finally:
+                        os.close(w)
+                    self.assertEqual(done.returncode, rc)
+            # Only stdout gone, stderr still read: a plain print's line left in stdout; the run's own
+            # error (UniFi unreachable), not the pipe's.
+            for args, rc in (((sys.executable, main_py, "--version"), 0),
+                             ((sys.executable, main_py, "--help"), 0),
+                             ((sys.executable, main_py, "-c", good), 0),
+                             ((sys.executable, main_py, "-c", path, "--only", "names,aliases"), 1)):
+                with self.subTest(args=args[2:], stderr="read"):
+                    r, w = os.pipe()
+                    os.close(r)
+                    try:
+                        done = subprocess.run(args, stdout=w, stderr=subprocess.PIPE, env=env, timeout=60,
+                                              check=False)
+                    finally:
+                        os.close(w)
+                    self.assertEqual(done.returncode, rc, done.stderr)
+                    self.assertNotIn(b"Exception ignored", done.stderr)
+                    self.assertNotIn(b"BrokenPipe", done.stderr)
+
+    def test_full_disk_on_the_output_stops_the_run(self):
+        # Not a broken pipe: a run whose lines can't be written stops, and its alert still goes (the
+        # error's own line on stderr can't be written either), not an "ok".
+        class Full(io.StringIO):
+            def write(self, text):
+                raise OSError(errno.ENOSPC, "No space left on device")
+        cfg = self.with_alerts()
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "config.toml")
+            with open(path, "w") as f:
+                f.write(to_toml(cfg))
+            for err in (io.StringIO(), Full()):
+                with self.subTest(stderr=type(err).__name__):
+                    FakeAlerts.got = []
+                    with redirect_stdout(Full()), redirect_stderr(err):
+                        rc = s.main(["-c", path])
+                    self.assertEqual(rc, 1)
+                    if not isinstance(err, Full):
+                        self.assertIn("error: unexpected OSError: [Errno 28] No space left on device", err.getvalue())
+                    want = "unexpected OSError: [Errno 28] No space left on device"
+                    self.assertEqual({p: b for p, _, b in FakeAlerts.got}, {"/hc/fail": want, "/homelab-topic": want})
+
+    def test_full_disk_during_the_reloads_still_runs_both(self):
+        # Output failing mid-apply: both reloads still run (saved changes go live), then the run stops.
+        class FullFrom(io.StringIO):
+            full = False
+            def write(self, text):
+                FullFrom.full = FullFrom.full or "applied Dnsmasq changes" in text
+                if FullFrom.full:
+                    raise OSError(errno.ENOSPC, "No space left on device")
+                return super().write(text)
+        self.cfg["names"] = {"direction": "unifi_to_opnsense", "domain": "home.arpa"}
+        self.cfg["aliases"] = {"enabled": True, "prefix": "unifi_"}
+        FakeOPNsense.state["hosts"] = [FakeOPNsense.state["hosts"][0]]       # a Dnsmasq entry to add
+        with redirect_stdout(FullFrom()), self.assertRaises(OSError):
+            s.run(self.cfg, ["names", "aliases"], do_apply=True, force=False)
+        paths = [p for _, p in FakeOPNsense.calls]
+        self.assertIn("dnsmasq/service/reconfigure", paths)
+        self.assertIn("firewall/alias/reconfigure", paths)
+
+    def test_output_that_fails_is_pointed_at_devnull_at_exit(self):
+        # A full disk too, not only a reader gone: Python's flush at exit would make the status 120.
+        with tempfile.TemporaryFile("w") as f:
+            class Failing:
+                def flush(self):
+                    raise OSError(errno.ENOSPC, "No space left on device")
+                def fileno(self):
+                    return f.fileno()
+            s.to_devnull_if_gone(Failing())
+            self.assertEqual(os.fstat(f.fileno()).st_rdev, os.stat(os.devnull).st_rdev)
 
     def test_main_name_stdout_cannot_encode_is_escaped(self):
         # A Latin-1 locale (Python 3.11): a name it can't show must not fail a run or --check.
@@ -3023,6 +3211,13 @@ class Check(FakeServers):
                 rc, out = self.check()
                 self.assertEqual(rc, 1 if old else 0, out)
                 self.assertEqual("the vlans job needs 10.0 or later" in out, old, out)
+
+    def test_check_reads_the_network_version_once(self):
+        for version in ("9.5.21", "10.1.84"):
+            with self.subTest(version=version), mock.patch.object(FakeUniFi, "version", version):
+                FakeUniFi.official_calls = []
+                self.check()
+                self.assertEqual(FakeUniFi.official_calls.count(("GET", "info")), 1, FakeUniFi.official_calls)
 
     def test_api_key_needs_no_root_page(self):
         # Newer UniFi OS firmware redirects / (not to /manage): a key proves UniFi OS anyway.
@@ -3738,7 +3933,9 @@ class Robustness(FakeServers):
     def test_server_url_with_a_user_part_is_refused(self):
         # Every "cannot connect" error quotes the URL: the password would reach the log and the alerts.
         for section in ("opnsense", "unifi"):
-            for url in ("https://admin:SECRET@127.0.0.1:9", "https://SECRET@127.0.0.1:9/x", "admin:SECRET@127.0.0.1:9"):
+            for url in ("https://admin:SECRET@127.0.0.1:9", "https://SECRET@127.0.0.1:9/x", "admin:SECRET@127.0.0.1:9",
+                        "https://admin:SECRET/x@127.0.0.1:9", "https://admin:SECRET#x@127.0.0.1:9",
+                        "https://admin:SECRET?x@127.0.0.1:9"):
                 for args in ((), ("--check",)):
                     with self.subTest(section=section, url=url, args=args):
                         FakeAlerts.got = []
@@ -4105,6 +4302,27 @@ class Robustness(FakeServers):
                     s.Http(url).request("GET", "/x")
                 self.assertIn("cannot connect", str(ctx.exception))
                 self.assertEqual(ctx.exception.status, status)
+
+    def test_answer_cut_at_a_read_step_is_cannot_connect(self):
+        # The step that meets the end gets b"" and closes the answer quietly: the next read() raises nothing.
+        class CutAtStep(Quiet):
+            code, sent = 200, s.READ_STEP
+
+            def do_GET(self):
+                self.send_response(self.code)
+                self.send_header("Content-Length", str(3 * s.READ_STEP))
+                self.end_headers()
+                self.wfile.write(b"x" * self.sent)
+        srv, url = serve(CutAtStep)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        for code, status in ((200, None), (500, 500)):
+            for sent in (s.READ_STEP, 2 * s.READ_STEP):
+                with self.subTest(code=code, sent=sent), mock.patch.multiple(CutAtStep, code=code, sent=sent):
+                    with self.assertRaises(s.ApiError) as ctx:
+                        s.Http(url).request("GET", "/x")
+                    self.assertIn("cannot connect", str(ctx.exception))
+                    self.assertEqual(ctx.exception.status, status)
 
     def test_answer_size_is_limited(self):
         with mock.patch.object(s, "MAX_ANSWER", 2**20):
@@ -4715,6 +4933,28 @@ class Setup(FakeServers):
     def o_url_answer(self):
         return self.cfg["opnsense"]["url"]
 
+    def test_output_failing_after_the_last_question_is_one_error_line(self):
+        # A full disk (or EIO) on stdout: the setup ends with an error line that says the files are
+        # written, and 1, not a traceback; also when it fails in the check after them.
+        for line, want in (("Wrote ", "error: [Errno 28] No space left on device; the files are written\n"),
+                           ("\nChecking:", "error: [Errno 28] No space left on device; the files are written\n")):
+            class FullFrom(io.StringIO):
+                def write(self, text, line=line):
+                    if text.startswith(line):
+                        raise OSError(errno.ENOSPC, "No space left on device")
+                    return super().write(text)
+            with self.subTest(line=line):
+                for path in (self.config, self.env):
+                    if os.path.exists(path):
+                        os.remove(path)
+                feed, err = Answers(*self.happy()), io.StringIO()
+                with mock.patch("builtins.input", feed), mock.patch("getpass.getpass", feed), \
+                        redirect_stdout(FullFrom()), redirect_stderr(err):
+                    rc = s.main(["--setup", "-c", self.config, "--env-file", self.env])
+                self.assertEqual(rc, 1)
+                self.assertEqual(err.getvalue(), want)
+                self.assertTrue(os.path.isfile(self.config) and os.path.isfile(self.env))
+
     def test_happy_path(self):
         rc, out, feed = self.setup(*self.happy())
         self.assertEqual(rc, 0, out)
@@ -4819,6 +5059,27 @@ class Setup(FakeServers):
         text = out.read()
         self.assertIn("  1  vtnet1 [LAN?]\n", text)
         self.assertNotIn("not valid text", text)
+
+    def test_name_a_latin1_stdout_cannot_show_is_escaped(self):
+        # A Latin-1 locale (Python 3.11): setup goes on and writes its files.
+        call = s.OPNsense._call
+
+        def odd_cards(opn, method, path, body=None):
+            got = call(opn, method, path, body)
+            if path == "interfaces/vlan_settings/get_item":
+                got["vlan"]["if"]["vtnet0"]["value"] = "vtnet0 [C\u00e1mara \U0001f4f7]"
+            return got
+        out = io.TextIOWrapper(io.BytesIO(), encoding="latin-1")
+        feed = Answers(*self.happy())
+        with mock.patch.object(s.OPNsense, "_call", odd_cards), mock.patch("builtins.input", feed), \
+                mock.patch("getpass.getpass", feed), redirect_stdout(out), redirect_stderr(out):
+            rc = s.main(["--setup", "-c", self.config, "--env-file", self.env])
+        out.flush()
+        text = out.buffer.getvalue()
+        self.assertEqual(rc, 0, text)
+        self.assertIn(b"  1  vtnet0 [C\xe1mara \\U0001f4f7]\n", text)
+        self.assertEqual(s.read_env_file(self.env)["OPN_SECRET"], "s")
+        self.assertTrue(os.path.exists(self.config))
 
     def test_server_text_that_is_not_utf8_writes_nothing(self):
         call = s.OPNsense._call
@@ -5292,8 +5553,8 @@ class Setup(FakeServers):
         for name, error, line in (
                 ("load_config", tomllib.TOMLDecodeError("Invalid value"),
                  f"error: cannot read config {self.config}: Invalid value\n"),
-                ("load_config", ValueError("odd"), "error: unexpected ValueError: odd\n"),
-                ("check", RuntimeError("boom"), "error: unexpected RuntimeError: boom\n")):
+                ("load_config", ValueError("odd"), "error: unexpected ValueError: odd; the files are written\n"),
+                ("check", RuntimeError("boom"), "error: unexpected RuntimeError: boom; the files are written\n")):
             with self.subTest(name=name, error=error), mock.patch.object(s, name, side_effect=error):
                 replace = ("y",) if os.path.exists(self.config) else ()      # "Replace …?" from the 2nd on
                 rc, out, _ = self.setup(*replace, *self.happy())
@@ -5343,6 +5604,20 @@ class Setup(FakeServers):
             rc, out, _ = self.setup(*self.happy())
         self.assertEqual(rc, 130, out)
         self.assertIn("Stopped; the files are written.", out)
+        self.assertTrue(os.path.exists(self.config) and os.path.exists(self.env))
+
+    def test_ctrl_c_after_writing_with_the_output_failing(self):
+        # Its line can't be written (a full disk): still 130 (which main's short sign-out goes by).
+        class FullFrom(io.StringIO):
+            def write(self, text):
+                if "Stopped;" in text:
+                    raise OSError(errno.ENOSPC, "No space left on device")
+                return super().write(text)
+        feed = Answers(*self.happy())
+        with mock.patch.object(s, "run", side_effect=KeyboardInterrupt), mock.patch("builtins.input", feed), \
+                mock.patch("getpass.getpass", feed), redirect_stdout(FullFrom()), redirect_stderr(io.StringIO()):
+            rc = s.main(["--setup", "-c", self.config, "--env-file", self.env])
+        self.assertEqual(rc, 130)
         self.assertTrue(os.path.exists(self.config) and os.path.exists(self.env))
 
     def test_cannot_write_is_an_error(self):

@@ -8,6 +8,7 @@ file installs under a temp folder (UNIFISYNC_ROOT). Runs under sh and dash.
 import hashlib
 import http.server
 import os
+import pwd
 import re
 import shlex
 import shutil
@@ -207,6 +208,11 @@ def tree(root: Path) -> list[tuple[str, int, bytes]]:
         data = p.read_bytes() if p.is_file() else b""
         out.append((str(p.relative_to(root)), p.stat().st_mode, data))
     return out
+
+
+def without_owner_warnings(stderr: str) -> str:
+    """stderr without the warnings that a file the runs read isn't root's (the tests' files are the user's)."""
+    return re.sub(r"(?m)^install\.sh: warning: .* is owned by .*, not root: chown root it\.\n", "", stderr)
 
 
 class FakeGitHub(http.server.BaseHTTPRequestHandler):
@@ -491,6 +497,24 @@ class InstallTest(unittest.TestCase):
             self.assertEqual(lines[lines.index(f"chown 0 {d}") + 1], "drwxrwxrwx", lines)
         self.assertEqual(self.mode("usr/local/etc/unifi-opnsense-sync"), 0o755)
 
+    @unittest.skipIf(os.geteuid() == 0, "the tests' files would be root's")
+    def test_files_the_runs_read_that_arent_roots_warn(self) -> None:
+        # The folder is made root's again; whoever owns a file in it could still change what the runs do.
+        self.opnsense()
+        self.py_stub("usr/bin/python3")
+        user = pwd.getpwuid(os.getuid()).pw_name
+        for mode, folder in (("lxc", "etc/unifi-opnsense-sync"), ("opnsense", "usr/local/etc/unifi-opnsense-sync")):
+            with self.subTest(mode=mode):
+                d = self.root / folder
+                d.mkdir(parents=True, exist_ok=True)
+                (d / "config.toml").write_text("x\n")
+                (d / "ca.pem").write_text("x\n")
+                (d / "sync.env").unlink(missing_ok=True)                   # none: nothing to say
+                r = self.run_install(mode, "--dry-run")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(r.stderr, "".join(f"install.sh: warning: {d}/{n} is owned by {user}, not root: "
+                                                   "chown root it.\n" for n in ("config.toml", "ca.pem")))
+
     @unittest.skipIf(os.geteuid() == 0, "root reads any file")
     def test_lxc_service_user_must_read_the_ca_file(self) -> None:
         self.py_stub("usr/bin/python3")
@@ -510,8 +534,32 @@ class InstallTest(unittest.TestCase):
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertEqual("systemctl enable --now unifi-opnsense-sync.timer" in self.calls(), enabled)
                 self.assertEqual(f"User unifisync can't read {etc}/config.toml or a CA file it names: "
-                                 "chgrp unifisync and chmod 640 them, then: sh install.sh lxc" in r.stdout,
-                                 not enabled)
+                                 "chgrp unifisync and chmod 640 them, and let it into their folders (chmod o+x); "
+                                 "then: sh install.sh lxc" in r.stdout, not enabled)
+                self.assertNotIn("Traceback", r.stderr)
+
+    @unittest.skipIf(os.geteuid() == 0, "root opens any folder")
+    def test_lxc_service_user_must_open_the_script(self) -> None:
+        # A script folder kept 0700 or 0750 root:root: every run fails before the script starts. One it
+        # can only enter (0711): the script's own ca_file still reads verify_tls (no CA for http://).
+        self.py_stub("usr/bin/python3")
+        app = self.root / "opt/unifi-opnsense-sync"
+        etc = self.root / "etc/unifi-opnsense-sync"
+        etc.mkdir(parents=True)
+        (etc / "config.toml").write_text('[opnsense]\nurl = "http://opn"\nverify_tls = "/etc/unifi-opnsense-sync/x.pem"\n'
+                                         '[unifi]\nurl = "https://unifi"\nverify_tls = false\n')
+        for perm, enabled in ((0o000, False), (0o111, True)):
+            with self.subTest(perm=oct(perm)):
+                self.log.unlink(missing_ok=True)
+                # runuser runs the check as this user, with the folder as unifisync would find it.
+                write_exe(self.bin / "runuser", f'#!/bin/sh\necho "runuser $*" >> "$STUB_LOG"\nshift 3\n'
+                                                f'chmod {perm:o} "{app}"\nrc=0\n"$@" || rc=$?\n'
+                                                f'chmod 755 "{app}"\nexit $rc\n')
+                r = self.run_install("lxc", env={"STUB_USER_EXISTS": "1"})
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual("systemctl enable --now unifi-opnsense-sync.timer" in self.calls(), enabled, r.stdout)
+                self.assertEqual(f"User unifisync can't open {app}/unifi_opnsense_sync.py: let it into {app} "
+                                 "and the folders above it (chmod o+x); then: sh install.sh lxc\n" in r.stdout, not enabled, r.stdout)
                 self.assertNotIn("Traceback", r.stderr)
 
     def test_lxc_ca_file_path_the_service_can_use(self) -> None:
@@ -613,9 +661,10 @@ class InstallTest(unittest.TestCase):
         etc = self.root / "etc/unifi-opnsense-sync"
         py = self.root / "usr/bin/python3"
         app = self.root / "opt/unifi-opnsense-sync/unifi_opnsense_sync.py"
-        self.assertEqual(self.calls()[-3:], [
+        self.assertEqual(self.calls()[-4:], [
             "systemctl daemon-reload",
             f"python3 {app} --setup -c {etc}/config.toml --env-file {etc}/sync.env",
+            f"python3 {app} --check -c {etc}/config.toml --env-file {etc}/sync.env",   # as the runs get it
             "systemctl enable --now unifi-opnsense-sync.timer",
         ])
         self.assertIn(str(py), r.stdout)
@@ -1019,6 +1068,22 @@ class InstallTest(unittest.TestCase):
         self.assertIn(f"\n  Apply:        {modes[2][4]}\n", r.stdout)
         self.assertEqual(self.calls(), [])
 
+    def test_apply_line_when_the_script_cannot_read_sync_env(self) -> None:
+        # A sync.env the script refuses (here a backslash): whether the runs apply is unknown, and why is said.
+        self.opnsense()
+        self.py_stub("usr/bin/python3")
+        for mode, folder in (("lxc", "etc/unifi-opnsense-sync"), ("opnsense", "usr/local/etc/unifi-opnsense-sync")):
+            with self.subTest(mode=mode):
+                d = self.root / folder
+                d.mkdir(parents=True, exist_ok=True)
+                (d / "config.toml").write_text("x\n")
+                (d / "sync.env").write_text("SYNC_ARGS=--apply\nUNIFI_PASS=ab\\cd\n")
+                r = self.run_install(mode, env={"STUB_CHECK_RC": "1"})
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn(f"\n  Apply:        unknown: {d}/sync.env, line 2: UNIFI_PASS: no backslashes; "
+                              "systemd and Compose read them differently\n", r.stdout)
+                self.assertNotIn("SYNC_ARGS=--apply in", r.stdout)
+
     def test_sync_args_the_runs_refuse_stop_the_install(self) -> None:
         # A typo, or an inline comment systemd and run.sh keep: every run would stop at its options
         # (exit 64, no alert), so no runs start. Docker asks the container, whose Compose cuts the comment.
@@ -1042,7 +1107,7 @@ class InstallTest(unittest.TestCase):
                     envf.write_text(f"SYNC_ARGS={args}\n")
                     r = self.run_install(mode, *extra)
                     self.assertEqual(r.returncode, 1, r.stdout)
-                    self.assertEqual(r.stderr, f"install.sh: SYNC_ARGS in {envf} is refused: {why}\n")
+                    self.assertEqual(without_owner_warnings(r.stderr), f"install.sh: SYNC_ARGS in {envf} is refused: {why}\n")
                     self.assertFalse(any(start in c for c in self.calls()), self.calls())
                     if mode == "opnsense":          # the new action file is in place: configd reads it
                         self.assertEqual(self.calls()[-2:], ["service configd restart", "configctl -w 15 cron restart"])
@@ -1052,7 +1117,8 @@ class InstallTest(unittest.TestCase):
                 envf.write_text("SYNC_ARGS=--aply\n")
                 r = self.run_install(mode, *extra, env={"STUB_CHECK_RC": "1"})
                 self.assertEqual(r.returncode, 1, r.stdout)
-                self.assertEqual(r.stderr, f"install.sh: SYNC_ARGS in {envf} is refused: unrecognized arguments: --aply\n")
+                self.assertEqual(without_owner_warnings(r.stderr),
+                                 f"install.sh: SYNC_ARGS in {envf} is refused: unrecognized arguments: --aply\n")
             # The same with no --apply: the runs start, as dry runs.
             with self.subTest(mode=mode, args="--only names"):
                 self.log.unlink(missing_ok=True)
@@ -1060,6 +1126,48 @@ class InstallTest(unittest.TestCase):
                 r = self.run_install(mode, *extra)
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertTrue(any(start in c for c in self.calls()), self.calls())
+
+    def test_refused_sync_args_reason_is_printable(self) -> None:
+        # The reason quotes SYNC_ARGS: control characters as "?" (no escape sequence reaches the terminal),
+        # and a character the locale can't encode escaped, still refused (not read as "no --apply"; Python
+        # 3.15's UTF-8 mode prints it as it is).
+        self.opnsense()
+        self.py_stub("usr/bin/python3")
+        etc, app, d = (self.root / "etc/unifi-opnsense-sync", self.root / "usr/local/etc/unifi-opnsense-sync",
+                       self.tmp / "d")
+        cases = (("--apply --bad\x1b[31mX", {}, ["--bad?[31mX"]),
+                 ("—apply", {"LC_ALL": "en_US.ISO8859-1"}, ["\\u2014apply", "—apply"]))
+        for mode, extra, folder in (("lxc", [], etc), ("opnsense", [], app), ("docker", ["--dir", str(d)], d)):
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / "config.toml").write_text("x\n")
+            for args, env, why in cases:
+                if mode == "docker" and env:                    # the container's locale is UTF-8
+                    continue
+                with self.subTest(mode=mode, args=args):
+                    (folder / "sync.env").write_text(f"SYNC_ARGS={args}\n", encoding="utf-8")
+                    r = self.run_install(mode, *extra, env=env)
+                    self.assertEqual(r.returncode, 1, r.stdout)
+                    self.assertIn(without_owner_warnings(r.stderr), [
+                        f"install.sh: SYNC_ARGS in {folder}/sync.env is refused: unrecognized arguments: {w}\n"
+                        for w in why])
+
+    def test_apply_check_reason_in_a_latin1_locale(self) -> None:
+        # Without UTF-8 mode (3.15's default, and CPython's for the C locale) a reason the locale can't
+        # encode is escaped, and SYNC_ARGS still refused (exit 3, not 1: "no --apply").
+        code = re.search(r"^APPLY_CHECK='(.*?)'$", INSTALL.read_text(), re.MULTILINE | re.DOTALL)
+        assert code, "APPLY_CHECK not found"
+        env = dict(os.environ, LC_ALL="en_US.ISO8859-1")           # -I: no PYTHON* variable counts
+        py = [sys.executable, "-I", "-B", "-X", "utf8=0", "-c"]     # as the installer runs it, UTF-8 mode off
+        enc = subprocess.run([*py, "import sys; print(sys.stdout.encoding)"],
+                             env=env, capture_output=True, text=True, check=False).stdout.strip().lower()
+        if enc.replace("-", "").replace("_", "") not in ("iso88591", "latin1"):
+            self.skipTest(f"no en_US.ISO8859-1 locale here (stdout: {enc})")
+        envf = self.tmp / "sync.env"
+        envf.write_text("SYNC_ARGS=\u2014apply\n", encoding="utf-8")
+        r = subprocess.run([*py, code[1], str(HERE), str(envf)],
+                           env=env, capture_output=True, check=False)
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertEqual(r.stdout, b"unrecognized arguments: \\u2014apply\n")
 
     def test_docker_sync_interval_the_loop_refuses_stops_the_install(self) -> None:
         # The loop would exit at once, and Docker restart it for good: no runs start.
@@ -1074,7 +1182,7 @@ class InstallTest(unittest.TestCase):
                 r = self.run_install("docker", "--dir", str(d))
                 self.assertEqual(r.returncode, 0 if ok else 1, r.stdout)
                 if not ok:
-                    self.assertEqual(r.stderr, f"install.sh: SYNC_INTERVAL in {envf} must be a number of seconds\n")
+                    self.assertEqual(r.stderr, f"install.sh: SYNC_INTERVAL in {envf} must be a number of seconds over 0\n")
                 self.assertEqual(any(" up -d" in c for c in self.calls()), ok, self.calls())
         # A release whose loop doesn't check it: as before.
         top = Path(self.assets_dir.name)
@@ -1183,6 +1291,25 @@ class InstallTest(unittest.TestCase):
                     self.assertNotIn(name, seen)
                 self.assertEqual((seen["LANG"], seen["LC_CTYPE"], seen["HOME"]), ("C.UTF-8", "C.UTF-8", str(self.tmp)))
                 self.assertIn(str(self.bin), seen["PATH"])
+
+    def test_check_after_the_setup_gets_the_environment_the_runs_get(self) -> None:
+        # The setup's own check ran in this shell's environment: a passing one is checked again as the runs get it.
+        shell = {"HC_URL": "https://hc.invalid/x", "https_proxy": "http://127.0.0.1:9", "SSL_CERT_FILE": "/nowhere.pem"}
+        for mode, start in (("lxc", "systemctl enable"), ("opnsense", "unifisync.inc")):
+            for check_rc in ("0", "1"):
+                with self.subTest(mode=mode, check_rc=check_rc):
+                    self.reset()
+                    self.opnsense()
+                    self.py_stub("usr/bin/python3")
+                    r = self.setup_at_a_terminal(mode, {**shell, "STUB_CHECK_RC": check_rc})
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    calls = self.calls()
+                    setup = next(i for i, c in enumerate(calls) if "--setup" in c)
+                    self.assertIn("--check -c", calls[setup + 1])
+                    seen = dict(ln.split("=", 1) for ln in Path(f"{self.log}.env").read_text().splitlines())
+                    self.assertFalse(set(shell) & set(seen), seen)
+                    self.assertEqual(any(start in c for c in calls), check_rc == "0", calls)
+                    self.assertEqual("Not started:" in r.stdout, check_rc == "1", r.stdout)
 
     def test_opnsense_needs_opnsense(self) -> None:
         r = self.run_install("opnsense")
