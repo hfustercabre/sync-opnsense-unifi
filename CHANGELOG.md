@@ -5,6 +5,8 @@ versions: [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-13
+
 ### Updating
 
 - A backslash in a `sync.env` value is now refused by `--check --env-file`, the LXC and
@@ -330,7 +332,8 @@ First release. Tested against fake servers only, not yet against a real OPNsense
 - `install.sh`: installs a release, checked against `SHA256SUMS`, as an LXC systemd timer, a
   Docker Compose service, or an OPNsense cron job.
 
-[Unreleased]: https://github.com/hfustercabre/sync-opnsense-unifi/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/hfustercabre/sync-opnsense-unifi/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/hfustercabre/sync-opnsense-unifi/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/hfustercabre/sync-opnsense-unifi/compare/v0.1.3...v0.2.0
 [0.1.3]: https://github.com/hfustercabre/sync-opnsense-unifi/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/hfustercabre/sync-opnsense-unifi/compare/v0.1.1...v0.1.2
