@@ -10,39 +10,41 @@ versions: [Semantic Versioning](https://semver.org/).
 - A backslash in a `sync.env` value is now refused by `--check --env-file`, the LXC and
   OPNsense installers' checks and OPNsense's runs (systemd and Compose read it differently);
   `--setup` never wrote one.
-- The config check refuses `opnsense.url` or `unifi.url` with a user or password in it (`user:pw@`),
-  and a relative CA path in `verify_tls` (scheduled runs start in another folder): use a full path.
+- Runs and `--check` refuse `opnsense.url` or `unifi.url` with an `@` in it (a user or password,
+  `user:pw@`), and a relative CA path in `verify_tls` (scheduled runs start in another folder):
+  use a full path.
 - `--check` fails when an alert's `env:` variable isn't set: no alert could go out.
-- An unreadable UniFi VLAN stops the run as an unexpected answer, instead of counting as "no VLAN"
-  (which planned a duplicate network).
 
 ### Changed
 
 - The installer stops when `SYNC_ARGS` would make every run fail or do nothing (an option the
   script doesn't take, an inline `# note`, an unknown or empty `--only`, `--setup`, `--check`,
   `--help`, `--version`), naming the reason, even when its check fails. Its check runs with the
-  environment the runs get, not the installer's shell.
+  environment the runs get, not the installer's shell, also after the guided setup.
+- The LXC installer checks that the service user can open the script, and the LXC and OPNsense
+  installers warn about a `config.toml`, `sync.env` or `ca.pem` root doesn't own.
 - Names: Hosts entries made by `names.direction = "unifi_to_opnsense"` are skipped in the default
   direction, with a note, instead of overwriting UniFi names with their slugs.
-- Names (`unifi_to_opnsense`): Hosts entries that share one mark, or whose MAC was edited away from
-  their mark, are left alone, with a note.
-- `--setup` on a terminal that can't show a name goes on, showing it escaped, instead of stopping.
+- Names (`unifi_to_opnsense`): Hosts entries that share one mark are left alone, with a note.
 - A second `--setup` says when it can't read the old `sync.env` and so can't keep `SYNC_ARGS` and
   `SYNC_INTERVAL`.
-- A UniFi network whose VLAN the config leaves out (`vlans.exclude_tags`, `vlans.parents`) is noted as
-  left out, not as stale.
 - The Docker installer stops on a `SYNC_INTERVAL` the run loop can't use, naming it.
 - The LXC and OPNsense installers keep the mode and group set on their folders on updates; a folder
   group or others can write goes back to 0755, and one not owned by root becomes root's.
 - Names (`unifi_to_opnsense`): a UniFi fixed IP that isn't one IPv4 address skips the device, with
   a note; an address held by an entry that moves in this run is noted so.
-- `--setup` asks again for a server address that answers, but not as OPNsense or UniFi, and for
-  values with control characters.
+- `--setup` asks again, and `--check` fails, for a server address that answers, but not as OPNsense
+  or UniFi; `--setup` also asks again for values with control characters.
 
 ### Fixed
 
-- Names (`unifi_to_opnsense`): an own entry edited to another MAC, or with words typed after the MAC
-  in its description, no longer makes the run plan a second entry OPNsense refuses.
+- An unreadable UniFi VLAN stops the run as an unexpected answer, instead of counting as "no VLAN"
+  (which planned a duplicate network).
+- A UniFi network whose VLAN the config leaves out (`vlans.exclude_tags`, `vlans.parents`) is noted as
+  left out, not as stale.
+- Names (`unifi_to_opnsense`): an own entry edited to another MAC, or with no MAC the sync can read
+  after its mark, is left alone, with a note, and words typed after the MAC are ignored, instead
+  of planning a second entry OPNsense refuses or deleting the entry.
 - Names (`unifi_to_opnsense`): an own entry keeps its name while it holds it (copies, a skipped
   device, or with `prune = false`): another device named the same gets the longer name or waits,
   and takes the name on the run after the entry gives it up.
@@ -50,15 +52,20 @@ versions: [Semantic Versioning](https://semver.org/).
   env file is refused; undecodable typed text is asked again; an error after writing is one line.
 - `--check` reads the UniFi Network version as runs do, and ends an unexpected error with one line.
 - No traceback from: a server answer nested too deep, a UniFi root page with a lone surrogate, a CA
-  path with a control character, a config `tomllib` can't read, a name the terminal can't show.
-- Alerts are sent and the next reload runs when the output pipe is gone.
+  path with a control character, a config `tomllib` can't read, a name the terminal can't show
+  (`--setup` goes on, showing it escaped), a menu answer with thousands of digits, `exclude_tags`
+  with a huge number, `python -OO`, the installer's read check on a file it can't open.
+- With the output pipe gone (a `logger` that died), runs, `--check` and `--setup` go on, alerts and
+  reloads included, and keep their exit status, instead of stopping on the broken pipe (also
+  `--help`, `--version`).
 - The installer refuses a folder where it writes a file, before it writes any.
 - An empty `--only` (`--only ,`, `--only=`) says so, instead of "no jobs switched on" (with
   `--check`'s hint to switch one on in the config).
 - The site is matched by short name, then id, then display name: a site displayed "default" can't
   win over the real one.
 - A UniFi site or an id with a space or accent is quoted in request paths; a 3xx without an address
-  is an unexpected answer, not "redirect to None"; answers without a length are read in steps.
+  is an unexpected answer, not "redirect to None"; answers without a length are read in steps;
+  `--check` reads the Network version once.
 - DHCP Guarding lists are compared as addresses: no update every run for a duplicate or another
   IPv6 spelling.
 - VLANs: a rename frees its old name in the same run.
@@ -66,8 +73,6 @@ versions: [Semantic Versioning](https://semver.org/).
   when no other sign-in is left).
 - `SYNC_ARGS` is split on spaces and tabs only, as `sh` does; `sync.env` lines are read as
   systemd reads them; ntfy text is cut at 4000 bytes, never inside a character.
-- No traceback from: a menu answer with thousands of digits, `exclude_tags` with a huge number,
-  `python -OO`, the installer's read check on a file it can't open.
 - Ctrl-C while `--setup` keeps the old files leaves them as they were.
 - The installer: a backslash in its folder no longer makes a backup on every update; the Docker
   loop no longer expands `*` in `SYNC_ARGS`.

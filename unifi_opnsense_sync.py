@@ -32,8 +32,9 @@ Optional alerts: an ntfy message when a run fails, a healthchecks.io ping
 after every run.
 
 Setting up: --setup asks for the addresses and keys, tests each sign-in, and
-writes config.toml and sync.env (the secrets); --check tests the sign-ins and
-privileges at any time; --env-file reads sync.env (KEY=value lines).
+writes config.toml and sync.env (the secrets); --check tests the sign-ins,
+privileges and alert variables at any time; --env-file reads sync.env
+(KEY=value lines).
 
 Standard library only (Python 3.11+), so it runs anywhere.
 """
@@ -68,7 +69,9 @@ from typing import Any, NoReturn
 
 __version__ = "0.2.0"                 # set by each release commit
 
-HOST_MARK = "unifi-sync:"          # dnsmasq host descr = "unifi-sync:<mac>" (unifi_to_opnsense only)
+HOST_MARK = "unifi-sync:"          # dnsmasq host descr = "unifi-sync:<mac>": written by unifi_to_opnsense;
+                                   # the default direction skips those entries
+MARK_MAC_RE = re.compile(r"\s*([0-9a-fA-F]{2}(?:[:-]?[0-9a-fA-F]{2}){5})(?![0-9a-fA-F])")   # after HOST_MARK
 ALIAS_MARK = "managed by unifi-sync"
 SKIP_TAG = "#nounifi"              # in an OPNsense Hosts description: don't copy this name to UniFi
 TAG_RE = re.compile(r"#(\S+)")                 # a tag runs up to whitespace; a trailing , ; . is no part
@@ -209,10 +212,35 @@ def printable(text: Any) -> str:
 
 
 def say(text: str, file: Any = None) -> None:
-    """print; output whose reader is gone (a broken pipe) must not stop what follows: a reload, an alert."""
+    """print; output whose reader is gone (a broken pipe) must not stop what follows: a reload, an alert.
+    Another write error (a full disk) stops a run, --check or --setup at its next line on stdout (not
+    apply's reloads); stderr's lines (errors, warnings) go on, so the alert after them still goes."""
     try:
         print(text, file=file)
+    except BrokenPipeError:
+        for stream in (file or sys.stdout, sys.stdout):
+            to_devnull_if_gone(stream)
     except OSError:
+        if file is not sys.stderr:
+            raise
+
+
+def to_devnull_if_gone(stream: Any) -> None:
+    """Points a stream whose writes fail (its reader gone, a full disk) at /dev/null: Python's flush at
+    exit would fail on the line left in it and make the exit status 120 (as Python's docs advise for
+    SIGPIPE)."""
+    try:
+        stream.flush()
+    except OSError:
+        try:
+            null = os.open(os.devnull, os.O_WRONLY)
+            try:
+                os.dup2(null, stream.fileno())
+            finally:
+                os.close(null)
+        except (OSError, ValueError):               # no file descriptor (a test's StringIO)
+            pass
+    except (ValueError, AttributeError):            # closed, or none (sys.stdout None)
         pass
 
 
@@ -371,8 +399,9 @@ def too_deep(value: Any) -> bool:
 
 def _read_capped(resp: Any) -> bytes:
     """The body, at most MAX_ANSWER + 1 bytes. read(n) returns a cut-off body as it is; the read()
-    after it raises IncompleteRead then, as a plain read() does. In steps: for an answer ended by closing
-    the connection, read(n) reserves n bytes at once."""
+    after it raises IncompleteRead then, as a plain read() does; a cut at a step's start (read(n) gets
+    nothing and closes the answer quietly) shows in the length still owed. In steps: for an answer ended
+    by closing the connection, read(n) reserves n bytes at once."""
     parts: list[bytes] = []
     size = 0
     while size <= MAX_ANSWER:
@@ -384,6 +413,9 @@ def _read_capped(resp: Any) -> bytes:
     raw = b"".join(parts)
     if size <= MAX_ANSWER:
         raw += resp.read()
+        owed = getattr(resp, "length", None)        # Content-Length's bytes not yet read; HTTPError passes it on
+        if isinstance(owed, int) and owed > 0:
+            raise http.client.IncompleteRead(raw, owed)
     return raw
 
 
@@ -564,7 +596,7 @@ class OPNsense:
         if messages_warn and isinstance(data, dict) and data.get("errorMessage") and data.get("errorTitle"):
             # A UserException (only it has a title, api.php error_output): messages about any alias,
             # also ones made by hand; the changes are already saved. A PHP error is a failed reload.
-            print(f"warning: OPNsense alias reload: {printable(server_text(data['errorMessage']))}", file=sys.stderr)
+            say(f"warning: OPNsense alias reload: {printable(server_text(data['errorMessage']))}", file=sys.stderr)
             return
         if status >= 400:
             raise ApiError(f"OPNsense POST {path}: HTTP {status}: {server_text(data)}", status)
@@ -700,7 +732,7 @@ class UniFiClassic:
         status, headers, data = self.http.request(method, full, body)
         if status in (401, 403) and self.api_key and not self.logged_in and self.can_login():
             # The API key was refused on the classic API: fall back to the local admin login.
-            print(f"note: UniFi classic API refused the API key (HTTP {status}); using the username/password login")
+            say(f"note: UniFi classic API refused the API key (HTTP {status}); using the username/password login")
             self.api_key = None
             self.login()
             status, headers, data = self.http.request(method, full, body)
@@ -865,12 +897,15 @@ class UniFiOfficial:
     def version(self) -> tuple[int, ...]:
         """The Network application's version from /info, e.g. (10, 1, 84); () when it names none."""
         if self._version is None:
-            info = self._call("GET", "info")
-            # Up to 9 digits a part (int() refuses over 4300): a longer number names no version.
-            found = (re.match(r"[0-9]{1,9}(\.[0-9]{1,9})*(?!\.?[0-9])", str(info.get("applicationVersion", "")))
-                     if isinstance(info, dict) else None)
-            self._version = tuple(int(n) for n in found.group().split(".")) if found else ()
-        return self._version
+            self.note_version(self._call("GET", "info"))
+        return self._version or ()
+
+    def note_version(self, info: Any) -> None:
+        """Keeps the version a /info answer names (--check has read it already)."""
+        # Up to 9 digits a part (int() refuses over 4300): a longer number names no version.
+        found = (re.match(r"[0-9]{1,9}(\.[0-9]{1,9})*(?!\.?[0-9])", str(info.get("applicationVersion", "")))
+                 if isinstance(info, dict) else None)
+        self._version = tuple(int(n) for n in found.group().split(".")) if found else ()
 
     def vlan_max(self) -> int:
         # vlanId: 2-4000 in the OpenAPI files of 10.0.x, up to 4009 from 10.1.84 (1 is the default network's).
@@ -1211,18 +1246,21 @@ def plan_names_to_opnsense(clients: list[dict], leases: list[dict], hosts: list[
     reserved: dict[str, set[str]] = {}
     holders: dict[str, list[dict]] = {}             # address -> the entries that reserve it
     for h in hosts:
-        descr = h.get("descr") or ""
+        descr = (h.get("descr") or "").strip()     # as plan_names_to_unifi reads it
         macs = {norm_mac(m) for m in split_multi(h.get("hwaddr"))} - {""}
         reserves = bool(macs or h.get("client_id"))
         mark: str | None = None
         if descr.startswith(HOST_MARK):
-            # The MAC is the first word after the mark: words typed after it don't change whose it is
-            # (an update writes the bare mark back).
-            words = descr[len(HOST_MARK):].split()
-            mark = norm_mac(words[0]) if words else ""
-            if macs and macs != {mark}:             # its MAC edited by hand: the user's entry now
+            # The MAC right after the mark: text typed after it doesn't change whose it is (an update
+            # writes the bare mark back).
+            found = MARK_MAC_RE.match(descr, len(HOST_MARK))
+            mark = norm_mac(found[1]) if found else None
+            if mark is None:                        # whose it is can't be told: the user's entry
+                plan.notes.append(f"names: Hosts entry {h.get('host') or '-'} has no MAC the sync can read after its mark: "
+                                  "left alone; fix the mark or delete its description")
+            elif macs and macs != {mark}:           # its MAC edited by hand: the user's entry now
                 plan.notes.append(f"names: Hosts entry {h.get('host') or '-'} holds {', '.join(sorted(macs))}, "
-                                  f"not the device in its mark ({mark or 'no MAC'}): left alone; "
+                                  f"not the device in its mark ({mark}): left alone; "
                                   "fix the MAC or delete its description")
                 mark = None
         if mark is not None:
@@ -1237,7 +1275,7 @@ def plan_names_to_opnsense(clients: list[dict], leases: list[dict], hosts: list[
                 reserved.setdefault(ip, set()).update(macs)
                 holders.setdefault(ip, []).append(h)
     # One mark on several entries (a copy): none of them is updated or removed; they still reserve.
-    copies = {mac for mac, entries in own.items() if mac and len(entries) > 1}
+    copies = {mac for mac, entries in own.items() if len(entries) > 1}
     for mac in sorted(copies):
         used_names.update(h["host"].lower() for h in own[mac] if h.get("host"))     # they stay: so do their names
         names = ", ".join(h.get("host") or "-" for h in own[mac])
@@ -1477,7 +1515,7 @@ def apply(plan: Plan, opn: OPNsense, classic: UniFiClassic, nets_api: Any, direc
     try:
         for a in plan.actions:
             fresh = ""
-            print(f"  applying: {printable(a.summary)}")
+            say(f"  applying: {printable(a.summary)}")
             if a.job == "vlans":
                 if a.op == "create":
                     nets_api.create_network(a.payload["name"], a.payload["vlan"], a.payload.get("dhcp_guard"))
@@ -1534,14 +1572,16 @@ def apply(plan: Plan, opn: OPNsense, classic: UniFiClassic, nets_api: Any, direc
                         except ApiError as err:
                             if _stop_at is not None:     # stopping: no time for a second try
                                 raise
-                            say(f"  {job} reload failed ({err}); trying again in {RELOAD_RETRY} s")
+                            with contextlib.suppress(OSError):     # a full disk mustn't skip the second try
+                                say(f"  {job} reload failed ({err}); trying again in {RELOAD_RETRY} s")
                             end = time.monotonic() + RELOAD_RETRY
                             while _stop_at is None and time.monotonic() < end:   # a SIGTERM ends the wait
                                 time.sleep(min(0.2, max(0.0, end - time.monotonic())))
                             if _stop_at is not None:     # no second try
                                 raise
                             reload()
-                        say(f"  {done}")
+                        with contextlib.suppress(OSError):         # nor the next reload; the run stops at
+                            say(f"  {done}")                       # its next line, or its earlier error
                     except ApiError as reload_err:
                         errors.append(f"{reload_err}; apply it in OPNsense: {where} > Apply")
         finally:
@@ -1752,13 +1792,13 @@ class Report:
         self.failed = False
 
     def ok(self, text: str) -> None:
-        print(f"ok    {printable(text)}")          # the lines can hold names and versions from the servers
+        say(f"ok    {printable(text)}")          # the lines can hold names and versions from the servers
 
     def note(self, text: str) -> None:
-        print(f"note  {printable(text)}")
+        say(f"note  {printable(text)}")
 
     def fail(self, text: str, todo: str) -> None:
-        print(f"FAIL  {printable(text)} -> {todo}")
+        say(f"FAIL  {printable(text)} -> {todo}")
         self.failed = True
 
 
@@ -1812,6 +1852,8 @@ def unifi_version(official: UniFiOfficial) -> tuple[int, str | None]:
     """HTTP status of the official API's /info and the Network version it names; None: an answer
     without one (a web page or another server at the address)."""
     status, _, info = official.http.request("GET", official.base + "/info")
+    if status == 200:
+        official.note_version(info)
     if not isinstance(info, dict) or "applicationVersion" not in info:
         return status, None
     return status, printable(server_text(info["applicationVersion"]))
@@ -1996,7 +2038,7 @@ def _text_ok(value: str) -> bool:
     try:
         value.encode("utf-8")
     except UnicodeEncodeError:
-        print(NOT_TEXT)
+        say(NOT_TEXT)
         return False
     return True
 
@@ -2008,18 +2050,18 @@ def _typed(prompt: str, hidden: bool = False) -> str:
         try:
             return (getpass.getpass(prompt) if hidden else input(prompt)).strip()
         except UnicodeDecodeError:
-            print(NOT_TEXT)
+            say(NOT_TEXT)
 
 
 def _env_safe(value: str) -> bool:
     if value.startswith("~"):
-        print("Not possible in sync.env: a value that starts with ~. Use another.")
+        say("Not possible in sync.env: a value that starts with ~. Use another.")
         return False
     if ENV_BAD_RE.search(value):
-        print("Not possible in sync.env: spaces, quotes or \\ $ ` ; & | < > ( ). Use another.")
+        say("Not possible in sync.env: spaces, quotes or \\ $ ` ; & | < > ( ). Use another.")
         return False
     if CONTROL_RE.search(value):                    # the runs refuse them
-        print("Not possible in sync.env: control characters. Use another.")
+        say("Not possible in sync.env: control characters. Use another.")
         return False
     return True
 
@@ -2053,7 +2095,7 @@ def ask_yes(prompt: str, default: bool) -> bool:
 def pick(prompt: str, items: list[str], default: list[int], several: bool) -> list[int]:
     """Numbered list; returns the 0-based indexes picked ('1,3' when several)."""
     for i, text in enumerate(items, 1):
-        print(f"  {i}  {printable(text)}")
+        say(f"  {i}  {printable(text)}")
     shown = ",".join(str(i + 1) for i in default)
     while True:
         answer = ask(prompt, shown)
@@ -2083,7 +2125,7 @@ def ask_alert_url(prompt: str) -> str:
             problem = "must start with https:// or http://"
         if not problem:
             return url
-        print(f"That address {problem}. Use another.")
+        say(f"That address {problem}. Use another.")
 
 
 def _tried(tries: int, what: str) -> int:
@@ -2091,7 +2133,7 @@ def _tried(tries: int, what: str) -> int:
     tries += 1
     if tries >= TRIES:
         raise SetupFailed(f"{what} refused {TRIES} times.")
-    print(f"{what} refused; try again.")
+    say(f"{what} refused; try again.")
     return tries
 
 
@@ -2108,7 +2150,7 @@ def setup_opnsense() -> tuple[str, str, str, OPNsense]:
         try:
             status, data = opn_answer(opn, "GET", OPN_PROBES["vlans"][0])
         except ApiError as err:
-            print(f"Cannot connect to {url}: {err}")
+            say(f"Cannot connect to {url}: {err}")
             url = ""
             continue
         if status == 401:
@@ -2116,14 +2158,14 @@ def setup_opnsense() -> tuple[str, str, str, OPNsense]:
             key = ""
             continue
         if status not in (200, 403):
-            print(f"{url} answered HTTP {status}; is it OPNsense?")
+            say(f"{url} answered HTTP {status}; is it OPNsense?")
             url = ""
             continue
         if status == 200 and not (isinstance(data, dict) and isinstance(data.get("rows"), list)):
-            print(f"{url}: not an OPNsense answer.")   # a 200 from another server
+            say(f"{url}: not an OPNsense answer.")   # a 200 from another server
             url = ""
             continue
-        print("OPNsense: key accepted.")
+        say("OPNsense: key accepted.")
         return url, key, secret, opn
 
 
@@ -2142,7 +2184,7 @@ def setup_unifi() -> dict[str, str]:
                 user = ask("UniFi local admin username", env=True)
                 password = ask_secret("UniFi password")
         if key and not key.isascii():                    # it goes in a header: a pasted "…" can't
-            print("An API key has only plain letters and digits; type it again.")
+            say("An API key has only plain letters and digits; type it again.")
             key = None
             continue
         if key:
@@ -2150,7 +2192,7 @@ def setup_unifi() -> dict[str, str]:
             try:
                 status, version = unifi_version(official)
             except ApiError as err:
-                print(f"Cannot connect to {url}: {err}")
+                say(f"Cannot connect to {url}: {err}")
                 url = ""
                 continue
             if status in (401, 403):
@@ -2158,11 +2200,11 @@ def setup_unifi() -> dict[str, str]:
                 key = None
                 continue
             if status != 200 or version is None:
-                print(f"{url} answered HTTP {status}; is it UniFi OS?" if status != 200 else
+                say(f"{url} answered HTTP {status}; is it UniFi OS?" if status != 200 else
                       f"{url}: not a UniFi answer; is it UniFi OS?")
                 url, key = "", None                      # the key again too: blank = local admin
                 continue
-            print(f"UniFi: API key accepted (Network {printable(version)}).")
+            say(f"UniFi: API key accepted (Network {printable(version)}).")
             sites = [(s.get("internalReference") or s.get("id") or "", s.get("name") or "")   # text: unifi.site
                      for s in checked_rows(official._paged("sites"), "UniFi official API GET sites",
                                            ("internalReference", "id", "name"))]
@@ -2174,19 +2216,19 @@ def setup_unifi() -> dict[str, str]:
                 if err.status == 429:
                     raise SetupFailed(SIGN_IN_LIMIT) from err
                 if err.status not in (*LOGIN_REFUSED, 499):
-                    print(f"{url} answered HTTP {err.status} to the sign-in; is it UniFi?")
+                    say(f"{url} answered HTTP {err.status} to the sign-in; is it UniFi?")
                     url, key = "", None
                     continue
                 if err.status == 499:
-                    print("This account needs two-step login; use a local-only admin.")
+                    say("This account needs two-step login; use a local-only admin.")
                 tries = _tried(tries, "Username or password")
                 key = None
                 continue
             except ApiError as err:
-                print(f"Cannot connect to {url}: {err}")
+                say(f"Cannot connect to {url}: {err}")
                 url = ""
                 continue
-            print("UniFi: signed in.")
+            say("UniFi: signed in.")
             status, _, data = classic.http.request("GET", f"{classic.prefix}/api/self/sites")
             rows = data.get("data") if isinstance(data, dict) else None
             if status != 200 or not isinstance(rows, list):
@@ -2211,12 +2253,12 @@ def setup_client_names(uni: dict[str, str]) -> None:
             if err.status not in (*LOGIN_REFUSED, 499):
                 raise SetupFailed(f"UniFi: {uni['url']} answered HTTP {err.status} to the sign-in.") from err
             if err.status == 499:
-                print("This account needs two-step login; use a local-only admin.")
+                say("This account needs two-step login; use a local-only admin.")
             tries = _tried(tries, "Username or password")
         except ApiError as err:
             if user or err.status not in (401, 403):
                 raise SetupFailed(f"UniFi: {err}") from err
-            print("UniFi: the API key can't read client names; a local-only admin is needed "
+            say("UniFi: the API key can't read client names; a local-only admin is needed "
                   "(a UniFi Fabric member takes API keys only).")
         else:
             uni.update(username=user, password=password)
@@ -2232,9 +2274,9 @@ def pick_site(sites: list[tuple[str, str]]) -> str:
         raise SetupFailed("UniFi: no sites found.")
     if len(sites) == 1:
         ref, name = sites[0]
-        print(f"UniFi site: {printable(name)} ({printable(ref)}).")
+        say(f"UniFi site: {printable(name)} ({printable(ref)}).")
         return ref
-    print("UniFi sites:")
+    say("UniFi sites:")
     return sites[pick("Site", [f"{name} ({ref})" for ref, name in sites], [0], False)[0]][0]
 
 
@@ -2257,7 +2299,7 @@ def setup_parents(opn: OPNsense) -> list[str]:
     if not cards:
         answer = ask("OPNsense card(s) carrying the VLANs, e.g. vtnet1")
         return [p.strip() for p in answer.split(",") if p.strip()]
-    print("OPNsense cards:")
+    say("OPNsense cards:")
     lan = [i for i, (_, text) in enumerate(cards) if "[LAN]" in text]
     return [cards[i][0] for i in pick("Cards carrying the VLANs (e.g. 1,2)", [t for _, t in cards], lan, True)]
 
@@ -2415,7 +2457,7 @@ def write_files(files: list[tuple[str, str, int]]) -> list[str]:
 
 def setup_ask(config_path: str, env_path: str) -> tuple[str, dict[str, str]]:
     """Asks everything, testing each sign-in; returns the config text and the sync.env values."""
-    print("Guided setup. Ctrl-C stops it without writing anything.")
+    say("Guided setup. Ctrl-C stops it without writing anything.")
     existing = [p for p in (config_path, env_path) if os.path.lexists(p)]
     if existing and not ask_yes(f"Replace {' and '.join(existing)}? (the old ones are kept as .bak)", False):
         raise SetupFailed("Kept the files as they are.")
@@ -2427,7 +2469,7 @@ def setup_ask(config_path: str, env_path: str) -> tuple[str, dict[str, str]]:
         aliases = ask_yes("Make OPNsense MAC aliases from UniFi note #tags?", False)
         if vlans or names or aliases:
             break
-        print("Pick at least one job.")
+        say("Pick at least one job.")
     if (names or aliases) and uni["api_key"]:
         setup_client_names(uni)
     parents = setup_parents(opn) if vlans else []
@@ -2448,79 +2490,87 @@ def setup(config_path: str, env_path: str) -> int:
     0 = written and the checks passed; 1 = otherwise; 130 = stopped (Ctrl-C, end of input)."""
     config_path, env_path = os.path.abspath(config_path), os.path.abspath(env_path)
     if os.path.realpath(config_path) == os.path.realpath(env_path):
-        print("error: config and env file must differ", file=sys.stderr)
+        say("error: config and env file must differ", file=sys.stderr)
         return 1
     for path in (config_path, env_path):    # replacing it would move the folder to .bak
         if os.path.isdir(path):
-            print(f"error: {path} is a folder: move it away", file=sys.stderr)
+            say(f"error: {path} is a folder: move it away", file=sys.stderr)
             return 1
     try:
         text, env = setup_ask(config_path, env_path)
     except (KeyboardInterrupt, EOFError):
-        print("\nSetup stopped; nothing written.")
+        say("\nSetup stopped; nothing written.")
         return 130
     except (SetupFailed, ApiError) as err:
-        print(f"{err} Nothing written.")
+        say(f"{err} Nothing written.")
         return 1
     try:
         old = read_env_file(env_path) if os.path.isfile(env_path) else {}
     except (ConfigError, OSError, UnicodeError) as err:     # unreadable: nothing to keep, said
-        print(f"Couldn't read the old {os.path.basename(env_path)} ({printable(err)}): "
+        say(f"Couldn't read the old {os.path.basename(env_path)} ({printable(err)}): "
               f"{' and '.join(RUN_SETTINGS)} not kept.")
         old = {}
     keep = {k: old[k] for k in RUN_SETTINGS if old.get(k)}
     try:                                    # the same in a name only written, never printed
         text.encode("utf-8"), env_text(env, keep).encode("utf-8")
     except UnicodeEncodeError:
-        print("OPNsense or UniFi sent a name that is not valid text. Nothing written.")
+        say("OPNsense or UniFi sent a name that is not valid text. Nothing written.")
         return 1
     try:
         os.makedirs(os.path.dirname(env_path), exist_ok=True)
         os.makedirs(os.path.dirname(config_path), exist_ok=True)
         kept = write_files([(env_path, env_text(env, keep), 0o600), (config_path, text, 0o644)])
     except OSError as err:
-        print(f"error: cannot write: {err}; nothing replaced", file=sys.stderr)
+        say(f"error: cannot write: {err}; nothing replaced", file=sys.stderr)
         return 1
     except KeyboardInterrupt:                # write_files has put the old files back
-        print("\nSetup stopped; nothing written.")
+        say("\nSetup stopped; nothing written.")
         return 130
-    for bak in kept:
-        print(f"Kept the old one as {bak}")
-    print(f"Wrote {config_path}\nWrote {env_path}")
-    applies = sync_args_apply(keep.get("SYNC_ARGS", ""))
-    if applies:                             # even when the check below fails: runs set up before go on
-        print(f"Kept SYNC_ARGS={keep['SYNC_ARGS']} from the old {os.path.basename(env_path)}: "
-              "scheduled runs make changes.")
-    os.environ.update(env)
-    try:
-        cfg = load_config(config_path)
-        print("\nChecking:")
-        if check(cfg, list(JOBS)):
-            print("Fix the FAIL lines, then run --check again.")
+    try:                                    # the output can fail (a full disk): say what is done
+        for bak in kept:
+            say(f"Kept the old one as {bak}")
+        say(f"Wrote {config_path}\nWrote {env_path}")
+        applies = sync_args_apply(keep.get("SYNC_ARGS", ""))
+        if applies:                             # even when the check below fails: runs set up before go on
+            say(f"Kept SYNC_ARGS={keep['SYNC_ARGS']} from the old {os.path.basename(env_path)}: "
+                  "scheduled runs make changes.")
+        os.environ.update(env)
+        try:
+            cfg = load_config(config_path)
+            say("\nChecking:")
+            if check(cfg, list(JOBS)):
+                say("Fix the FAIL lines, then run --check again.")
+                return 1
+            say("\nDry run:")
+            if run(cfg, list(JOBS), do_apply=False, force=False):
+                say("The dry run stopped (see above); the runs are not started.")
+                return 1
+        except (ApiError, ConfigError) as err:
+            say(f"error: {err}", file=sys.stderr)
             return 1
-        print("\nDry run:")
-        if run(cfg, list(JOBS), do_apply=False, force=False):
-            print("The dry run stopped (see above); the runs are not started.")
+        except tomllib.TOMLDecodeError as err:
+            say(f"error: cannot read config {config_path}: {err}", file=sys.stderr)
             return 1
-    except (ApiError, ConfigError) as err:
-        print(f"error: {err}", file=sys.stderr)
+        except KeyboardInterrupt:
+            with contextlib.suppress(OSError):          # still 130: the short sign-out
+                say("\nStopped; the files are written.")
+            return 130
+        except OSError:             # its output (a full disk), the config's read: said below, not "unexpected"
+            raise
+        except Exception as err:  # noqa: BLE001 - last resort, as the runs'
+            say(f"error: unexpected {type(err).__name__}: {printable(err)}; the files are written",
+                file=sys.stderr)
+            return 1
+        if os.environ.get("UNIFISYNC_INSTALLER") != "1":      # the installer prints its own
+            script = f"{shlex.quote(sys.executable)} {shlex.quote(os.path.abspath(__file__))}"   # the Python that ran it
+            say(f"\nNext:\n  Dry run:      {script} -c {shlex.quote(config_path)} --env-file "
+                  f"{shlex.quote(env_path)}\n  Check:        the same with --check\n"
+                  "  Apply:        the same with --apply\n"
+                  "  Scheduled:    install.sh (README, Install)" + ("" if applies else "; then SYNC_ARGS=--apply in sync.env"))
+        return 0
+    except OSError as err:
+        say(f"error: {err}; the files are written", file=sys.stderr)
         return 1
-    except tomllib.TOMLDecodeError as err:
-        print(f"error: cannot read config {config_path}: {err}", file=sys.stderr)
-        return 1
-    except KeyboardInterrupt:
-        print("\nStopped; the files are written.")
-        return 130
-    except Exception as err:  # noqa: BLE001 - last resort, as the runs': the files are written
-        print(f"error: unexpected {type(err).__name__}: {printable(err)}", file=sys.stderr)
-        return 1
-    if os.environ.get("UNIFISYNC_INSTALLER") != "1":      # the installer prints its own
-        script = f"{shlex.quote(sys.executable)} {shlex.quote(os.path.abspath(__file__))}"   # the Python that ran it
-        print(f"\nNext:\n  Dry run:      {script} -c {shlex.quote(config_path)} --env-file "
-              f"{shlex.quote(env_path)}\n  Check:        the same with --check\n"
-              "  Apply:        the same with --apply\n"
-              "  Scheduled:    install.sh (README, Install)" + ("" if applies else "; then SYNC_ARGS=--apply in sync.env"))
-    return 0
 
 
 # --------------------------------------------------------------------------- main
@@ -2559,7 +2609,7 @@ def check_config(cfg: dict) -> None:
             raise ConfigError(f"config: {section}.{key} must be text")
     for section in ("opnsense", "unifi"):               # every error quotes the URL: the password with it
         url = cfg[section]["url"]
-        if "@" in re.split(r"[/?#]", url.partition("://")[2] or url, maxsplit=1)[0]:
+        if "@" in url:                                  # anywhere: a password may hold / ? #
             raise ConfigError(f"config: {section}.url must not hold a user or password (…@)")
     guard = setting(cfg.get("vlans", {}), "vlans", "dhcp_guard")
     if not isinstance(guard, str) and not (isinstance(guard, list) and all(isinstance(g, str) for g in guard)):
@@ -2690,14 +2740,14 @@ def run(cfg: dict, jobs: list[str], *, do_apply: bool, force: bool,
     ok_text = ok_text if ok_text is not None else []
 
     def stop(msg: str) -> int:
-        print(msg)
+        say(msg)
         stops.append(msg)
         return 2
 
     check_jobs(jobs)
     off = [j for j in jobs if not job_enabled(cfg, j)]
     if off and explicit_jobs:
-        print(f"note: switched off in the config, skipped: {', '.join(off)}")
+        say(f"note: switched off in the config, skipped: {', '.join(off)}")
     jobs = [j for j in jobs if j not in off]
     if not jobs:
         raise ConfigError("no jobs switched on")
@@ -2756,13 +2806,13 @@ def run(cfg: dict, jobs: list[str], *, do_apply: bool, force: bool,
         total.add(plan_aliases(clients, aliases, cfg.get("aliases", {})))
 
     for n in total.notes:
-        print(f"note: {printable(n)}")
+        say(f"note: {printable(n)}")
     if not total.actions:
-        print("Everything is in sync.")
+        say("Everything is in sync.")
         return 0
-    print(f"{len(total.actions)} change(s):")
+    say(f"{len(total.actions)} change(s):")
     for a in total.actions:
-        print(f"  - {printable(a.summary)}")
+        say(f"  - {printable(a.summary)}")
 
     # Emptying a managed alias, or taking more than half its devices, counts as a delete: its rules
     # then miss those devices.
@@ -2796,14 +2846,14 @@ def run(cfg: dict, jobs: list[str], *, do_apply: bool, force: bool,
                         "re-run with --force if that is intended.")
         over.append(f"plan makes {len(total.actions)} changes (limit {max_changes})")
     for line in over:
-        print(f"warning: --force: {line}", file=sys.stderr)
+        say(f"warning: --force: {line}", file=sys.stderr)
     forced = " (forced)" if over else ""
     if not do_apply:
-        print("Dry run. Re-run with --apply to make these changes.")
+        say("Dry run. Re-run with --apply to make these changes.")
         ok_text.append(f"ok: dry run, {len(total.actions)} change(s) not made{forced}")
         return 0
     apply(total, opn, classic, nets_api, direction)
-    print("Done.")
+    say("Done.")
     ok_text.append(f"ok{forced}")
     return 0
 
@@ -2837,7 +2887,7 @@ def arg_parser() -> ArgParser:
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--apply", action="store_true", help="make the changes (default: dry run)")
     mode.add_argument("--check", action="store_true",
-                      help="check the sign-ins and privileges; changes nothing, sends no alerts")
+                      help="check the sign-ins, privileges and alert variables; changes nothing, sends no alerts")
     mode.add_argument("--setup", action="store_true",
                       help="guided setup: writes the config and the env file, then checks and dry-runs")
     ap.add_argument("--force", action="store_true", help="go past the safety stops (many deletes or changes, every alias emptied)")
@@ -2922,33 +2972,36 @@ def main(argv: list[str] | None = None) -> int:
         try:
             rc = setup(args.config, env_file)
             return rc
+        except OSError as err:                      # its output can't be written (a full disk): no traceback
+            say(f"error: {err}", file=sys.stderr)
+            return rc
         finally:
             sign_out(rc == 130 or ctrl_c_unwinding())           # 130: setup stopped (Ctrl-C, end of input)
     if args.env_file:
         try:
             load_env_file(args.env_file)
         except OSError as err:
-            print(f"error: cannot read env file {args.env_file}: {err}", file=sys.stderr)
+            say(f"error: cannot read env file {args.env_file}: {err}", file=sys.stderr)
             return 1
         except ConfigError as err:
-            print(f"error: {err}", file=sys.stderr)
+            say(f"error: {err}", file=sys.stderr)
             return 1
     try:
         cfg = load_config(args.config)
     except UnicodeDecodeError:
-        print(f"error: cannot read config {args.config}: not UTF-8", file=sys.stderr)
+        say(f"error: cannot read config {args.config}: not UTF-8", file=sys.stderr)
         return 1
     except FileNotFoundError:
-        print(f"error: no config file at {os.path.abspath(args.config)}: run --setup", file=sys.stderr)
+        say(f"error: no config file at {os.path.abspath(args.config)}: run --setup", file=sys.stderr)
         return 1
     except (OSError, ValueError, RecursionError, tomllib.TOMLDecodeError) as err:   # int's digit limit; nesting
-        print(f"error: cannot read config {args.config}: {err}", file=sys.stderr)
+        say(f"error: cannot read config {args.config}: {err}", file=sys.stderr)
         return 1
     if args.run_as:                                 # config and env file read; before the first request
         try:
             run_as(args.run_as)
         except ConfigError as err:
-            print(f"error: {err}", file=sys.stderr)
+            say(f"error: {err}", file=sys.stderr)
             return 1                                # no alert: sending it would be a request as root
     try:
         check_config(cfg)
@@ -2961,10 +3014,10 @@ def main(argv: list[str] | None = None) -> int:
         try:
             return check(cfg, jobs, explicit_jobs=args.only != DEFAULT_JOBS)
         except (ApiError, ConfigError, OSError) as err:       # OSError: e.g. a missing CA file
-            print(f"error: {err}", file=sys.stderr)
+            say(f"error: {err}", file=sys.stderr)
             return 1
         except Exception as err:  # noqa: BLE001 - last resort, as runs (no alert)
-            print(f"error: unexpected {type(err).__name__}: {printable(err)}", file=sys.stderr)
+            say(f"error: unexpected {type(err).__name__}: {printable(err)}", file=sys.stderr)
             return 1
         finally:
             sign_out(ctrl_c_unwinding())
@@ -3025,4 +3078,10 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        status: Any = main()
+    except SystemExit as stop:                      # argparse: --help, --version, a wrong option
+        status = stop.code
+    for stream in (sys.stdout, sys.stderr):         # a line left for a reader that's gone: the status stays
+        to_devnull_if_gone(stream)                  # main's, not 120 (stderr: argparse's usage, run.sh's 2>&1)
+    sys.exit(status)
