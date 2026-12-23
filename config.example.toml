@@ -24,10 +24,15 @@ verify_tls = false
 
 [vlans]                              # OPNsense -> UniFi Third-party Gateway networks
 enabled = true
-parents = ["igb1"]                   # OPNsense LAN card(s) carrying the VLANs. Keeps WAN VLANs out.
+parents = ["igb1"]                   # OPNsense card(s) carrying the VLANs. Keeps a provider's VLANs out.
 exclude_tags = []                    # e.g. [99] for a VLAN UniFi should never see
 rename = true                        # keep UniFi network names equal to the OPNsense VLAN description
 dhcp_guard = ""                      # e.g. "192.168.{vlan}.1": only OPNsense may hand out addresses (official API only)
+default_name = "off"                 # UniFi's default network (no VLAN) named unlike OPNsense's interface:
+                                     # "off" = do nothing, "warn" = a note, "rename" = change it in UniFi
+default_card = ""                    # the OPNsense card it goes with; "" = the only one in parents
+delete_unused = false                # true: delete a UniFi network OPNsense no longer has when nothing uses it;
+                                     # also an unused one made by hand in UniFi (official API only)
 
 [names]                              # device names
 enabled = true
@@ -37,6 +42,7 @@ name_from = "host"                   # "host" (the Hosts entry's host name) or "
 create_missing = true                # add devices UniFi hasn't seen yet, so they show up already named
 clear_names = false                  # true: a name this script gave goes once its Hosts entry is gone (README, Day to day)
 list_unreserved = false              # true: each run lists the UniFi clients that have no Hosts entry
+networks = []                        # networks that are not /24, e.g. ["172.16.0.0/16"] (README, Day to day)
 # In a Hosts entry's description: #nounifi keeps it out of UniFi; #name=Meeting room TV gives that name
 # (up to the next # or the end).
 # Settings used only by direction = "unifi_to_opnsense":
@@ -50,7 +56,15 @@ enabled = false
 prefix = "unifi_"                    # #printer -> alias unifi_printer
 ignore_tag = "#dns"                  # one more tag that is a switch, not a group (#nodns always is)
 
+[joins]                              # an ntfy message when UniFi sees a device without a Hosts entry (optional)
+enabled = false                      # needs alerts.ntfy_url
+exclude_networks = []                # UniFi networks whose devices it leaves out, e.g. ["Visitors"]
+
+[wifi]                               # a note when a Wi-Fi name is on another UniFi network (optional, official API only)
+enabled = false
+networks = {}                        # what you expect, e.g. { "Office Wi-Fi" = "Office", "Two bands" = ["Office", "Sensors"] }
+
 [alerts]                             # optional
-# ntfy_url = "env:NTFY_URL"           # full topic address, e.g. https://ntfy.sh/<topic>
+# ntfy_url = "env:NTFY_URL"           # failed runs and the joins job; full topic address, e.g. https://ntfy.sh/<topic>
 # ntfy_token = "env:NTFY_TOKEN"       # only for a protected topic
 # healthchecks_url = "env:HC_URL"     # healthchecks.io ping address; "/fail" is added when a run fails
