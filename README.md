@@ -2,8 +2,8 @@
 
 One Python file, no extra packages (Python 3.11+), that keeps OPNsense and a UniFi Network
 server (UniFi OS Server, a console, or a self-hosted Network Application) in step. Homelab
-prototype: tested against fake servers, and its plan checked on the lists of a real OPNsense and
-UniFi server. Signing in to them and writing changes are not tested yet.
+prototype: tested against fake servers, its `--check` and dry run also on a real OPNsense and UniFi
+server. Writing changes is not tested there yet.
 
 | Job | Direction | What happens |
 |---|---|---|
@@ -45,7 +45,7 @@ Without an API key everything goes through the classic API with a username + pas
   plus **Firewall: Alias: Edit** if the aliases job is on), then **API keys → +**.
 - A UniFi API key: UniFi Network → Settings → Control Plane → **Integrations** → Create API Key,
   made by an admin who may change settings (a key has its admin's rights at most).
-  With a key, the `vlans` job needs UniFi Network 10.0 or later.
+  With a key, the `vlans` and `wifi` jobs need UniFi Network 10.0 or later.
   Only if the key is refused on the classic API (client names and notes, `default_name = "rename"`,
   `delete_unused`): a local-only admin (Site Admin, no two-step login; a UniFi Fabric member takes API
   keys only).
@@ -78,6 +78,8 @@ Exit codes: `0` done (or dry run), `1` error (cannot connect, refused, bad confi
 switched on; `--check`: a FAIL line), `2` stopped by a safety check (too many changes or deletes,
 every alias emptied, empty source), `64` wrong option, `130` `--setup` stopped (Ctrl-C or end of input), `143`
 stopped by SIGTERM (time limit or stop). Use `--force` only after reading the list of changes.
+When the `joins` or `wifi` job can't do its check, the other jobs' changes are made first, then the run ends with
+`1`; a list its sign-in may not read is only a note.
 
 ### First real run
 
@@ -133,13 +135,17 @@ output has them all.
 
 - `exclude_networks = ["Visitors"]` leaves out the devices on these UniFi networks. A device whose
   network UniFi doesn't tell yet then waits. When UniFi has no network with one of these names (you renamed
-  it), a note says so and no message is sent until you change the name here.
+  it), a note says so and no message is sent until you change the name here. A run that is about to rename one
+  says it too.
 - A client you added in UniFi that has never connected is told of when it does.
 - It remembers a device by a code in its UniFi note, like `unifi-seen:5bed85bd`: leave it there. It
   goes once the device has a Hosts entry. A connected device UniFi keeps no record of (a static address)
   is added to its client list, without a name, for the code.
-- The code is written after the message: when ntfy fails, the next run tries again. A dry run prints
-  the message and sends nothing.
+- The code is written after the message: when ntfy doesn't answer, the next run tries again; when it refuses
+  the message (a wrong token), the run fails. A dry run prints the message and sends nothing.
+- With about 1,000 devices in the first message, writing the codes can take longer than a run may (5 minutes):
+  the next runs tell of the rest again.
+- With two OPNsense on one UniFi site, each leaves out the other's networks here.
 - Without `ntfy_url`, or with an empty Hosts list, it does nothing and says so.
 - Phones and laptops can change their private Wi-Fi address: each new one is a new device.
 - Whoever knows the ntfy topic can read these names and addresses: pick one that is hard to guess, or set
@@ -266,8 +272,11 @@ says what still uses it: Wi-Fi names, UniFi devices, and clients last seen on it
   the old one still has the name. The next run after the old one is gone renames it; with `rename = false`,
   rename it in UniFi.
 - Never deleted: the default network, one that isn't a Third-party Gateway network, one left out by `parents`
-  or `exclude_tags`, one where a list can't be read, and any when OPNsense shows no VLAN on your cards.
+  or `exclude_tags`, one named in `exclude_networks` of `[joins]`, one where a list can't be read, and any when
+  OPNsense shows no VLAN on your cards or a device has just connected and UniFi doesn't tell its network yet.
   Deletions count toward `max_deletes`.
+- With two OPNsense on one UniFi site, put the other's VLAN numbers in `exclude_tags`, and set `default_name` in
+  one only.
 
 **Wi-Fi names.** `[wifi]` holds the network you expect each Wi-Fi name on, and each run adds a note when one is
 on another, missing or turned off. The setup can save the current state. A name used by several Wi-Fi

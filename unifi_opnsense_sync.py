@@ -74,7 +74,7 @@ import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from typing import Any, NoReturn
 
@@ -382,6 +382,16 @@ def no_sign_in(err: ApiError) -> bool:
     return isinstance(err, (Unreachable, LoginError)) or (err.status == 401 and not isinstance(err, KeyRefused))
 
 
+def may_not_read(err: ApiError) -> bool:
+    """A list the sign-in has no right to."""
+    return isinstance(err, KeyRefused) or err.status == 403
+
+
+# The statuses of a change UniFi refuses for what it is (a use it knows, a name taken, a thing gone), as each
+# run's would be: a warning, and the rest goes on. Others (no right, a server in trouble) stop the run.
+NOT_TAKEN = (400, 404, 409, 422)
+
+
 class Refused(ApiError):
     """OPNsense answered a write with result "failed": nothing was saved."""
 
@@ -398,15 +408,20 @@ class Redirected(ApiError):
         self.location = location
 
 
-def checked_rows(rows: Any, where: str, text: tuple[str, ...] = (), need: tuple[str, ...] = ()) -> list[dict[str, Any]]:
+NOT_SHOWN = "(not shown: it can hold passwords)"
+
+
+def checked_rows(rows: Any, where: str, text: tuple[str, ...] = (), need: tuple[str, ...] = (),
+                 quote: bool = True) -> list[dict[str, Any]]:
     """An answer's rows as the planners read them: dicts, the fields in text text or null or missing,
-    those in need text. Anything else: the "unexpected answer" ApiError (where: e.g. "UniFi GET rest/user")."""
+    those in need text. Anything else: the "unexpected answer" ApiError (where: e.g. "UniFi GET rest/user"),
+    which quotes the row unless quote is False."""
     if not isinstance(rows, list):
-        raise ApiError(f"{where}: unexpected answer {server_text(rows)}")
+        raise ApiError(f"{where}: unexpected answer {server_text(rows) if quote else NOT_SHOWN}")
     for row in rows:
         if (not isinstance(row, dict) or any(not isinstance(row.get(k), str) for k in need)
                 or any(not isinstance(row.get(k), (str, type(None))) for k in text)):
-            raise ApiError(f"{where}: unexpected answer {server_text(row)}")
+            raise ApiError(f"{where}: unexpected answer {server_text(row) if quote else NOT_SHOWN}")
     return rows
 
 
@@ -776,6 +791,17 @@ class UniFiClassic:
         except ApiError:
             pass
 
+    @staticmethod
+    def _quoted(path: str, status: int, data: Any) -> str:
+        """An answer as an error quotes it. The networks' rows hold WAN and VPN passwords: of their answers
+        only what says why (meta, error) or an error's text."""
+        if path.startswith("rest/networkconf"):
+            if isinstance(data, dict):
+                data = {k: data[k] for k in ("meta", "error", "code", "message") if k in data} or NOT_SHOWN
+            elif status < 400 or not isinstance(data, str):
+                data = NOT_SHOWN
+        return server_text(data)
+
     def _call(self, method: str, path: str, body: Any = None, timeout: float | None = None) -> list[dict[str, Any]]:
         if not self.api_key and not self.logged_in:
             self.login()
@@ -792,13 +818,14 @@ class UniFiClassic:
             self.http.headers["X-CSRF-Token"] = new_token
         meta = data.get("meta") if isinstance(data, dict) else None
         if status < 400 and isinstance(data, dict) and not isinstance(meta, dict):
-            raise ApiError(f"UniFi {method} {path}: unexpected answer {server_text(data)}")
+            raise ApiError(f"UniFi {method} {path}: unexpected answer {self._quoted(path, status, data)}")
         if status >= 400 or not isinstance(meta, dict) or meta.get("rc") != "ok":
+            said = f"UniFi {method} {path}: HTTP {status}: {self._quoted(path, status, data)}"
             if status in (401, 403) and self.api_key:
-                raise KeyRefused(f"UniFi {method} {path}: HTTP {status}: {server_text(data)} (the API key was refused here; "
+                raise KeyRefused(f"{said} (the API key was refused here; "
                                  "add a local admin username/password to the config; a UniFi Fabric member takes API keys "
                                  "only)", status)
-            raise ApiError(f"UniFi {method} {path}: HTTP {status}: {server_text(data)}", status)
+            raise ApiError(said, status)
         rows, count = data.get("data", []), meta.get("count")
         # meta.count above the rows sent: the server cut the list.
         if isinstance(rows, list) and isinstance(count, int) and not isinstance(count, bool) and len(rows) < count:
@@ -822,12 +849,14 @@ class UniFiClassic:
     # Networks (Settings > Networks)
     def networks(self) -> list[dict[str, Any]]:
         nets = [normalize_classic_network(n)
-                for n in checked_rows(self._call("GET", "rest/networkconf"), "UniFi GET rest/networkconf", ("name",))]
+                for n in checked_rows(self._call("GET", "rest/networkconf"), "UniFi GET rest/networkconf", ("name",),
+                                      quote=False)]
         for net in nets:
             # As OPNsense.vlans: a VLAN read as none would have the plan make a second network for it.
             n = net["raw"]
             if net["vlan"] is None and (net["third_party"] or n.get("vlan_enabled") and n.get("vlan") not in (None, "")):
-                raise ApiError(f"UniFi GET rest/networkconf: unexpected answer {server_text(n)}")
+                raise ApiError(f"UniFi GET rest/networkconf: unexpected answer: network '{net['name']}' with VLAN "
+                               f"{server_text(n.get('vlan'))}")
         return nets
 
     def create_network(self, name: str, vlan: int, dhcp_guard: list[str] | None) -> None:
@@ -1018,6 +1047,10 @@ class UniFiOfficial:
                  if isinstance(info, dict) else None)
         self._version = tuple(int(n) for n in found.group().split(".")) if found else ()
 
+    def below_10(self) -> str:
+        """The version when it has no networks or Wi-Fi names to read (before 10.0), else ""."""
+        return ".".join(map(str, self.version())) if () < self.version() < (10,) else ""
+
     def vlan_max(self) -> int:
         # vlanId: 2-4000 in the OpenAPI files of 10.0.x, up to 4009 from 10.1.84 (1 is the default network's).
         return 4009 if self.version() >= (10, 1, 84) else 4000
@@ -1175,14 +1208,17 @@ def address_key(text: str) -> tuple:
 
 
 def net_ids(net: dict[str, Any]) -> set[str]:
-    """A normalized network's ids: the classic API gives its own and the official API's (external_id)."""
-    return {str(i) for i in (net.get("id"), net["raw"].get("external_id")) if i}
+    """A normalized network's ids: the classic API gives its own, the official API's (external_id) and, once a
+    server has moved to new ids, the old one (legacy_id), which a client's record can still hold."""
+    return {str(i) for i in (net.get("id"), net["raw"].get("external_id"), net["raw"].get("legacy_id")) if i}
 
 
 def default_network(nets: list[dict]) -> dict | None:
     """UniFi's default network, the one without a VLAN: marked so by the official API and by the classic one
-    (whatever its name), else the only routed network without a VLAN. None: not one."""
+    (whatever its name), else the only one with vlanId 1 (the official API of 10.0 marks none), else the only
+    routed network without a VLAN. None: not one."""
     for its in (lambda n: n.get("default") is True, lambda n: n.get("attr_hidden_id") == "LAN",
+                lambda n: n.get("vlanId") == 1,
                 lambda n: n.get("purpose") == "corporate" and not n.get("vlan_enabled")):
         found = [n for n in nets if its(n["raw"])]
         if len(found) == 1:
@@ -1216,6 +1252,8 @@ def plan_default_name(plan: Plan, cfg: dict, nets: list[dict], cards: Callable[[
     try:
         name = card_label(card, cards().get(card, ""))
     except ApiError as err:
+        if mode == "rename" and no_sign_in(err):
+            raise
         plan.notes.append(f"{what}: name not checked: {err}")
         return
     net = default_network(nets)
@@ -1232,6 +1270,8 @@ def plan_default_name(plan: Plan, cfg: dict, nets: list[dict], cards: Callable[[
     try:
         rows = classic_nets()
     except ApiError as err:
+        if no_sign_in(err):                 # each run would leave the name as it is and end as if all were well
+            raise
         plan.notes.append(f"{differs}; not renamed: {err}")
         return
     own = next((n for n in rows if net_ids(n) & net_ids(net)), None)
@@ -1256,6 +1296,11 @@ def renamed(plan: Plan) -> dict[str, str]:
     return names
 
 
+def name_to_be(net: dict, new_names: dict[str, str]) -> str:
+    """A network's name once the plan's renames (renamed) are made."""
+    return next((new_names[i] for i in net_ids(net) if i in new_names), net["name"])
+
+
 def names_of(net: dict, new_names: dict[str, str]) -> set[str]:
     """The names a setting may call a network by: its own and the one this plan gives it, compared loosely."""
     return {n.strip().casefold() for n in (net["name"], *(new_names[i] for i in net_ids(net) if i in new_names))}
@@ -1278,11 +1323,12 @@ def client_label(c: dict) -> str:
 class NetworkUse:
     """What still uses a UniFi network that OPNsense has no VLAN for. No one list tells it all: UniFi's
     references leave out a VLAN that only a trunk port carries, so the clients are asked too. Each list is
-    read once, when first needed; one that can't be read makes that part "not known"."""
+    read once, when first needed; one that can't be read makes that part "not known". needed: an option that
+    can't work without the classic API is on (vlans.delete_unused, a rename); its sign-in refused is then an error."""
 
     def __init__(self, official: UniFiOfficial | None, classic_nets: Callable[[], list[dict]],
-                 clients: Callable[[], tuple[list[dict], list[dict]]]):
-        self.official, self.classic_nets, self.clients = official, classic_nets, clients
+                 clients: Callable[[], tuple[list[dict], list[dict]]], needed: bool = False):
+        self.official, self.classic_nets, self.clients, self.needed = official, classic_nets, clients, needed
         self.kept: dict[str, Any] = {}
 
     def _once(self, key: str, read: Callable[[], Any]) -> Any:
@@ -1304,8 +1350,12 @@ class NetworkUse:
             unknown.append("Wi-Fi names and devices (they need unifi.api_key)")
         else:
             try:
+                if silent := self.kept.get("references"):       # no answer for an earlier network: 45 s each
+                    raise silent
                 refs = self.official.references(net["id"])
             except ApiError as err:
+                if isinstance(err, Unreachable):
+                    self.kept["references"] = err
                 unknown.append(f"what UniFi says uses it ({err})")
             self._wifi(net, refs, uses, unknown)
         listed = self._clients(net, uses, unknown)
@@ -1343,6 +1393,8 @@ class NetworkUse:
             own = next((n for n in self._once("nets", self.classic_nets) if net_ids(n) & net_ids(net)), None)
             stored, others = self._once("clients", self.clients)
         except ApiError as err:
+            if self.needed and no_sign_in(err):
+                raise
             unknown.append(f"clients ({err})")
             return False
         if own is None or not stored:           # a UniFi in use knows some: else a wrong site or a bad answer
@@ -1356,6 +1408,13 @@ class NetworkUse:
             # The name counts whatever the id: a network deleted and made again leaves the first one's in the record.
             return any(isinstance(i, str) and i in ids for i in its) or names_of(net, {}) == {
                 (c.get("last_connection_network_name") or "").strip().casefold()}
+        if self.official:                       # else nothing is deleted, and more isn't known
+            unplaced = {norm_mac(c.get("mac")) for c in stored + others if c.get("network_told") is False}
+            if unplaced:
+                with contextlib.suppress(ApiError):             # not read: they count
+                    unplaced -= {norm_mac(d.get("macAddress")) for d in self._once("devices", self.official.devices)}
+            if unplaced:
+                unknown.append(f"the network of {count_of(len(unplaced), 'connected client')}")
         there = sorted(client_label(c) for c in stored + others if on(c))
         if there:
             uses.append(f"{count_of(len(there), 'client')} last seen on it or set to it ({some(there)})")
@@ -1364,10 +1423,12 @@ class NetworkUse:
 
 def plan_vlans(opn_vlans: list[dict], unifi_nets: list[dict], cfg: dict,
                supports_guard: bool = True, vlan_max: int = 4000,
-               use: Callable[[dict], tuple[list[str], list[str]]] | None = None) -> Plan:
+               use: Callable[[dict], tuple[list[str], list[str]]] | None = None,
+               left_out_names: Collection[str] = ()) -> Plan:
     """unifi_nets are normalized networks (normalize_*_network); vlan_max: the official API's
     highest VLAN (UniFiOfficial.vlan_max), 4000 for the classic API (its own limit is not known).
-    use: NetworkUse.of, for the networks OPNsense no longer has."""
+    use: NetworkUse.of, for the networks OPNsense no longer has. left_out_names: joins.exclude_networks
+    (excluded_names): with one of those deleted, no message would be sent any more."""
     plan = Plan()
     parents = set(setting(cfg, "vlans", "parents"))
     exclude = {int(t) for t in setting(cfg, "vlans", "exclude_tags")}
@@ -1493,12 +1554,50 @@ def plan_vlans(opn_vlans: list[dict], unifi_nets: list[dict], cfg: dict,
                 stays = "Not deleted: OPNsense shows no VLAN to sync at all"
             elif isinstance(made := net["raw"].get("metadata"), dict) and made.get("origin") not in (None, "USER_DEFINED"):
                 stays = "Not deleted: UniFi made it itself"
+            elif names_of(net, {}) & set(left_out_names):
+                stays = "Not deleted: joins.exclude_networks names it"
             else:
                 plan.actions.append(Action("vlans", "delete", f"UniFi: delete network '{net.get('name')}' (VLAN {tag}): "
                                            "OPNsense has no such VLAN and UniFi shows no use of it", ref=net.get("id")))
                 continue
         plan.notes.append(f"{said} {stays}.")
     return plan
+
+
+def plan_networks(opn: OPNsense, official: UniFiOfficial | None, nets: list[dict], cfg: dict,
+                  classic_nets: Callable[[], list[dict]],
+                  use: Callable[[dict], tuple[list[str], list[str]]] | None = None,
+                  left_out_names: Collection[str] = ()) -> Plan:
+    """The vlans job's plan. --check and --setup make it too, for the names the networks will have."""
+    plan = plan_vlans(opn.vlans(), nets, cfg, supports_guard=official is not None,
+                      vlan_max=official.vlan_max() if official else 4000, use=use, left_out_names=left_out_names)
+    plan_default_name(plan, cfg, nets, opn.vlan_cards, classic_nets)
+    return plan
+
+
+def excluded_names(joins_cfg: dict) -> dict[str, str]:
+    """joins.exclude_networks: each name as compared -> as written."""
+    return {n.strip().casefold(): n for n in setting(joins_cfg, "joins", "exclude_networks")}
+
+
+def excluded_gone(exclude: dict[str, str], nets: list[dict], plan: Plan) -> str:
+    """The note for names in joins.exclude_networks that no UniFi network has, nor gets from the plan; "" = none.
+    Such a network was renamed or deleted: its devices can't be told from the others."""
+    new_names = renamed(plan)
+    known = {name for n in nets for name in names_of(n, new_names)} | {
+        a.payload["name"].strip().casefold() for a in plan.actions if a.job == "vlans" and a.op == "create"}
+    gone = [f"'{n}'" for key, n in exclude.items() if key not in known]
+    return gone and (f"joins: UniFi has no network {' or '.join(gone)} (joins.exclude_networks): no message until "
+                     f"{'that name is' if len(gone) == 1 else 'those names are'} changed") or ""
+
+
+def excluded_renamed(exclude: dict[str, str], nets: list[dict], plan: Plan) -> list[str]:
+    """A note for each network of joins.exclude_networks the plan renames: the setting has its old name only."""
+    new_names = renamed(plan)
+    return [f"joins.exclude_networks: '{exclude[old]}' becomes '{new}': change it there too, or no more messages are sent"
+            for n in nets
+            if (old := n["name"].strip().casefold()) in exclude
+            and (new := name_to_be(n, new_names)).strip().casefold() not in exclude]
 
 
 def plan_wifi(broadcasts: list[dict], nets: list[dict], cfg: dict, new_names: dict[str, str]) -> Plan:
@@ -1555,6 +1654,7 @@ def seen_now(clients: list[dict], connected: list[dict]) -> tuple[list[dict], li
             now_on = ("network_id", "network") if c.get("network_id") or c.get("network") else (
                 "last_connection_network_id", "last_connection_network_name")
             live[mac] = {**c, "last_ip": c.get("ip") or c.get("last_ip") or "",
+                         "network_told": now_on[0] == "network_id",        # not yet for one that has just connected
                          "last_connection_network_id": c.get(now_on[0]), "last_connection_network_name": c.get(now_on[1]) or ""}
     rows = []
     for c in clients:
@@ -1567,13 +1667,15 @@ def seen_now(clients: list[dict], connected: list[dict]) -> tuple[list[dict], li
             elif not now_id and now_name == network:
                 now_id = net_id
             old_ip = now["last_ip"] or c.get("last_ip")
-            if not ip and (now_name or "") == (network or ""):          # not known now, and it hasn't moved
+            # Not known now, and it hasn't moved (by the id too: the network can have been renamed).
+            if not ip and ((now_name or "") == (network or "") or (now_id and now_id == net_id)):
                 ip = old_ip
             # old_ip: only when it has moved and its new address isn't known yet.
             c = {**c, "last_ip": ip, "old_ip": "" if ip else old_ip,
                  "last_connection_network_name": now_name, "last_connection_network_id": now_id,
                  "last_seen": now.get("last_seen") or c.get("last_seen"),
-                 "hostname": c.get("hostname") or now.get("hostname"), "connected_now": True}
+                 "hostname": c.get("hostname") or now.get("hostname"), "connected_now": True,
+                 "network_told": now["network_told"]}
         rows.append(c)
     stored = {norm_mac(c.get("mac")) for c in clients}
     return rows, [c for mac, c in live.items() if mac not in stored]
@@ -1824,15 +1926,11 @@ def plan_joins(hosts: list[dict], clients: list[dict], not_stored: list[dict], n
         return plan
     reserved = reserved_macs([*hosts, *(a.payload for a in earlier.actions if a.job == "names" and a.op != "delete")])
     new_names = renamed(earlier)
-    exclude = {n.strip().casefold(): n for n in setting(cfg, "joins", "exclude_networks")}
+    exclude = excluded_names(cfg)
     by_id = {i: n for n in nets for i in net_ids(n)}
-    known = {name for n in nets for name in names_of(n, new_names)} | {
-        a.payload["name"].strip().casefold() for a in earlier.actions if a.job == "vlans" and a.op == "create"}
-    # Renamed or deleted: its devices can't be told from the others.
-    gone = [f"'{n}'" for key, n in exclude.items() if key not in known]
+    gone = excluded_gone(exclude, nets, earlier)
     if gone:
-        plan.notes.append(f"joins: UniFi has no network {' or '.join(gone)} (joins.exclude_networks): no message until "
-                          f"{'that name is' if len(gone) == 1 else 'those names are'} changed")
+        plan.notes.append(gone)
     forgotten = {a.payload["mac"] for a in earlier.actions if a.op == "delete" and "mac" in a.payload}
     writes = {a.ref: a for a in earlier.actions if a.job == "names" and a.ref}
     fresh: list[tuple[tuple, str, str, dict]] = []      # (sort key, MAC, its line, how its code is kept)
@@ -1848,7 +1946,7 @@ def plan_joins(hosts: list[dict], clients: list[dict], not_stored: list[dict], n
         codes = SEEN_MARK_RE.findall(note)
         if mac in reserved:
             if codes and stored:
-                if write:                                   # one write of the note, with the names job's
+                if write and "note" in write.payload:       # one write of the note, with the names job's
                     write.payload["note"] = without_mark(note, SEEN_MARK_RE)
                 else:
                     uncoded.append((mac, f"{label} ({mac})" if (label := client_label(c)) != mac else mac))
@@ -1880,7 +1978,7 @@ def plan_joins(hosts: list[dict], clients: list[dict], not_stored: list[dict], n
         try:
             own = own_devices()
         except ApiError as err:
-            if no_sign_in(err):
+            if no_sign_in(err) or not may_not_read(err):
                 raise
             plan.notes.append(f"joins: UniFi's own devices not read, so no message: {err}")
             return plan
@@ -1893,7 +1991,7 @@ def plan_joins(hosts: list[dict], clients: list[dict], not_stored: list[dict], n
         try:
             group_id = default_usergroup(groups())
         except ApiError as err:
-            if no_sign_in(err):
+            if no_sign_in(err) or not may_not_read(err):
                 raise
             group_id, why = None, f"its client groups can't be read ({err})"
         for f in [f for f in fresh if not f[3]["stored"]]:
@@ -2217,7 +2315,10 @@ def message_text(lines: list[str], limit: int = 4000) -> str:
 def clients_by_mac(classic: UniFiClassic) -> dict[str, dict]:
     """UniFi's clients read now: the joins job writes its codes in the notes as they are, not as the run's start
     found them (its own names job, or someone in UniFi, can have changed one since)."""
-    rows = {norm_mac(c.get("mac")): c for c in classic.known_clients()}
+    rows: dict[str, dict] = {}
+    for c in classic.known_clients():
+        if c.get("_id"):                            # of two with one MAC address the first, as plan_joins
+            rows.setdefault(norm_mac(c.get("mac")), c)
     if not rows:                                    # as in run: a bad answer
         raise ApiError("UniFi returned no clients at all")
     return rows
@@ -2242,7 +2343,12 @@ def drop_codes(a: Action, classic: UniFiClassic) -> None:
     for c in (clients[mac] for mac in a.payload["macs"] if mac in clients):
         note = c.get("note") or ""
         if SEEN_MARK_RE.search(note):
-            classic.update_client(c["_id"], {"note": without_mark(note, SEEN_MARK_RE)})
+            try:
+                classic.update_client(c["_id"], {"note": without_mark(note, SEEN_MARK_RE)})
+            except ApiError as err:
+                if err.status not in NOT_TAKEN:
+                    raise
+                say(f"warning: UniFi didn't change the note of {norm_mac(c.get('mac'))}; left as is: {err}", file=sys.stderr)
 
 
 def send_join(a: Action, classic: UniFiClassic, official: UniFiOfficial | None, ntfy: tuple[str, str | None]) -> None:
@@ -2250,9 +2356,13 @@ def send_join(a: Action, classic: UniFiClassic, official: UniFiOfficial | None, 
     again. A code not written is an error at the end: that device would be told of again."""
     if not may_write_notes(classic, official):              # each run would send it again
         raise ApiError("joins: no message sent: the UniFi sign-in is read-only, so the devices told of can't be marked")
+    clients_by_mac(classic)                                 # nor one while UniFi doesn't answer: no code could be written
     url, token = ntfy
     headers = {"Title": a.payload["title"], "Tags": "new"}
-    if not post_ntfy(url, token, message_text([printable(line) for line in a.payload["lines"]]), headers):
+    taken = post_ntfy(url, token, message_text([printable(line) for line in a.payload["lines"]]), headers)
+    if taken is False:
+        raise ApiError("joins: ntfy refused the message (no code written): check alerts.ntfy_url and ntfy_token")
+    if not taken:
         say("  ntfy didn't take the message: no code written, the next run tries again")
         return
     marks = a.payload["marks"]
@@ -2298,7 +2408,7 @@ def apply(plan: Plan, opn: OPNsense, classic: UniFiClassic, nets_api: Any, direc
                     try:
                         nets_api.delete_network(_ref(a))
                     except ApiError as err:
-                        if err.status not in (400, 404, 409, 422):
+                        if err.status not in NOT_TAKEN:
                             raise
                         # UniFi knows a use of it, or it is gone: no reason to stop the rest, now or in every run.
                         say(f"warning: UniFi didn't delete it; left as is: {err}", file=sys.stderr)
@@ -2306,7 +2416,7 @@ def apply(plan: Plan, opn: OPNsense, classic: UniFiClassic, nets_api: Any, direc
                     try:
                         classic.rename_network(_ref(a), a.payload["name"])
                     except ApiError as err:
-                        if err.status not in (400, 404, 409, 422):
+                        if err.status not in NOT_TAKEN:
                             raise
                         # Refused, as each run would be: no reason to stop the rest either.
                         say(f"warning: UniFi didn't rename it; left as is: {err}", file=sys.stderr)
@@ -2446,7 +2556,7 @@ def send_alerts(cfg: dict, ok: bool, message: str) -> None:
                   {"Title": "unifi-opnsense-sync failed", "Tags": "warning", "Priority": "high"})
 
 
-def post_ntfy(url: str, token: str | None, text: str, headers: dict[str, str]) -> bool:
+def post_ntfy(url: str, token: str | None, text: str, headers: dict[str, str]) -> bool | None:
     return _post(_alert_path(url), text, {**headers, **({"Authorization": f"Bearer {token}"} if token else {})})
 
 
@@ -2493,6 +2603,12 @@ def alert_url_problem(url: str) -> str | None:
     return None
 
 
+def no_topic(url: str) -> bool:
+    """An ntfy server's address without a topic: it takes no plain message there. Said by --check and the setup;
+    runs try it (a proxy may add the topic)."""
+    return not alert_url_problem(url) and not urllib.parse.urlsplit(url).path.strip("/")
+
+
 def _alert_path(url: str, suffix: str = "") -> str:
     """The address an alert goes to: no trailing / (ntfy topics and healthchecks slugs have no ".../x/"
     route), SUFFIX added ("/fail"), any query ("?create=1") kept."""
@@ -2507,8 +2623,9 @@ def _host(url: str) -> str:
     return printable(urllib.parse.urlsplit(url).netloc) or "?"
 
 
-def _post(url: str, text: str, headers: dict[str, str]) -> bool:
-    """Whether the server took it; if not, a warning says why."""
+def _post(url: str, text: str, headers: dict[str, str]) -> bool | None:
+    """Whether the server took it; if not, a warning says why. False: refused, as the next one would be (a wrong
+    address or token, a redirect); None: no answer, or one that passes (429, 5xx)."""
     problem = alert_url_problem(url)
     if problem:                                     # never contacted, never quoted
         say(f"warning: alert not sent: its address {problem}", file=sys.stderr)
@@ -2516,21 +2633,25 @@ def _post(url: str, text: str, headers: dict[str, str]) -> bool:
     timeout = time_left(10, STOP_ALERTS)
     if timeout <= 0:
         say("warning: alert not sent: no time left after SIGTERM", file=sys.stderr)
-        return False
+        return None
     try:
         req = urllib.request.Request(url, data=text.encode(), method="POST", headers=headers)
         # Not followed: urllib would send the token to wherever the redirect points.
-        with urllib.request.build_opener(_NoRedirect()).open(req, timeout=timeout) as resp:
+        with (urllib.request.build_opener(_NoRedirect()).open(req, timeout=timeout) as resp,
+              contextlib.suppress(OSError, http.client.HTTPException)):     # its status came: taken, read or not
             resp.read()
         return True
     except urllib.error.HTTPError as err:
         err.close()
         say(f"warning: alert to {_host(url)} failed: {printable(err)}", file=sys.stderr)
+        if err.code < 500 and err.code not in (408, 429):
+            return False
     except (http.client.InvalidURL, ValueError):     # its text quotes the URL
         say(f"warning: alert to {_host(url)} failed: its address isn't valid", file=sys.stderr)
+        return False
     except (urllib.error.URLError, OSError, http.client.HTTPException) as err:
         say(f"warning: alert to {_host(url)} failed: {printable(err)}", file=sys.stderr)
-    return False
+    return None
 
 
 # --------------------------------------------------------------------------- env file
@@ -2627,10 +2748,10 @@ def check(cfg: dict, jobs: list[str], explicit_jobs: bool = False) -> int:
         return 1
     check_settings(cfg, jobs)                       # after, as in run
     if opn_jobs := [j for j in jobs if j in OPN_PROBES and not (j == "joins" and "names" in jobs)]:
-        check_opnsense(cfg, opn_jobs, rep)
+        opn = check_opnsense(cfg, opn_jobs, rep)
     else:
-        opnsense_client(cfg["opnsense"])            # each run makes it: a missing variable or CA file fails there too
-    check_unifi(cfg, jobs, rep)
+        opn = opnsense_client(cfg["opnsense"])      # each run makes it: a missing variable or CA file fails there too
+    check_unifi(cfg, jobs, rep, opn)
     alerts = cfg.get("alerts", {})                  # a table: check_config
     ntfy_on = False
     for key, name in (("healthchecks_url", "healthchecks"), ("ntfy_url", "ntfy"), ("ntfy_token", "ntfy")):
@@ -2645,6 +2766,9 @@ def check(cfg: dict, jobs: list[str], explicit_jobs: bool = False) -> int:
             ntfy_on = bool(value)
             if "joins" in jobs and not ntfy_on:
                 rep.fail("the joins job has no ntfy address to send to", "set alerts.ntfy_url")
+            if ntfy_on and no_topic(value):
+                rep.fail("ntfy alerts can't be sent: the address has no topic",
+                         "add it to alerts.ntfy_url: https://<server>/<topic>")
     for section, name in (("opnsense", "OPNsense"), ("unifi", "UniFi")):
         if setting(cfg[section], section, "verify_tls") is False:
             rep.note(f"{name}: certificate not checked (verify_tls = false)")
@@ -2688,29 +2812,31 @@ def unifi_version(official: UniFiOfficial) -> tuple[int, str | None]:
     return status, printable(server_text(info["applicationVersion"]))
 
 
-def check_opnsense(cfg: dict, jobs: list[str], rep: Report) -> None:
+def check_opnsense(cfg: dict, jobs: list[str], rep: Report) -> OPNsense | None:
+    """The client, once OPNsense has taken the key; None: a FAIL line says why not."""
     o = cfg["opnsense"]
     opn = opnsense_client(o)
     try:
         first = opn_answer(opn, "GET", OPN_PROBES[jobs[0]][0])
     except ApiError as err:
         rep.fail(f"OPNsense: {err}", connect_todo(err, "opnsense"))
-        return
+        return None
     if first[0] == 401:
         rep.fail("OPNsense: wrong key or secret", "check OPN_KEY and OPN_SECRET")
-        return
+        return None
     if first[0] not in (200, 403):
         rep.fail(f"OPNsense: {o['url']} answered HTTP {first[0]}", "check opnsense.url")
-        return
+        return None
     if first[0] == 200 and not (isinstance(first[1], dict) and isinstance(first[1].get("rows"), list)):
         not_opnsense(opn, "GET", OPN_PROBES[jobs[0]][0], rep)       # a 200 from another server
-        return
+        return None
     rep.ok(f"OPNsense: key accepted at {o['url']}")
     for job in jobs:
         try:
             check_opnsense_job(cfg, opn, job, first if job == jobs[0] else None, rep)
         except ApiError as err:                        # one job's failure; the others still get a line
             rep.fail(f"OPNsense: {err}", "try again")
+    return opn
 
 
 def check_opnsense_job(cfg: dict, opn: OPNsense, job: str, answer: tuple[int, Any] | None,
@@ -2764,10 +2890,29 @@ def check_default_card(cfg: dict, opn: OPNsense, rep: Report) -> None:
         rep.note(f"OPNsense: no interface name for {card}; UniFi's default network's name is not checked")
 
 
+def check_excluded(cfg: dict, jobs: list[str], opn: OPNsense | None, official: UniFiOfficial | None,
+                   nets: list[dict] | None, classic_nets: list[dict] | None, rep: Report) -> None:
+    """A name in joins.exclude_networks that no network has, nor gets from this config's vlans job. nets: that
+    job's networks; None (or no opn, classic_nets): not read, with a FAIL line of its own."""
+    exclude = excluded_names(cfg.get("joins", {}))
+    if not exclude or classic_nets is None:
+        return
+    coming = Plan()
+    if "vlans" in jobs:
+        if opn is None or nets is None:
+            return
+        try:
+            coming = plan_networks(opn, official, nets, cfg.get("vlans", {}), lambda: classic_nets)
+        except ApiError:                                # OPNsense's list: said above
+            return
+    if gone := excluded_gone(exclude, classic_nets, coming):
+        rep.note(gone)
+
+
 def check_unifi_reads(cfg: dict, jobs: list[str], has_key: bool, official: UniFiOfficial | None,
-                      classic: UniFiClassic | None, rep: Report) -> None:
-    """What the jobs and the vlans job's options read besides networks and stored clients. official,
-    classic: None without an API key, or when they failed above (with a FAIL line of their own)."""
+                      classic: UniFiClassic | None, rep: Report, opn: OPNsense | None) -> None:
+    """What the jobs and the vlans job's options read besides stored clients. official, classic, opn: None
+    without an API key, or when they failed above (with a FAIL line of their own)."""
     vlans, joins = cfg.get("vlans", {}), cfg.get("joins", {})
     delete = "vlans" in jobs and setting(vlans, "vlans", "delete_unused")
     rename = "vlans" in jobs and setting(vlans, "vlans", "default_name") == "rename"
@@ -2776,16 +2921,18 @@ def check_unifi_reads(cfg: dict, jobs: list[str], has_key: bool, official: UniFi
             if on:
                 rep.note(f"UniFi: {what} needs the official API (unifi.api_key): it does nothing here")
     reads: list[tuple[str, Callable[[], Any]]] = []
-    if official and "wifi" in jobs:
-        reads.append(("networks", official.networks))
+    nets_api = official or (None if has_key else classic)       # as the runs: with a key, never the classic list
+    if nets_api and ("vlans" in jobs or (official and "wifi" in jobs)):
+        reads.append(("networks", nets_api.networks))
     if official and ("wifi" in jobs or delete):
         reads.append(("Wi-Fi names", official.broadcasts))
     if official and delete:
         def use_of_one() -> None:
-            for net in official.networks()[:1]:
+            for net in (found.get("networks") or official.networks())[:1]:
                 official.references(net["id"])
         reads.append(("what uses a network", use_of_one))
-    if classic and (rename or delete or ("joins" in jobs and setting(joins, "joins", "exclude_networks"))):
+    if (classic and (rename or delete or ("joins" in jobs and setting(joins, "joins", "exclude_networks")))
+            and (classic is not nets_api or "vlans" not in jobs)):              # else read above
         reads.append(("networks (classic API)", classic.networks))
     names_cfg = cfg.get("names", {})
     names = "names" in jobs and setting(names_cfg, "names", "direction") == "opnsense_to_unifi"
@@ -2796,16 +2943,23 @@ def check_unifi_reads(cfg: dict, jobs: list[str], has_key: bool, official: UniFi
     if classic and ("joins" in jobs or (names and (setting(names_cfg, "names", "create_missing")
                                                    or setting(names_cfg, "names", "clear_names")))):
         reads.append(("client groups", classic.usergroups))
+    found: dict[str, Any] = {}
     for what, read in reads:
         try:
-            read()
+            found[what] = read()
         except ApiError as err:
             rep.fail(f"UniFi: can't read {what}: {err}", "check the rights of the key or admin")
         else:
-            rep.ok(f"UniFi: {what} readable")
+            if what == "networks" and "vlans" in jobs and not found[what]:      # each run would stop
+                rep.fail("UniFi: no networks at all", "check unifi.site")
+            else:
+                rep.ok(f"UniFi: {what} readable")
+    if "joins" in jobs:
+        nets = found.get("networks")
+        check_excluded(cfg, jobs, opn, official, nets, found.get("networks (classic API)", None if has_key else nets), rep)
 
 
-def check_unifi(cfg: dict, jobs: list[str], rep: Report) -> None:
+def check_unifi(cfg: dict, jobs: list[str], rep: Report, opn: OPNsense | None = None) -> None:
     u = cfg["unifi"]
     url, site, verify = u["url"], setting(u, "unifi", "site"), setting(u, "unifi", "verify_tls")
     classic_site = site                                # with a key, the site's short name (as the runs)
@@ -2825,6 +2979,7 @@ def check_unifi(cfg: dict, jobs: list[str], rep: Report) -> None:
         rep.fail(f"UniFi: {err}", connect_todo(err, "unifi"))
         return
     official, site_found = None, False
+    needs_10: list[str] = []                           # jobs this UniFi is too old for
     if api_key:
         official = UniFiOfficial(url, api_key, site=site, verify_tls=verify)
         try:
@@ -2842,8 +2997,10 @@ def check_unifi(cfg: dict, jobs: list[str], rep: Report) -> None:
                 return
             else:
                 rep.ok(f"UniFi: API key accepted (Network {version})")
-                if "vlans" in jobs and () < official.version() < (10,):     # as run: no networks below 10.0
-                    rep.fail(f"UniFi Network {version}: the vlans job needs 10.0 or later", "update UniFi Network")
+                if official.below_10():
+                    needs_10 = [j for j in ("vlans", "wifi") if j in jobs]
+                    for job in needs_10:
+                        rep.fail(f"UniFi Network {version}: the {job} job needs 10.0 or later", "update UniFi Network")
                 sites = official._paged("sites")
                 if find_site(sites, site) is None:
                     rep.fail(f"UniFi: no site '{site}' (found: {site_names(sites)})", "set unifi.site")
@@ -2858,7 +3015,8 @@ def check_unifi(cfg: dict, jobs: list[str], rep: Report) -> None:
         "vlans" in jobs and bool(api_key) and setting(vlans, "vlans", "delete_unused"))
     if not api_key or needs_clients or ("vlans" in jobs and setting(vlans, "vlans", "default_name") == "rename"):
         classic = check_unifi_classic(cfg, classic_site, api_key, username, password, rep, needs_clients)
-    check_unifi_reads(cfg, jobs, bool(api_key), official if site_found else None, classic, rep)
+    readable = [j for j in jobs if j not in needs_10]           # those have their FAIL line
+    check_unifi_reads(cfg, readable, bool(api_key), official if site_found else None, classic, rep, opn)
     check_unifi_writes(cfg, jobs, official if site_found else None, classic, classic_site, rep)
 
 
@@ -3072,8 +3230,8 @@ def with_scheme(url: str) -> str:
     return url if re.match(r"https?://", url, re.IGNORECASE) else "https://" + url
 
 
-def ask_alert_url(prompt: str) -> str:
-    """An alert address runs will take (https:// added when missing), or "" for none."""
+def ask_alert_url(prompt: str, topic: bool = False) -> str:
+    """An alert address runs will take (https:// added when missing), or "" for none. topic: ntfy's, which needs one."""
     while True:
         answer = ask(prompt, blank_ok=True, env=True)
         if not answer:
@@ -3085,6 +3243,8 @@ def ask_alert_url(prompt: str) -> str:
         if (not re.match(r"https?://", raw, re.IGNORECASE) and re.match(r"[A-Za-z][A-Za-z0-9+.-]*:(/|$)|.*://", raw)) \
                 or (not problem and urllib.parse.urlsplit(url).hostname in ("http", "https")):
             problem = "must start with https:// or http://"
+        if topic and not problem and no_topic(url):
+            problem = "has no topic (https://<server>/<topic>)"
         if not problem:
             return url
         say(f"That address {problem}. Use another.")
@@ -3314,8 +3474,10 @@ def setup_parents(opn: OPNsense) -> list[str]:
     # Without the VLAN devices the list ends with: one picked matches no VLAN.
     cards = [(k, text) for k, text in options.items() if k not in card_of and not VLAN_DEVICE_RE.fullmatch(k)]
     if not cards:
-        answer = ask("OPNsense card(s) carrying the VLANs, e.g. igb1")
-        return [p.strip() for p in answer.split(",") if p.strip()]
+        while True:                         # none at all would mean every card
+            answer = ask("OPNsense card(s) carrying the VLANs, e.g. igb1")
+            if typed := [p.strip() for p in answer.split(",") if p.strip()]:
+                return typed
     try:
         leased = {card_of.get(row["if"]) for row in opn.leases() if row.get("if")}
     except ApiError:                        # no Dnsmasq, or the API user may not read it
@@ -3384,13 +3546,12 @@ def setup_checks(opn: OPNsense, uni: dict[str, Any], on: dict[str, Any], ntfy: s
                 note = 'a note when the names differ ("warn"), and ' if a["default_name"] == "warn" else ""
                 say(f"No local admin: {note}no networks deleted.")
         chosen = {"parents": on["parents"], "default_name": a["default_name"], "default_card": a["default_card"]}
-        with contextlib.suppress(ApiError):
-            coming = plan_vlans(opn.vlans(), nets, chosen)
-            plan_default_name(coming, chosen, nets, opn.vlan_cards, lambda: nets)
+        with contextlib.suppress(ApiError):             # as a run plans them
+            coming = plan_networks(opn, official, nets, chosen, uni["classic"].networks if uni["classic"] else lambda: nets)
     new_names = renamed(coming)
 
     def named(net: dict) -> str:
-        return next((new_names[i] for i in net_ids(net) if i in new_names), net["name"])
+        return name_to_be(net, new_names)
 
     def shown(net: dict) -> str:
         return net["name"] + (f" (will be {named(net)})" if named(net) != net["name"] else "")
@@ -3398,7 +3559,8 @@ def setup_checks(opn: OPNsense, uni: dict[str, Any], on: dict[str, Any], ntfy: s
     local = [n for n in nets if n["raw"].get("purpose") in (None, "corporate", "guest", "vlan-only")]
     if not ntfy:
         say("No ntfy address: no messages about new devices.")
-    elif ask_yes("Send an ntfy message when a device without a Hosts entry joins?", False):
+    elif ask_yes("Send an ntfy message when a device without a Hosts entry joins? It holds the device's name, MAC "
+                 "address, address and network.", False):
         a["joins"] = True
         setup_client_names(uni)
         if local:
@@ -3619,7 +3781,7 @@ def setup_ask(config_path: str, env_path: str) -> tuple[str, dict[str, str]]:
             setup_client_names(uni)
         parents = setup_parents(opn) if vlans else []
         if ntfy is None:
-            ntfy = ask_alert_url("ntfy topic address for failed runs and new devices (blank = none)")
+            ntfy = ask_alert_url("ntfy topic address for failed runs and new devices (blank = none)", topic=True)
             hc = ask_alert_url("healthchecks.io ping address (blank = none)")
         more = setup_checks(opn, uni, {"vlans": vlans, "parents": parents}, ntfy)
         if vlans or names or aliases or more["joins"] or more["wifi"]:
@@ -3788,11 +3950,11 @@ def check_config(cfg: dict) -> None:
         raise ConfigError("config: joins.exclude_networks must be a list of network names")
     for net in setting(cfg.get("names", {}), "names", "networks"):
         try:
-            ok = isinstance(net, str) and bool(ipaddress.ip_network(net))
+            ok = isinstance(net, str) and "/" in net and ipaddress.ip_network(net).version == 4
         except ValueError:
             ok = False
         if not ok:
-            raise ConfigError(f"config: names.networks: {printable(net)} is not a network, like \"172.16.0.0/16\"")
+            raise ConfigError(f"config: names.networks: {printable(net)} is not an IPv4 network, like \"172.16.0.0/16\"")
     for section, key in keys_of("map"):
         value = setting(cfg.get(section, {}), section, key)
         if not isinstance(value, dict) or not all(
@@ -3940,16 +4102,14 @@ def run(cfg: dict, jobs: list[str], *, do_apply: bool, force: bool,
     nets_api = official or classic
     total = Plan()
     ntfy = None
-    if official and ("aliases" in jobs or "names" in jobs):
-        classic.site = official.short_name()      # unifi.site may be the site's name or id
+    if official:                                  # unifi.site may be the site's name or id; a wrong one stops here
+        classic.site = official.short_name()
 
     clients: list[dict] = []
     kept: dict[str, Any] = {}                     # what more than one job reads
 
     def once(key: str, read: Callable[[], Any]) -> Any:
         if key not in kept:
-            if official:
-                classic.site = official.short_name()
             kept[key] = read()
         return kept[key]
 
@@ -3962,11 +4122,20 @@ def run(cfg: dict, jobs: list[str], *, do_apply: bool, force: bool,
     def clients_now() -> tuple[list[dict], list[dict]]:
         return once("clients", lambda: seen_now(clients or classic.known_clients(), classic.connected_clients()))
 
-    def left_to_note(job: str, err: ApiError) -> None:
-        """A list this optional job may not read, or this UniFi doesn't have: a note, and the other jobs go on."""
-        if no_sign_in(err):
-            raise err
-        total.notes.append(f"{job}: not checked: {err}")
+    not_done: list[str] = []                      # the optional jobs that failed, each with its error
+
+    def left_out(job: str, why: str, failed: bool) -> None:
+        """An optional job that can't be done: a note, and the other jobs go on. failed: once they are done, the
+        run is an error, or it would say that all is well for as long as the job doesn't work."""
+        total.notes.append(f"{job}: {why}")
+        if failed:
+            not_done.append(f"{job}: {why}")
+
+    def done(text: str) -> int:
+        say(text)
+        if not_done:
+            raise ApiError("; ".join(not_done))
+        return 0
 
     if "aliases" in jobs or "names" in jobs:
         clients = classic.known_clients()
@@ -3977,18 +4146,18 @@ def run(cfg: dict, jobs: list[str], *, do_apply: bool, force: bool,
             return stop("UniFi returned no clients at all; refusing to continue. Check unifi.site.")
 
     if "vlans" in jobs:
-        if official is not None and () < official.version() < (10,):
-            version = ".".join(str(n) for n in official.version())
-            raise ApiError(f"UniFi Network {version}: the vlans job needs 10.0 or later")
+        if official and (old := official.below_10()):
+            raise ApiError(f"UniFi Network {old}: the vlans job needs 10.0 or later")
         nets = nets_now()
         if not nets:
             # A real site always has its default network: as with clients, a bad answer.
             return stop("UniFi returned no networks at all; refusing to continue. Check unifi.site.")
         vlans_cfg = cfg.get("vlans", {})
-        total.add(plan_vlans(opn.vlans(), nets, vlans_cfg, supports_guard=official is not None,
-                             vlan_max=official.vlan_max() if official else 4000,
-                             use=NetworkUse(official, classic_nets, clients_now).of))
-        plan_default_name(total, vlans_cfg, nets, opn.vlan_cards, classic_nets)
+        exclude = excluded_names(cfg.get("joins", {})) if job_enabled(cfg, "joins") else {}
+        use = NetworkUse(official, classic_nets, clients_now, setting(vlans_cfg, "vlans", "delete_unused")
+                         or setting(vlans_cfg, "vlans", "default_name") == "rename")
+        total.add(plan_networks(opn, official, nets, vlans_cfg, classic_nets, use.of, exclude))
+        total.notes += excluded_renamed(exclude, nets, total)
 
     if "names" in jobs and direction == "opnsense_to_unifi":
         hosts = once("hosts", opn.hosts)
@@ -4034,9 +4203,9 @@ def run(cfg: dict, jobs: list[str], *, do_apply: bool, force: bool,
                 total.add(plan_joins(hosts, stored, others, joins_nets(joins_cfg, classic_nets, total), joins_cfg, total,
                                      (official or classic).device_macs, classic.usergroups))
             else:
-                total.notes.append("joins: UniFi returned no clients at all: no message")
+                left_out("joins", "UniFi returned no clients at all: no message", True)
         except ApiError as err:
-            left_to_note("joins", err)
+            left_out("joins", f"not checked: {err}", no_sign_in(err) or not may_not_read(err))
 
     if "wifi" in jobs:
         if official is None:
@@ -4045,13 +4214,17 @@ def run(cfg: dict, jobs: list[str], *, do_apply: bool, force: bool,
             try:
                 total.add(plan_wifi(official.broadcasts(), nets_now(), cfg.get("wifi", {}), renamed(total)))
             except ApiError as err:
-                left_to_note("wifi", err)
+                old = ""
+                if err.status == 404:                   # no such list before 10.0
+                    with contextlib.suppress(ApiError):
+                        old = official.below_10()
+                left_out("wifi", f"not checked: UniFi Network {old}: it needs 10.0 or later" if old else
+                         f"not checked: {err}", no_sign_in(err) or not may_not_read(err) and err.status != 404)
 
     for n in total.notes:
         say(f"note: {printable(n)}")
     if not total.actions:
-        say("Everything is in sync.")
-        return 0
+        return done("No changes to make." if not_done else "Everything is in sync.")
     say(f"{len(total.actions)} change(s):")
     for a in total.actions:
         say(f"  - {printable(a.summary)}")
@@ -4093,13 +4266,11 @@ def run(cfg: dict, jobs: list[str], *, do_apply: bool, force: bool,
         say(f"warning: --force: {line}", file=sys.stderr)
     forced = " (forced)" if over else ""
     if not do_apply:
-        say("Dry run. Re-run with --apply to make these changes.")
         ok_text.append(f"ok: dry run, {len(total.actions)} change(s) not made{forced}")
-        return 0
+        return done("Dry run. Re-run with --apply to make these changes.")
     apply(total, opn, classic, nets_api, direction, ntfy)
-    say("Done.")
     ok_text.append(f"ok{forced}")
-    return 0
+    return done("Changes made." if not_done else "Done.")
 
 
 class Terminated(BaseException):

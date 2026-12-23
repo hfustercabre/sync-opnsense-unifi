@@ -5,6 +5,14 @@ versions: [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Updating
+
+- `--check` has new FAILs, and after one the installer starts no runs (earlier ones go on):
+  - the names job can't read UniFi's connected clients or client groups;
+  - the vlans job can't read UniFi's networks, or finds none;
+  - `ntfy_url` has no topic (`https://ntfy.sh` alone): ntfy took none of those alerts.
+- The new jobs and options are off: to use one, copy its lines from `config.example.toml`.
+
 ### Added
 
 - New job `joins` (off by default): one ntfy message when UniFi sees devices without a Hosts entry, with
@@ -28,7 +36,14 @@ versions: [Semantic Versioning](https://semver.org/).
   devices and clients.
 - A UniFi network whose VLAN is in `exclude_tags` is noted as left out also when OPNsense doesn't have the VLAN.
 - `--check` points to `verify_tls`, not to the address, when a server's certificate is refused.
-- `--check` fails when the names job can't read UniFi's connected clients or client groups, as its runs would.
+- `--setup` asks again for an ntfy address without a topic, and for the cards when none is typed.
+
+### Fixed
+
+- An error about UniFi's networks no longer quotes them: they can hold WAN and VPN passwords.
+- A connected device whose UniFi network was just renamed is no longer taken for one that moved, so it gets its
+  name at once.
+- No warning when an alert server takes a message but cuts its answer short.
 
 ## [0.3.2] - 2026-12-23
 
