@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# The token reads the code only; a job that needs more asks for it itself.
+permissions:
+  contents: read
+
+# A newer push to the same pull request cancels its older run; a push to the
+# default branch gets a group of its own, so no commit's run is cancelled, even
+# a pending one (a release waits on that run).
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    name: Test, lint (Python ${{ matrix.python }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest supported version and the newest.
+        python: ["3.11", "3.15"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Install the checkers and Hypothesis
+        # Every package pinned and hashed, wheels only.
+        run: >-
+          python -m pip install --disable-pip-version-check --require-hashes
+          --only-binary=:all: -r requirements-ci.txt
+
+      - name: Test
+        run: python -m unittest -v test_sync.py test_install.py test_properties.py
+
+      - name: Shell scripts
+        # Both preinstalled on ubuntu-24.04.
+        run: |
+          scripts="deploy/install.sh deploy/opnsense/run.sh tools/release-assets/make.sh"
+          shellcheck -s sh $scripts
+          for f in $scripts; do dash -n "$f"; done
+
+      - name: OPNsense hook
+        # php: preinstalled on ubuntu-24.04.
+        run: for f in deploy/opnsense/*.inc; do php -l "$f"; done
+
+      - name: systemd units
+        # A directive systemd doesn't know is only logged on a real machine:
+        # here it fails. Our two files only, not the units they name.
+        run: >-
+          systemd-analyze verify --recursive-errors=no
+          deploy/lxc/unifi-opnsense-sync.service deploy/lxc/unifi-opnsense-sync.timer
+
+      - name: Lint
+        run: ruff check --no-cache .
+
+      - name: Types
+        run: mypy --no-incremental --cache-dir=/dev/null unifi_opnsense_sync.py

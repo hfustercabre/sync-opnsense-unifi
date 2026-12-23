@@ -1,0 +1,244 @@
+# unifi-opnsense-sync
+
+One Python file, no extra packages (Python 3.11+), that keeps OPNsense and a UniFi Network
+server (UniFi OS Server, a console, or a self-hosted Network Application) in step. Homelab
+prototype: tested against fake servers, and its plan checked on the lists of a real OPNsense and
+UniFi server. Signing in to them and writing changes are not tested yet.
+
+| Job | Direction | What happens |
+|---|---|---|
+| `vlans` | OPNsense → UniFi | Each VLAN on OPNsense's LAN card becomes a **Third-party Gateway** network in UniFi with the same number and name. Optional **DHCP Guarding** (only OPNsense may hand out addresses). UniFi networks are never deleted. |
+| `names` | OPNsense → UniFi (default) | **OPNsense owns the names.** Each Dnsmasq **Hosts** entry (reservation: name, MAC address, address) gives its name to that device in UniFi's client list. Devices UniFi hasn't seen yet are added already named. Devices without a Hosts entry are left alone, unless `clear_names` is on (Day to day). |
+| `aliases` | UniFi → OPNsense (off by default) | `#tags` in a client's UniFi **note** (e.g. `#tv #printer`) become OPNsense firewall aliases of type MAC: `unifi_tv`, `unifi_printer`. `#nodns` and `ignore_tag` make no alias. |
+
+Alias members are whoever UniFi admins tag, and MAC addresses can be spoofed: use these aliases
+to block or group devices, not to grant access.
+
+An alias is the script's when its description is exactly `managed by unifi-sync`: keep it. An
+alias with the wanted name and another description is left alone, with a note. When a tag is
+no longer used, its alias is emptied, never deleted (rules may use it). Emptying an alias, or
+taking more than half of its devices, counts as a delete toward `max_deletes`; a plan that
+empties every managed alias (two or more) stops the run. `--force` lets both through.
+
+The old names direction (UniFi → OPNsense, reserving the device's current address) is still
+in the code as `names.direction = "unifi_to_opnsense"`, kept for a future two-way mode.
+
+## Which UniFi API does what
+
+| | Official UniFi Network API | Classic API |
+|---|---|---|
+| Path | `/proxy/network/integration/v1/…` | `/proxy/network/api/s/<site>/…` |
+| Documented | yes | no (what the UniFi web page uses) |
+| Used for | networks (`vlans` job) | client names and notes (`names`, `aliases`) |
+| Sign-in | API key | the same API key; if refused, a local admin username + password |
+
+Without an API key everything goes through the classic API with a username + password
+(DHCP Guarding is then not available).
+
+## Requirements
+
+- OPNsense with **Dnsmasq** as DHCP server (default since 25.7).
+- An OPNsense API key: System → Access → Users → a dedicated user (for example `unifisync`) with
+  only the privileges it needs (**Services: Dnsmasq DNS/DHCP: Settings**, **Interfaces: VLAN**,
+  plus **Firewall: Alias: Edit** if the aliases job is on), then **API keys → +**.
+- A UniFi API key: UniFi Network → Settings → Control Plane → **Integrations** → Create API Key,
+  made by an admin who may change settings (a key has its admin's rights at most).
+  With a key, the `vlans` job needs UniFi Network 10.0 or later.
+  Only if the key is refused for client names: a local-only admin (Site Admin, no two-step login;
+  a UniFi Fabric member takes API keys only).
+- Self-hosted Network Application (`https://<address>:8443`; its last version is 10.6, UniFi OS
+  Server replaces it): no API key; a local admin (username + password). DHCP Guarding is not
+  available. If the login takes it for UniFi OS (or the reverse), set `unifi_os = false` (or
+  `true`) in `[unifi]`; the default `"auto"` asks the server.
+
+## Run
+
+```sh
+python3 unifi_opnsense_sync.py --setup           # asks the addresses and keys, writes config.toml + sync.env
+python3 unifi_opnsense_sync.py --check --env-file sync.env   # signs in, checks privileges and alerts; changes nothing
+python3 unifi_opnsense_sync.py --env-file sync.env           # dry run: prints the plan only
+python3 unifi_opnsense_sync.py --env-file sync.env --apply   # make the changes
+python3 unifi_opnsense_sync.py --env-file sync.env --only vlans   # just one job
+python3 unifi_opnsense_sync.py --version        # which release this is
+```
+
+Or by hand: `cp config.example.toml config.toml`, edit it, and set `OPN_KEY`, `OPN_SECRET`,
+`UNIFI_API_KEY` in the environment instead of `--env-file`.
+
+`-c FILE` picks the config file (default: `$UNIFI_OPN_SYNC_CONFIG`, else `config.toml` in the
+current folder).
+
+To learn whether a UniFi key may make changes, `--check` reads its admin's role and asks for a new
+network without any fields, which UniFi must refuse.
+
+Exit codes: `0` done (or dry run), `1` error (cannot connect, refused, bad config, no job
+switched on; `--check`: a FAIL line), `2` stopped by a safety check (too many changes or deletes,
+every alias emptied, empty source), `64` wrong option, `130` `--setup` stopped (Ctrl-C or end of input), `143`
+stopped by SIGTERM (time limit or stop). Use `--force` only after reading the list of changes.
+
+### First real run
+
+Before each `--apply`, run the same without it and read the list of changes:
+
+1. `--check`: no line starts with `FAIL`, and one says that UniFi `can change` networks and names
+   (or a note that write rights are not known: the first `--apply` shows them).
+2. A dry run (no `--apply`).
+3. `create_missing = false` in `[names]`, then `--apply --only names`: only renames the clients
+   UniFi already knows; the other devices get a note.
+4. `create_missing = true`, then `--apply --only names`: adds those devices.
+5. `--apply`: the rest (networks, and aliases if switched on).
+
+## TLS
+
+The setup writes `verify_tls = false` for both servers, and `--check` notes it: any certificate
+is accepted. A device on the LAN that gets between the sync and a server (ARP or DNS spoofing)
+could then read the OPNsense key and secret and the UniFi key or password, and answer in the
+server's place. To check the certificate:
+
+1. Save the server's certificate (or the CA that signed it) as a PEM file, e.g. from the
+   browser's certificate viewer, or OPNsense's System → Trust.
+2. Set `verify_tls = "<the file's full path>"` in that server's section (Docker, LXC and
+   OPNsense: see the notes under Install).
+3. Write the `url` with a name the certificate holds (an IP address works only if the
+   certificate lists it), then run `--check`.
+
+Behind a reverse proxy with a valid certificate, `verify_tls = true` works with the proxy's name in
+`url` (not tested through a proxy yet).
+
+Python 3.13 and later check certificates more strictly (an Authority Key Identifier, critical
+Basic Constraints): a home-made certificate that worked on 3.11 can be refused; make a new one.
+
+## Alerts
+
+In `[alerts]`: `ntfy_url` gets a message when a run fails or stops; `healthchecks_url` gets a
+ping after every run (`…/fail` when it failed), so a run that stops happening is noticed too.
+Its text says how the run ended: `ok`, `ok: dry run, 3 change(s) not made`, with `(forced)` when
+`--force` let it past a limit.
+Write an international host name in its `xn--…` form; percent-encode any other non-ASCII
+character in the address.
+
+## Where to run it
+
+Every 10 minutes is plenty. Wherever it runs, it must reach the OPNsense and UniFi addresses
+(routing, firewall rules, name resolution).
+
+| | Easiest when | Downside |
+|---|---|---|
+| LXC (systemd timer) | a Linux container or machine is always on | one more small system to update |
+| Docker | a Docker host is always on | a stopped loop is only noticed through healthchecks.io |
+| OPNsense (cron job) | no other always-on machine | not a supported OPNsense setup: puts UniFi secrets on the firewall; a reinstall or configuration restore loses it (run the installer again) |
+
+### Install
+
+On the machine that will run it (as root for `lxc` and `opnsense`):
+
+```sh
+curl -fsSLO https://github.com/hfustercabre/sync-opnsense-unifi/releases/latest/download/install.sh
+sh install.sh lxc          # or: docker, opnsense
+```
+
+(Without curl: `wget -qO install.sh URL` on Debian, `fetch -o install.sh URL` on OPNsense, with
+the URL above.)
+
+The installer downloads the files of one release, checks them against its `SHA256SUMS`, puts
+them in place and, the first time, starts the guided setup: addresses, keys (hidden), site,
+jobs, the LAN cards carrying the VLANs, alerts. Each sign-in is tested as you go. Then it runs
+the check and one dry run, and starts the 10-minute runs only if the check passed and the script
+takes `SYNC_ARGS` (on a later run of the installer, it checks again first). Its last lines say how to run one
+now, read the logs and switch to `--apply` (or that it is on).
+
+Runs stay dry runs (they only log the plan) until `SYNC_ARGS=--apply` is set in `sync.env`.
+To update, download `install.sh` again (as above) and run it: `config.toml` and
+`sync.env` are kept.
+
+Installer options: `--release vX.Y.Z` (default: the latest release; `--version` also works), `--dir DIR` (Docker; default
+`./unifi-opnsense-sync`), `--dry-run` (show the steps, change nothing), `--no-setup`.
+
+| | Files | Runs | Logs |
+|---|---|---|---|
+| `lxc` | `/opt/unifi-opnsense-sync/`, `/etc/unifi-opnsense-sync/`, `unifi-opnsense-sync.service` and `.timer` in `/etc/systemd/system/`, the system user `unifisync` | systemd timer, as user `unifisync` | `journalctl -u unifi-opnsense-sync` |
+| `docker` | the `--dir` folder | Compose, the official `python:3.15-slim` image as user `nobody` | `docker compose logs -f` |
+| `opnsense` | `/usr/local/etc/unifi-opnsense-sync/`, a configd action, a cron hook in `/usr/local/etc/inc/plugins.inc.d/unifisync.inc` | cron, as user `nobody` (after reading `sync.env` as root) | System → Log Files → General, filter `unifi-opnsense-sync` |
+
+Notes:
+
+- Docker needs Docker Compose. Without Python 3.11+ on the host, the setup runs in a throwaway
+  `python:3.15-slim` container.
+- Docker: a `verify_tls` CA file goes next to `compose.yaml` as `ca.pem`, readable by all (chmod
+  644), with `verify_tls = "/app/ca.pem"`; then download `install.sh` again and run it: it mounts
+  the file.
+- Docker: after changing `config.toml`, run `docker compose restart` (the container keeps the
+  file it started with).
+- Docker: each run of the installer pulls the image again and replaces `compose.yaml` (one you
+  edited is kept as `compose.yaml.bak`, or with the date if that exists; `compose.yaml.sha256`
+  tells it apart): put your own additions in `compose.override.yaml`, which it reads too.
+- Docker: runs every 600 seconds; `SYNC_INTERVAL=<seconds>` in `sync.env` changes it (then
+  `docker compose up -d --force-recreate`; the installer stops on 0 or one that isn't a number).
+- OPNsense: run it over SSH or in the console's shell (option 8); the setup needs a terminal. The job runs
+  `configctl unifisync run` every 10 minutes; a run is stopped after 5 minutes, and one that
+  starts while the last is still going is skipped. To stop it, remove `unifisync.inc` and run
+  `configctl cron restart`.
+- OPNsense: a `verify_tls` CA file must be readable by `nobody` (chmod 644, in a folder others
+  can enter, e.g. `/usr/local/etc/unifi-opnsense-sync/`).
+- LXC: the service runs sandboxed. It can't see `/home`, `/root`, `/tmp`, `/var/tmp` or
+  `/run/user`: put a `verify_tls` CA file in `/etc/unifi-opnsense-sync/`. If runs fail with
+  status `226/NAMESPACE`, allow nesting for the container on its host.
+- `sync.env`: one `KEY=value` per line (no `export`), UTF-8 without a byte-order mark; values
+  can't hold spaces (but `SYNC_ARGS=--apply --only vlans` works), control characters, quotes or
+  `` \ $ ` ; & | < > ( ) ``, or start with `~` (`--check --env-file`, the LXC and OPNsense
+  installers' checks and OPNsense's runs refuse a `\`).
+
+To remove it:
+
+- LXC: `systemctl disable --now unifi-opnsense-sync.timer`, delete the two units in
+  `/etc/systemd/system/` and run `systemctl daemon-reload`; delete `/opt/unifi-opnsense-sync/` and
+  `/etc/unifi-opnsense-sync/`; `userdel unifisync`.
+- Docker: `docker compose down` in the folder, then delete the folder.
+
+The setup files are in [`deploy/`](deploy/) for installing by hand.
+
+## Tests
+
+```sh
+python3 -m unittest -v test_sync.py test_install.py
+```
+
+The tests check the planning logic and do full runs against fake OPNsense, UniFi (UniFi OS with
+API key, UniFi OS with password, legacy self-hosted) and alert servers. `test_install.py` runs the installer
+under `sh` and `dash` against a fake GitHub, into a temporary folder.
+
+`test_properties.py` checks the name and MAC address helpers with generated input. It needs
+[Hypothesis](https://hypothesis.readthedocs.io/), which [uv](https://docs.astral.sh/uv/) fetches for
+the run, at the version CI pins:
+
+```sh
+uv run --no-project --with "$(grep -o '^hypothesis==[0-9.]*' requirements-ci.txt)" \
+    python3 -m unittest -v test_properties.py
+```
+
+## Day to day
+
+- Add a device = add its Hosts entry in OPNsense (name, MAC address, address). After the next
+  run it shows with that name in UniFi.
+- Add `#nounifi` to a Hosts entry's description to keep its name out of UniFi.
+- Add `#name=Meeting room TV` to it to use that name in UniFi instead of the host name (up to the
+  next `#` or the end).
+- A device reserved in two networks (two Hosts entries, one MAC address) gets the name of the entry
+  with the address UniFi last saw it at, else of the one in the same /24. UniFi may know no address
+  for a wired device: then its DHCP lease decides, or other devices' in the OPNsense interface named like
+  the network UniFi saw it in. If that doesn't leave one name, it is skipped with a note: add `#nounifi`
+  to one entry, or the same `#name=…` to both.
+- `list_unreserved = true` in `[names]` lists, in each run, the UniFi clients without a Hosts entry:
+  last address, network and day. It changes nothing.
+- `clear_names = true` in `[names]` clears a name the script gave once its Hosts entry is gone (one
+  with `#nounifi` still counts as there), and removes a device it added that never connected. Both
+  count toward `max_deletes`. To know its names, it puts a code after the client's note, like
+  `#tablet unifi-sync:5bed85bd`: leave it there. The first run writes one per named device: over
+  `max_changes` (50), run it once with `--force`. A name changed since is kept. An empty Hosts list
+  clears nothing. Only for one OPNsense per UniFi site.
+- Phones and laptops use a different private Wi-Fi address per Wi-Fi name: the Hosts entry needs
+  the address shown for that Wi-Fi name.
+
+## Licence
+
+GPL 3.0: see [LICENSE](LICENSE).

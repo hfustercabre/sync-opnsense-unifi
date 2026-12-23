@@ -1,0 +1,56 @@
+# unifi-opnsense-sync config. Copy to config.toml and adjust (config.toml stays out of git).
+# Values written as "env:NAME" are read from environment variables, so secrets can live
+# in sync.env instead of here.
+
+max_deletes = 10          # safety brake: stop if a run would delete or empty more than this
+max_changes = 50          # safety brake: stop if a run would make more changes than this (--force to allow)
+
+[opnsense]
+url = "https://192.168.1.1"          # OPNsense web page (address is an example)
+key = "env:OPN_KEY"                  # System > Access > Users > (user) > API keys
+secret = "env:OPN_SECRET"
+verify_tls = false                   # true, false, or a CA file's full path
+
+[unifi]
+url = "https://unifi.home.arpa:11443"  # UniFi OS Server (port 11443); a console is https://<address>;
+                                     # a self-hosted Network Application is https://<address>:8443
+site = "default"                     # the site's short name ("default" unless you made more sites); with api_key, its name too
+api_key = "env:UNIFI_API_KEY"        # UniFi Network > Settings > Control Plane > Integrations > Create API Key
+# Only needed if the API key is refused on the classic API (client names) or there is no key:
+# username = "env:UNIFI_USER"        # a local-only admin (Site Admin), no two-step login; not on a UniFi Fabric member
+# password = "env:UNIFI_PASS"
+# unifi_os = "auto"                  # login only: true = UniFi OS, false = self-hosted app; "auto" asks the server
+verify_tls = false
+
+[vlans]                              # OPNsense -> UniFi Third-party Gateway networks
+enabled = true
+parents = ["igb1"]                   # OPNsense LAN card(s) carrying the VLANs. Keeps WAN VLANs out.
+exclude_tags = []                    # e.g. [99] for a VLAN UniFi should never see
+rename = true                        # keep UniFi network names equal to the OPNsense VLAN description
+dhcp_guard = ""                      # e.g. "192.168.{vlan}.1": only OPNsense may hand out addresses (official API only)
+
+[names]                              # device names
+enabled = true
+direction = "opnsense_to_unifi"      # OPNsense owns the names (Hosts entries -> UniFi client names)
+                                     # "unifi_to_opnsense" = the old direction; "both" is not built yet
+name_from = "host"                   # "host" (the Hosts entry's host name) or "description" (falls back to host)
+create_missing = true                # add devices UniFi hasn't seen yet, so they show up already named
+clear_names = false                  # true: a name this script gave goes once its Hosts entry is gone (README, Day to day)
+list_unreserved = false              # true: each run lists the UniFi clients that have no Hosts entry
+# In a Hosts entry's description: #nounifi keeps it out of UniFi; #name=Meeting room TV gives that name
+# (up to the next # or the end).
+# Settings used only by direction = "unifi_to_opnsense":
+domain = "home.arpa"
+reserve_ip = true
+require_tag = ""
+prune = true
+
+[aliases]                            # UniFi client note #tags -> OPNsense MAC aliases (optional)
+enabled = false
+prefix = "unifi_"                    # #printer -> alias unifi_printer
+ignore_tag = "#dns"                  # one more tag that is a switch, not a group (#nodns always is)
+
+[alerts]                             # optional
+# ntfy_url = "env:NTFY_URL"           # full topic address, e.g. https://ntfy.sh/<topic>
+# ntfy_token = "env:NTFY_TOKEN"       # only for a protected topic
+# healthchecks_url = "env:HC_URL"     # healthchecks.io ping address; "/fail" is added when a run fails

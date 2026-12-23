@@ -1,0 +1,383 @@
+# Changelog
+
+All notable changes, newest first. Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
+versions: [Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+## [0.3.2] - 2026-12-23
+
+### Changed
+
+- The README, `config.example.toml` and `--setup` show other example values. Nothing works differently.
+
+## [0.3.1] - 2026-12-23
+
+### Updating
+
+- A wired device with two differently named Hosts entries, skipped until now, gets a name, also over
+  one typed in UniFi. To keep that one, put it in both entries as `#name=…`, or add `#nounifi` to both.
+
+### Fixed
+
+- Names: a wired device reserved in two networks is named also when UniFi knows no address for it (a
+  UniFi without a gateway of its own): its DHCP lease and the network UniFi saw it in decide.
+- `--setup` no longer preselects the card with your provider's VLANs: only cards where a device has a
+  DHCP lease on one of the VLANs. When no lease tells, it preselects none.
+
+## [0.3.0] - 2026-12-22
+
+### Updating
+
+- A device with two differently named Hosts entries, skipped until now, gets a name, also over one
+  typed in UniFi. To keep that one, put it in both entries as `#name=…`, or add `#nounifi` to both.
+- `--check` fails for a read-only UniFi key or admin; the installer then starts no runs (earlier ones
+  go on).
+
+### Added
+
+- Names: `#name=Meeting room TV` in a Hosts entry's description is the device's name in UniFi, instead
+  of the host name.
+- Names: `list_unreserved = true` lists, in each run, the UniFi clients without a Hosts entry (last
+  address, network and day). Off by default.
+- Names: `clear_names = true` clears a name the script gave once its Hosts entry is gone, and removes a
+  client it added that never connected. It marks its names with a code in the client's note. Off by
+  default.
+- `--check` says whether UniFi lets the sign-in make changes. With a key it asks for a network without
+  any fields, which UniFi must refuse.
+
+### Changed
+
+- Names: a device reserved in two networks (two Hosts entries with different names) gets the name of
+  the entry for the network it is in, or was last seen in, instead of being skipped for good.
+- `--setup` shows the VLANs of each card and preselects the cards with VLANs in use, so it finds a LAN
+  card whose interface has another name.
+
+## [0.2.1] - 2026-12-13
+
+### Updating
+
+- A backslash in a `sync.env` value is now refused by `--check --env-file`, the LXC and
+  OPNsense installers' checks and OPNsense's runs (systemd and Compose read it differently);
+  `--setup` never wrote one.
+- Runs and `--check` refuse `opnsense.url` or `unifi.url` with an `@` in it (a user or password,
+  `user:pw@`), and a relative CA path in `verify_tls` (scheduled runs start in another folder):
+  use a full path.
+- `--check` fails when an alert's `env:` variable isn't set: no alert could go out.
+
+### Changed
+
+- The installer stops when `SYNC_ARGS` would make every run fail or do nothing (an option the
+  script doesn't take, an inline `# note`, an unknown or empty `--only`, `--setup`, `--check`,
+  `--help`, `--version`), naming the reason, even when its check fails. Its check runs with the
+  environment the runs get, not the installer's shell, also after the guided setup.
+- The LXC installer checks that the service user can open the script, and the LXC and OPNsense
+  installers warn about a `config.toml`, `sync.env` or `ca.pem` root doesn't own.
+- Names: Hosts entries made by `names.direction = "unifi_to_opnsense"` are skipped in the default
+  direction, with a note, instead of overwriting UniFi names with their slugs.
+- Names (`unifi_to_opnsense`): Hosts entries that share one mark are left alone, with a note.
+- A second `--setup` says when it can't read the old `sync.env` and so can't keep `SYNC_ARGS` and
+  `SYNC_INTERVAL`.
+- The Docker installer stops on a `SYNC_INTERVAL` the run loop can't use, naming it.
+- The LXC and OPNsense installers keep the mode and group set on their folders on updates; a folder
+  group or others can write goes back to 0755, and one not owned by root becomes root's.
+- Names (`unifi_to_opnsense`): a UniFi fixed IP that isn't one IPv4 address skips the device, with
+  a note; an address held by an entry that moves in this run is noted so.
+- `--setup` asks again, and `--check` fails, for a server address that answers, but not as OPNsense
+  or UniFi; `--setup` also asks again for values with control characters.
+
+### Fixed
+
+- An unreadable UniFi VLAN stops the run as an unexpected answer, instead of counting as "no VLAN"
+  (which planned a duplicate network).
+- A UniFi network whose VLAN the config leaves out (`vlans.exclude_tags`, `vlans.parents`) is noted as
+  left out, not as stale.
+- Names (`unifi_to_opnsense`): an own entry edited to another MAC, or with no MAC the sync can read
+  after its mark, is left alone, with a note, and words typed after the MAC are ignored, instead
+  of planning a second entry OPNsense refuses or deleting the entry.
+- Names (`unifi_to_opnsense`): an own entry keeps its name while it holds it (copies, a skipped
+  device, or with `prune = false`): another device named the same gets the longer name or waits,
+  and takes the name on the run after the entry gives it up.
+- `--setup`: an odd site list is an "unexpected answer" and writes nothing; a folder as the config or
+  env file is refused; undecodable typed text is asked again; an error after writing is one line.
+- `--check` reads the UniFi Network version as runs do, and ends an unexpected error with one line.
+- No traceback from: a server answer nested too deep, a UniFi root page with a lone surrogate, a CA
+  path with a control character, a config `tomllib` can't read, a name the terminal can't show
+  (`--setup` goes on, showing it escaped), a menu answer with thousands of digits, `exclude_tags`
+  with a huge number, `python -OO`, the installer's read check on a file it can't open.
+- With the output pipe gone (a `logger` that died), runs, `--check` and `--setup` go on, alerts and
+  reloads included, and keep their exit status, instead of stopping on the broken pipe (also
+  `--help`, `--version`).
+- The installer refuses a folder where it writes a file, before it writes any.
+- An empty `--only` (`--only ,`, `--only=`) says so, instead of "no jobs switched on" (with
+  `--check`'s hint to switch one on in the config).
+- The site is matched by short name, then id, then display name: a site displayed "default" can't
+  win over the real one.
+- A UniFi site or an id with a space or accent is quoted in request paths; a 3xx without an address
+  is an unexpected answer, not "redirect to None"; answers without a length are read in steps;
+  `--check` reads the Network version once.
+- DHCP Guarding lists are compared as addresses: no update every run for a duplicate or another
+  IPv6 spelling.
+- VLANs: a rename frees its old name in the same run.
+- A sign-in secret whose `env:` variable is empty says "environment variable X is empty" (UniFi:
+  when no other sign-in is left).
+- `SYNC_ARGS` is split on spaces and tabs only, as `sh` does; `sync.env` lines are read as
+  systemd reads them; ntfy text is cut at 4000 bytes, never inside a character.
+- Ctrl-C while `--setup` keeps the old files leaves them as they were.
+- The installer: a backslash in its folder no longer makes a backup on every update; the Docker
+  loop no longer expands `*` in `SYNC_ARGS`.
+
+## [0.2.0] - 2026-12-11
+
+### Updating
+
+- OPNsense: a `verify_tls` CA file must be readable by `nobody` (`chmod 644`, in a folder others
+  can enter) before you update.
+
+### Added
+
+- `--run-as USER`: started as root, a run goes on as USER once the config and env file are read
+  (OPNsense's `run.sh` passes `--run-as nobody`).
+
+### Changed
+
+- The README, the example config and the installer's Docker Compose error: what a host needs is clearer.
+- OPNsense: runs read `config.toml` and `sync.env` as root, then go on as `nobody`; the
+  installer's check runs the same way.
+- The installer's last lines say `Apply: on` when `SYNC_ARGS` in `sync.env` already applies
+  (Docker: as the container reads it; no Python needed on the host).
+- Docker: the installer stops when `compose.yaml` mounts a `ca.pem` that is gone and the config
+  still names it, instead of starting runs that fail.
+- A UniFi password sign-in is signed out when a run, `--check` or `--setup` ends, and no longer
+  asks for a long session.
+- `--check` skips UniFi's root page when `unifi.unifi_os` is `true` or `false`, as runs do.
+- Networks made through the classic UniFi API are sent with `networkgroup: "LAN"`.
+- Secrets under 8 characters are hidden in the server's part of errors too, where they stand
+  alone; a secret is hidden only once it has been sent.
+- Advice to add a local-only UniFi admin says a UniFi Fabric member takes API keys only.
+- `--setup` writes `unifi_os` as a commented line, as `config.example.toml` has it.
+- An alert address with a non-ASCII path or query is refused by `--check` and stops runs, like
+  the other refused addresses ("must be ASCII (percent-encode it)"); a fragment isn't checked
+  (never sent).
+- An unusable `ntfy_url` or `ntfy_token` on an ok run warns "ntfy alerts can't be sent".
+- OPNsense: a CA file `nobody` may not read says "Permission denied (read as nobody)".
+
+### Fixed
+
+- Docker: the installer's Compose calls read the override file Compose reads
+  (`compose.override.yml` first), not only `compose.override.yaml`. `COMPOSE_FILE` and
+  `COMPOSE_ENV_FILES` from the shell are ignored, with a warning.
+- `--setup` reads a kept `SYNC_ARGS` as the runs do: `--appl` counts as `--apply`, a value the
+  runs refuse doesn't. Its "Next" lines name the Python that ran it, not `python3`.
+- Answers with rows or fields of the wrong type end as "unexpected answer", naming it, not as
+  "unexpected AttributeError".
+- A device waiting for an address held by an entry this run removes says so, not "reserved for
+  another device".
+- `ignore_tag` with punctuation around it gets no "skipped" note, as `#nodns` doesn't.
+- An emptied alias without an id no longer counts every create as a delete.
+- A managed OPNsense entry without a name is removed as "an entry", not with a blank name.
+- `--check` reports "no jobs switched on" before setting errors, as runs do.
+- A SIGTERM while a run signs out of UniFi is reported with an alert, not a silent kill.
+- After Ctrl-C, the UniFi sign-out waits 2 s a step, not 10; a second Ctrl-C ends it without a
+  traceback.
+- A VLAN number with a control character or too many digits is an "unexpected answer" (OPNsense)
+  or no VLAN (UniFi), not "unexpected ValueError"; a lease end or UniFi version with too many
+  digits is read as unknown. An official-API VLAN of `true` is no VLAN, not VLAN 1.
+
+## [0.1.3] - 2026-12-11
+
+### Updating
+
+- Run `--check` after updating: settings the script doesn't know are now refused, and a `#tag`
+  with characters other than letters, digits and `_` no longer makes an alias.
+
+### Changed
+
+- Settings the script doesn't know, or of the wrong type, are refused (with a hint for a near
+  miss); a typo was ignored and the job ran with its default.
+- `--check` and `--setup` note each server whose certificate isn't checked; the README explains
+  TLS. Certificate errors that only Python 3.13+ raises get a hint.
+- With an API key, the vlans job refuses UniFi Network below 10.0 (no networks in its API);
+  VLANs up to 4009 on Network 10.1.84 and later.
+- With an API key, `unifi.site` can be the site's name or id, and the root page isn't probed.
+- Aliases: a `#tag` with a character other than letters, digits and `_` is skipped with a note; it
+  was cut short, and `#tv-old` joined `#tv`.
+- A plan that empties every managed alias (two or more) stops (`--force` allows it); an alias that
+  loses more than half its devices counts as a delete.
+- A failed reload is tried again after 10 s; then the error says how to apply it in OPNsense.
+- After a SIGTERM (a time limit or a stop), the requests left get 60 s and the alerts 20 s more, so
+  the alert usually goes out before the kill 90 s later (a slow DNS lookup isn't limited).
+- A DHCP Guarding template that gives no address (VLAN 300 in `192.168.{vlan}.1`) leaves the guard
+  alone, with a note.
+- UniFi's own devices with a reservation are no longer added as clients.
+- Docker: the installer pulls the image on each install and update, keeps an edited
+  `compose.yaml` as `compose.yaml.bak` (with the date if that one exists; `compose.yaml.sha256`
+  tells an edit from an older release's file), and reads `compose.override.yaml` too. The first
+  update from 0.1.2 keeps any `compose.yaml` that differs, edited or not.
+- LXC: when the service user can't read the config, the installer advises `chgrp unifisync` and
+  `chmod 640` instead of `chmod 644`.
+- The README says how to remove the LXC and Docker setups and how to set `SYNC_INTERVAL`.
+- A dry run that found changes pings healthchecks with "ok: dry run, N change(s) not made".
+- No job switched on is an error, with an alert, and `--check` fails (naming a job `--only` asked
+  for that is off); the run said "Everything is in sync.". `--setup` asks again when every job is
+  answered no.
+- `--force` past a limit prints a warning and marks the ping "(forced)".
+- A mistyped option exits 64; 2 stays "stopped by a safety check".
+- `--setup` run by hand ends with the next steps; a missing config points to `--setup`.
+- `--check` fails when UniFi returns no clients and the names or aliases job is on, as the runs do.
+- `--setup` refuses one file for both the config and the env file, and lists no VLAN devices as
+  interfaces.
+- Official UniFi API calls wait up to 45 s (UniFi 11.1.58 notes stalls up to 40 s).
+- Without an API key, VLANs outside 2-4000 are skipped with a note too.
+- Two VLAN networks that swap names get one note to rename one by hand.
+- `--help` shows `--only JOBS`. The README and `config.example.toml` explain `unifi.unifi_os`,
+  how the aliases job knows its own aliases, and that the self-hosted Network Application ends
+  at 10.6.
+
+### Fixed
+
+- OPNsense: the installer waits for configd's socket before `configctl cron restart`.
+- LXC: the installer's read check reads `verify_tls` as the script does: `""` and a CA file for an
+  `http://` address no longer stop the timer from starting.
+- Log lines under systemd and on OPNsense keep their order: the plan was printed after the error.
+- `--check` fails when `opnsense.url` answers HTTP 200 with something that isn't OPNsense, without
+  saying "key accepted" first.
+- A UniFi sign-in limit (HTTP 429) or a wrong address is no longer reported as a wrong password;
+  `--setup` doesn't retry into the limit.
+- The aliases job's `--check` names the one privilege it needs; `--setup` says why a value
+  starting with `~` is refused.
+- A config.toml that isn't UTF-8, or a NUL in sync.env, gives an error instead of a traceback.
+- `--setup` no longer saves a refused UniFi username and password once an API key is given, and
+  asks again on a digit like "²" instead of crashing.
+- A secret typed after `env:` is no longer shown in errors or sent in alerts (when not set, only a
+  name in capitals like `OPN_KEY` is shown); a password with an apostrophe is hidden in quoted
+  server answers.
+- A cut-off error answer is "cannot connect", not a crash; answers over 32 MiB (one, or a list's
+  pages together) and endless paging are refused.
+- A write OPNsense refused no longer triggers a reload; reloads wait up to 60 s.
+- A refused UniFi API key is reported with UniFi's message (it read "None"), and a client create
+  refused inside an "ok" answer is reported.
+- The password sign-in finds the CSRF token in the UniFi OS session cookie.
+- `crop` is skipped as an alias name (reserved on OPNsense 25.7 and 26.1).
+- Old direction (UniFi -> OPNsense): a Dnsmasq that stays stopped after the reload is an error,
+  and a client whose address another device holds is skipped with a note; two of the script's
+  own entries that want each other's address stop the run with an error.
+- Docker: a run is stopped after 5 minutes, as on LXC and OPNsense; a hung one held the loop for
+  good.
+- Docker: a `SYNC_INTERVAL` that isn't a number of seconds is an error and no run starts (the
+  runs followed each other with no pause).
+- Docker: the installer and the README say to run `docker compose restart` after changing
+  `config.toml` (the container kept the file it started with).
+- Docker: after a guided setup on the host, the installer runs the check in the container too
+  before starting it (the container may not resolve or reach what the host does).
+- The installer finds the latest release with BusyBox wget (Alpine), which has no
+  `--max-redirect`; a BusyBox wget that doesn't check TLS certificates is refused.
+- LXC: the installer finds `useradd` and `runuser` after `su` without `-`, and says when its
+  read check could not run instead of blaming the file permissions.
+- README: the `wget` and `fetch` lines replace an existing `install.sh` (`wget -q URL` saved the
+  update as `install.sh.1`, and the old installer ran).
+- `.gitignore` covers the setup's `.bak` and `.new` files beside `config.toml` and `sync.env`.
+- `--setup` keeps `SYNC_ARGS` and `SYNC_INTERVAL` from an old `sync.env`, and says when the runs
+  still apply (it went back to dry runs every 600 s).
+- An OPNsense write not answered "saved" (or "deleted") is an error; any HTTP 200 passed.
+- An odd OPNsense leases answer and a classic UniFi list cut short are reported instead of
+  crashing or reading part of the list; an official UniFi list without a total is read to its
+  last page (it stopped after the first).
+- A VLAN network the server sent without an id is not changed.
+- A SIGTERM just as a run starts is reported as a stop; one just after it ended isn't.
+- Old direction: a hostname still taken after the MAC suffix is skipped with a note; of several
+  leases for one device, the address in use stays while its lease lasts, else the newest is used
+  (a note when the address is new).
+
+## [0.1.2] - 2026-12-09
+
+### Fixed
+
+- A config section that isn't a table (`names = 1`) is named in the error instead of an
+  unexpected error or, with `--check`, a traceback.
+- `vlans.exclude_tags` takes VLAN numbers only (`99` or `"99"`): runs and `--check` refuse a name
+  (which failed every run) and forms like `99.0` or `"+99"` (which worked).
+- A key, secret, user name, password or ntfy token that isn't text, or is written in
+  `config.toml` with a line break or control character, is refused, naming the key. A UniFi API
+  key or ntfy token that isn't plain ASCII is refused too (its error showed one of its
+  characters).
+- An error that quotes what OPNsense or UniFi answered hides the keys and password sent to them.
+- An alert address is refused, and runs stop with an error naming the key (it used to fail only
+  its alert), when it holds a space or control character (one around it, which worked for ntfy,
+  too), a user part (`…@`), a host that isn't ASCII (write it as `xn--…`), an IPv4 address in an
+  odd form (`192.168.001.010`), or a form Python would misread (`%` or `\` in the host, a bad
+  port). It is never contacted, and warnings name only its host (its topic or ping key is
+  secret). The guided setup asks again instead of writing it, also for a mistyped scheme
+  (`htps://`).
+- An `env:` alert address or ntfy token that is unset or holds a control character skips only
+  its own alert (it stopped both); with a bad token, the healthchecks.io ping still goes. An
+  alert address that isn't text is refused, and its alert skipped instead of a crash.
+- A trailing `/` is dropped from the ntfy address (it has no route for it), as it already was
+  from a healthchecks.io one, now also before a query (`…/?create=1`). A healthchecks.io address
+  with a query gets `/fail` on its path, not in the query, so a failed run is no longer reported
+  as a success.
+- Docker: the installer mounts a `ca.pem` next to `compose.yaml` as `/app/ca.pem` for
+  `verify_tls`, at each install and update (download `install.sh` again to get this), and warns
+  when it isn't a file or others can't read it.
+- When an update's check fails, the installer says which version the runs go on with (Docker:
+  the one before, until the container restarts).
+
+## [0.1.1] - 2026-12-09
+
+### Added
+
+- A run stopped by SIGTERM (systemd's time limit, a container stop) still reloads OPNsense,
+  then alerts and exits 143. Docker passes the stop to the run and waits up to 90 s.
+- On OPNsense, a run that starts while the last one is still going is skipped and logged; one
+  that takes over 5 minutes is stopped, as on LXC.
+- The systemd service runs sandboxed (read-only system, no home folders, no capabilities).
+
+### Changed
+
+- `install.sh --version` is now `--release vX.Y.Z` (`--version` still works).
+- Runs and `--check` refuse a value of the wrong type (`"false"` in quotes, a `parents` that
+  isn't a list of card names, a `max_*`, `unifi_os` or `verify_tls` of the wrong kind) and an
+  alert address without `https://` or `http://`. `--check` also refuses a bad
+  `names.direction` or `names.name_from`, as runs did. One failing job no longer hides the
+  checks of the others.
+- `--setup` replaces `config.toml` and `sync.env` only when both are written; on an error
+  nothing is replaced. After "is it UniFi OS?" it asks for the API key again too.
+- The installer refuses a Docker folder others can write, and checks that the service user
+  can read a CA file the config names (a full path the sandboxed service can see).
+- Control characters, bidi overrides and characters that can't be printed in names and server
+  answers are shown as `?`; server answers in errors and alerts are cut to 200 characters.
+
+### Fixed
+
+- VLAN tags UniFi's API refuses (outside 2-4000) are skipped with a note instead of failing
+  every run; so is a network whose fallback name is taken too.
+- A secret in an environment variable with a line break is refused, naming the variable,
+  instead of showing up in errors and alerts.
+- The old names direction stops when OPNsense's host model is empty.
+- The setup asks for the VLAN cards by hand when OPNsense's answer is malformed.
+- A name with a character that can't be printed no longer stops every run.
+- A CA file that can't be read is named in the error.
+- A bad alert address no longer shows up whole (with its topic or ping key) in the log.
+- The setup's kept `sync.env.bak` is no more readable than the new `sync.env`.
+
+## [0.1.0] - 2026-12-08
+
+First release. Tested against fake servers only, not yet against a real OPNsense or UniFi.
+
+### Added
+
+- Three sync jobs, each one can be switched off:
+  - `vlans`: OPNsense VLANs become UniFi Third-party Gateway networks, with optional DHCP Guarding.
+  - `names`: OPNsense Dnsmasq Hosts entries name the devices in UniFi.
+  - `aliases`: `#tags` in UniFi client notes become OPNsense MAC aliases (off by default).
+- Dry run by default; `--apply` makes the changes. Safety stops for too many changes or
+  deletes, or an empty source.
+- Alerts through ntfy and healthchecks.io.
+- `--setup`: a guided setup that writes `config.toml` and `sync.env`.
+- `--check`: checks the sign-ins and privileges, changes nothing.
+- `--env-file` and `--version`.
+- `install.sh`: installs a release, checked against `SHA256SUMS`, as an LXC systemd timer, a
+  Docker Compose service, or an OPNsense cron job.
+
+[Unreleased]: https://github.com/hfustercabre/sync-opnsense-unifi/compare/v0.3.2...HEAD
+[0.3.2]: https://github.com/hfustercabre/sync-opnsense-unifi/releases/tag/v0.3.2
