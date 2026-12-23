@@ -8,8 +8,8 @@ versions: [Semantic Versioning](https://semver.org/).
 ### Added
 
 - New job `joins` (off by default): one ntfy message when UniFi sees devices without a Hosts entry, with
-  name, MAC address, address and network. `exclude_networks` leaves networks out. A code in the client's
-  UniFi note remembers who it told of.
+  name, MAC address, address and network. `exclude_networks` leaves networks out; while UniFi has no network
+  with one of those names, no message is sent. A code in the client's UniFi note remembers who it told of.
 - New job `wifi` (off by default): a note when a Wi-Fi name is on another UniFi network than you expect,
   missing or turned off. Needs a UniFi API key.
 - VLANs: `default_name` compares the name of UniFi's default network with OPNsense's interface: a note
@@ -27,6 +27,8 @@ versions: [Semantic Versioning](https://semver.org/).
 - The note about a UniFi network without an OPNsense VLAN says what still uses it: Wi-Fi names, UniFi
   devices and clients.
 - A UniFi network whose VLAN is in `exclude_tags` is noted as left out also when OPNsense doesn't have the VLAN.
+- `--check` points to `verify_tls`, not to the address, when a server's certificate is refused.
+- `--check` fails when the names job can't read UniFi's connected clients or client groups, as its runs would.
 
 ## [0.3.2] - 2026-12-23
 
