@@ -46,8 +46,9 @@ Without an API key everything goes through the classic API with a username + pas
 - A UniFi API key: UniFi Network → Settings → Control Plane → **Integrations** → Create API Key,
   made by an admin who may change settings (a key has its admin's rights at most).
   With a key, the `vlans` job needs UniFi Network 10.0 or later.
-  Only if the key is refused for client names: a local-only admin (Site Admin, no two-step login;
-  a UniFi Fabric member takes API keys only).
+  Only if the key is refused on the classic API (client names and notes, `default_name = "rename"`,
+  `delete_unused`): a local-only admin (Site Admin, no two-step login; a UniFi Fabric member takes API
+  keys only).
 - Self-hosted Network Application (`https://<address>:8443`; its last version is 10.6, UniFi OS
   Server replaces it): no API key; a local admin (username + password). DHCP Guarding,
   `delete_unused` and the `wifi` job are not available. If the login takes it for UniFi OS (or the
@@ -70,8 +71,8 @@ Or by hand: `cp config.example.toml config.toml`, edit it, and set `OPN_KEY`, `O
 `-c FILE` picks the config file (default: `$UNIFI_OPN_SYNC_CONFIG`, else `config.toml` in the
 current folder).
 
-To learn whether a UniFi key may make changes, `--check` reads its admin's role and asks for a new
-network without any fields, which UniFi must refuse.
+To learn whether a UniFi key may make changes, `--check` (and the `joins` job before it sends a message)
+reads its admin's role and asks for a new network without any fields, which UniFi must refuse.
 
 Exit codes: `0` done (or dry run), `1` error (cannot connect, refused, bad config, no job
 switched on; `--check`: a FAIL line), `2` stopped by a safety check (too many changes or deletes,
@@ -102,7 +103,8 @@ certificate:
 1. Save the server's certificate (or the CA that signed it) as a PEM file, e.g. from the
    browser's certificate viewer, or OPNsense's System → Trust.
 2. Set `verify_tls = "<the file's full path>"` in that server's section (Docker, LXC and
-   OPNsense: see the notes under Install).
+   OPNsense: see the notes under Install). A Docker container trusts only its own list of CAs: it can
+   refuse a certificate the setup found valid on the host; give it the CA file.
 3. Write the `url` with a name the certificate holds (an IP address works only if the
    certificate lists it), then run `--check`.
 
@@ -125,11 +127,14 @@ character in the address.
 ### New devices
 
 `enabled = true` in `[joins]` sends one ntfy message per run about the UniFi clients that have no Hosts
-entry and that it hasn't told of yet: name, MAC address, address and network. The first one lists all
-those already there; past ntfy's 4,096 bytes it ends with how many more, and the run's output has them all.
+entry with their MAC address and that it hasn't told of yet: name, MAC address, address and network. The
+first one lists all those already there; past ntfy's 4,096 bytes it ends with how many more, and the run's
+output has them all.
 
 - `exclude_networks = ["Visitors"]` leaves out the devices on these UniFi networks. A device whose
-  network UniFi doesn't tell yet then waits. A name UniFi no longer has gets a note.
+  network UniFi doesn't tell yet then waits. When UniFi has no network with one of these names (you renamed
+  it), a note says so and no message is sent until you change the name here.
+- A client you added in UniFi that has never connected is told of when it does.
 - It remembers a device by a code in its UniFi note, like `unifi-seen:5bed85bd`: leave it there. It
   goes once the device has a Hosts entry. A connected device UniFi keeps no record of (a static address)
   is added to its client list, without a name, for the code.
@@ -255,7 +260,11 @@ says what still uses it: Wi-Fi names, UniFi devices, and clients last seen on it
 - **This also deletes an unused network you made by hand in UniFi.** Put its VLAN number in `exclude_tags`
   to keep it.
 - UniFi doesn't list everything: a VLAN that only a switch's trunk port carries shows no use, and a device
-  UniFi never saw isn't counted. Read the dry run first.
+  UniFi never saw isn't counted; a Wi-Fi password or RADIUS server that puts devices on another network than
+  the Wi-Fi's own may not show either. Read the dry run first.
+- When a VLAN gets another number in OPNsense, its new UniFi network is called like "Sensors (VLAN 60)" while
+  the old one still has the name. The next run after the old one is gone renames it; with `rename = false`,
+  rename it in UniFi.
 - Never deleted: the default network, one that isn't a Third-party Gateway network, one left out by `parents`
   or `exclude_tags`, one where a list can't be read, and any when OPNsense shows no VLAN on your cards.
   Deletions count toward `max_deletes`.
