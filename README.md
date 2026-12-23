@@ -7,9 +7,11 @@ UniFi server. Signing in to them and writing changes are not tested yet.
 
 | Job | Direction | What happens |
 |---|---|---|
-| `vlans` | OPNsense → UniFi | Each VLAN on OPNsense's LAN card becomes a **Third-party Gateway** network in UniFi with the same number and name. Optional **DHCP Guarding** (only OPNsense may hand out addresses). UniFi networks are never deleted. |
+| `vlans` | OPNsense → UniFi | Each VLAN on the OPNsense card(s) you name becomes a **Third-party Gateway** network in UniFi with the same number and name. Optional **DHCP Guarding** (only OPNsense may hand out addresses). Optional too: the default network's name, and deleting unused networks (Networks and Wi-Fi). |
 | `names` | OPNsense → UniFi (default) | **OPNsense owns the names.** Each Dnsmasq **Hosts** entry (reservation: name, MAC address, address) gives its name to that device in UniFi's client list. Devices UniFi hasn't seen yet are added already named. Devices without a Hosts entry are left alone, unless `clear_names` is on (Day to day). |
 | `aliases` | UniFi → OPNsense (off by default) | `#tags` in a client's UniFi **note** (e.g. `#tv #printer`) become OPNsense firewall aliases of type MAC: `unifi_tv`, `unifi_printer`. `#nodns` and `ignore_tag` make no alias. |
+| `joins` | UniFi → ntfy (off by default) | A message when UniFi sees a device that has no Hosts entry (Alerts). |
+| `wifi` | a check of UniFi (off by default) | A note when a Wi-Fi name is on another network than you expect. It changes nothing (Networks and Wi-Fi). |
 
 Alias members are whoever UniFi admins tag, and MAC addresses can be spoofed: use these aliases
 to block or group devices, not to grant access.
@@ -29,11 +31,11 @@ in the code as `names.direction = "unifi_to_opnsense"`, kept for a future two-wa
 |---|---|---|
 | Path | `/proxy/network/integration/v1/…` | `/proxy/network/api/s/<site>/…` |
 | Documented | yes | no (what the UniFi web page uses) |
-| Used for | networks (`vlans` job) | client names and notes (`names`, `aliases`) |
+| Used for | networks (`vlans` job), Wi-Fi names (`wifi`) | client names and notes (`names`, `aliases`, `joins`), the default network's name |
 | Sign-in | API key | the same API key; if refused, a local admin username + password |
 
 Without an API key everything goes through the classic API with a username + password
-(DHCP Guarding is then not available).
+(DHCP Guarding, `delete_unused` and the `wifi` job are then not available).
 
 ## Requirements
 
@@ -47,9 +49,9 @@ Without an API key everything goes through the classic API with a username + pas
   Only if the key is refused for client names: a local-only admin (Site Admin, no two-step login;
   a UniFi Fabric member takes API keys only).
 - Self-hosted Network Application (`https://<address>:8443`; its last version is 10.6, UniFi OS
-  Server replaces it): no API key; a local admin (username + password). DHCP Guarding is not
-  available. If the login takes it for UniFi OS (or the reverse), set `unifi_os = false` (or
-  `true`) in `[unifi]`; the default `"auto"` asks the server.
+  Server replaces it): no API key; a local admin (username + password). DHCP Guarding,
+  `delete_unused` and the `wifi` job are not available. If the login takes it for UniFi OS (or the
+  reverse), set `unifi_os = false` (or `true`) in `[unifi]`; the default `"auto"` asks the server.
 
 ## Run
 
@@ -90,10 +92,12 @@ Before each `--apply`, run the same without it and read the list of changes:
 
 ## TLS
 
-The setup writes `verify_tls = false` for both servers, and `--check` notes it: any certificate
-is accepted. A device on the LAN that gets between the sync and a server (ARP or DNS spoofing)
-could then read the OPNsense key and secret and the UniFi key or password, and answer in the
-server's place. To check the certificate:
+The setup tests each address before it asks for a key or password. If the certificate is valid for
+that address, it checks it from then on and writes `verify_tls = true`; if not (a self-signed one),
+it says so and writes `verify_tls = false`, which `--check` notes: any certificate is accepted. A
+device on the LAN that gets between the sync and a server (ARP or DNS spoofing) could then read the
+OPNsense key and secret and the UniFi key or password, and answer in the server's place. To check the
+certificate:
 
 1. Save the server's certificate (or the CA that signed it) as a PEM file, e.g. from the
    browser's certificate viewer, or OPNsense's System → Trust.
@@ -110,12 +114,31 @@ Basic Constraints): a home-made certificate that worked on 3.11 can be refused; 
 
 ## Alerts
 
-In `[alerts]`: `ntfy_url` gets a message when a run fails or stops; `healthchecks_url` gets a
-ping after every run (`…/fail` when it failed), so a run that stops happening is noticed too.
+In `[alerts]`: `ntfy_url` gets a message when a run fails or stops, and the `joins` job's;
+`healthchecks_url` gets a ping after every run (`…/fail` when it failed), so a run that stops
+happening is noticed too.
 Its text says how the run ended: `ok`, `ok: dry run, 3 change(s) not made`, with `(forced)` when
 `--force` let it past a limit.
 Write an international host name in its `xn--…` form; percent-encode any other non-ASCII
 character in the address.
+
+### New devices
+
+`enabled = true` in `[joins]` sends one ntfy message per run about the UniFi clients that have no Hosts
+entry and that it hasn't told of yet: name, MAC address, address and network. The first one lists all
+those already there; past ntfy's 4,096 bytes it ends with how many more, and the run's output has them all.
+
+- `exclude_networks = ["Visitors"]` leaves out the devices on these UniFi networks. A device whose
+  network UniFi doesn't tell yet then waits. A name UniFi no longer has gets a note.
+- It remembers a device by a code in its UniFi note, like `unifi-seen:5bed85bd`: leave it there. It
+  goes once the device has a Hosts entry. A connected device UniFi keeps no record of (a static address)
+  is added to its client list, without a name, for the code.
+- The code is written after the message: when ntfy fails, the next run tries again. A dry run prints
+  the message and sends nothing.
+- Without `ntfy_url`, or with an empty Hosts list, it does nothing and says so.
+- Phones and laptops can change their private Wi-Fi address: each new one is a new device.
+- Whoever knows the ntfy topic can read these names and addresses: pick one that is hard to guess, or set
+  `ntfy_token`.
 
 ## Where to run it
 
@@ -142,7 +165,8 @@ the URL above.)
 
 The installer downloads the files of one release, checks them against its `SHA256SUMS`, puts
 them in place and, the first time, starts the guided setup: addresses, keys (hidden), site,
-jobs, the LAN cards carrying the VLANs, alerts. Each sign-in is tested as you go. Then it runs
+jobs, the cards carrying the VLANs, alerts, and the optional checks with the networks and Wi-Fi names it
+finds. Each sign-in is tested as you go. Then it runs
 the check and one dry run, and starts the 10-minute runs only if the check passed and the script
 takes `SYNC_ARGS` (on a later run of the installer, it checks again first). Its last lines say how to run one
 now, read the logs and switch to `--apply` (or that it is on).
@@ -216,6 +240,36 @@ uv run --no-project --with "$(grep -o '^hypothesis==[0-9.]*' requirements-ci.txt
     python3 -m unittest -v test_properties.py
 ```
 
+## Networks and Wi-Fi
+
+**The default network's name.** `default_name` in `[vlans]` compares UniFi's default network (the one
+without a VLAN) with OPNsense's interface on the card that carries the VLANs: `"warn"` adds a note when the
+names differ, `"rename"` gives UniFi's OPNsense's name, `"off"` (the default) does nothing. With several
+cards in `parents`, `default_card` says which one. It never takes a name another UniFi network has. After a
+rename it reads the network again, and stops with an error if anything but the name changed.
+
+**Networks OPNsense no longer has.** A Third-party Gateway network without an OPNsense VLAN gets a note that
+says what still uses it: Wi-Fi names, UniFi devices, and clients last seen on it. `delete_unused = true` in
+`[vlans]` deletes it when all of these show nothing.
+
+- **This also deletes an unused network you made by hand in UniFi.** Put its VLAN number in `exclude_tags`
+  to keep it.
+- UniFi doesn't list everything: a VLAN that only a switch's trunk port carries shows no use, and a device
+  UniFi never saw isn't counted. Read the dry run first.
+- Never deleted: the default network, one that isn't a Third-party Gateway network, one left out by `parents`
+  or `exclude_tags`, one where a list can't be read, and any when OPNsense shows no VLAN on your cards.
+  Deletions count toward `max_deletes`.
+
+**Wi-Fi names.** `[wifi]` holds the network you expect each Wi-Fi name on, and each run adds a note when one is
+on another, missing or turned off. The setup can save the current state. A name used by several Wi-Fi
+networks takes a list:
+
+```toml
+[wifi]
+enabled = true
+networks = { "Office Wi-Fi" = "Office", "Two bands" = ["Office", "Sensors"] }
+```
+
 ## Day to day
 
 - Add a device = add its Hosts entry in OPNsense (name, MAC address, address). After the next
@@ -224,7 +278,8 @@ uv run --no-project --with "$(grep -o '^hypothesis==[0-9.]*' requirements-ci.txt
 - Add `#name=Meeting room TV` to it to use that name in UniFi instead of the host name (up to the
   next `#` or the end).
 - A device reserved in two networks (two Hosts entries, one MAC address) gets the name of the entry
-  with the address UniFi last saw it at, else of the one in the same /24. UniFi may know no address
+  with the address UniFi last saw it at, else of the one in the same network: a /24, unless `networks` in
+  `[names]` says otherwise (`networks = ["172.16.0.0/16"]`). UniFi may know no address
   for a wired device: then its DHCP lease decides, or other devices' in the OPNsense interface named like
   the network UniFi saw it in. If that doesn't leave one name, it is skipped with a note: add `#nounifi`
   to one entry, or the same `#name=…` to both.
