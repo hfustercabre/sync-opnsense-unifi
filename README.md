@@ -43,8 +43,13 @@ Without an API key everything goes through the classic API with a username + pas
 - An OPNsense API key: System → Access → Users → a dedicated user (for example `unifisync`) with
   only the privileges it needs (**Services: Dnsmasq DNS/DHCP: Settings**, **Interfaces: VLAN**,
   plus **Firewall: Alias: Edit** if the aliases job is on), then **API keys → +**.
-- A UniFi API key: UniFi Network → Settings → Control Plane → **Integrations** → Create API Key,
-  made by an admin who may change settings (a key has its admin's rights at most).
+- OPNsense 26.7 can cut off answers over 64 KiB, such as a list of some 200 Hosts entries
+  ([core issue 11312](https://github.com/opnsense/core/issues/11312)). The sync then asks again, three times in all.
+  If a run still ends with "the answer was cut off" and you chose the web interface's SSL ciphers by hand, go back to
+  the default ones (26.7.1 or later), or set the tunable `kern.ipc.tls.enable` to `0` and restart the web interface.
+- A UniFi API key: UniFi Network → **Integrations** (before Network 11: Settings → Control Plane →
+  Integrations) → Create API Key. Only a Super Admin can make one, and it has its admin's rights at most. With an
+  end date, the runs fail from that day on. A key made at unifi.ui.com doesn't work here.
   With a key, the `vlans` and `wifi` jobs need UniFi Network 10.0 or later.
   Only if the key is refused on the classic API (client names and notes, `default_name = "rename"`,
   `delete_unused`): a local-only admin (Site Admin, no two-step login; a UniFi Fabric member takes API
@@ -79,8 +84,9 @@ Exit codes: `0` done (or dry run), `1` error (cannot connect, refused, bad confi
 switched on; `--check`: a FAIL line), `2` stopped by a safety check (too many changes or deletes,
 every alias emptied, empty source), `64` wrong option, `130` `--setup` stopped (Ctrl-C or end of input), `143`
 stopped by SIGTERM (time limit or stop). Use `--force` only after reading the list of changes.
-When the `joins` or `wifi` job can't do its check, the other jobs' changes are made first, then the run ends with
-`1`; a list its sign-in may not read, or a UniFi Network before 10.0 (`wifi`), is only a note.
+When UniFi refuses a VLAN's network or a client's name, or the `joins` or `wifi` job can't do its check, the other
+changes are made first, then the run ends with `1`; a list its sign-in may not read, or a UniFi Network before 10.0
+(`wifi`), is only a note.
 
 ### First real run
 
@@ -114,8 +120,14 @@ certificate:
 Behind a reverse proxy with a valid certificate, `verify_tls = true` works with the proxy's name in
 `url` (not tested through a proxy yet).
 
-Python 3.13 and later check certificates more strictly (an Authority Key Identifier, critical
-Basic Constraints): a home-made certificate that worked on 3.11 can be refused; make a new one.
+OPNsense's own certificate names only the firewall's full name, not its address. It lasts 397 days and isn't renewed
+by itself: renew it before then, and save the new one in the file. With a certificate from your own CA
+(System → Trust) and that CA's file in `verify_tls`, a renewed one needs nothing here.
+
+Python 3.13 and later (the Docker image too) check certificates more strictly (an Authority Key Identifier, critical
+Basic Constraints): a home-made certificate that worked on 3.11 can be refused; make a new one. UniFi's own
+(`unifi.local`) can be refused too, even as its own CA file: give UniFi another certificate, or leave
+`verify_tls = false`.
 
 ## Alerts
 
@@ -146,6 +158,8 @@ first one lists all those already there; past ntfy's 4,096 bytes it ends with ho
   is added to its client list, without a name, for the code.
 - The code is written after the message: when ntfy doesn't answer, the next run tries again; when it refuses
   the message (a wrong token), the run fails. A dry run prints the message and sends nothing.
+- In a run where UniFi refuses to make or rename a network no message is sent, and the run fails; the next one tries
+  again.
 - With about 1,000 devices in the first message, writing the codes can take longer than a run may (5 minutes):
   the next runs tell of the rest again.
 - With two OPNsense on one UniFi site, each leaves out the other's networks here.
@@ -260,18 +274,18 @@ uv run --no-project --with "$(grep -o '^hypothesis==[0-9.]*' requirements-ci.txt
 without a VLAN) with OPNsense's interface on the card that carries the VLANs: `"warn"` adds a note when the
 names differ, `"rename"` gives UniFi's OPNsense's name, `"off"` (the default) does nothing. With several
 cards in `parents`, `default_card` says which one. It never takes a name another UniFi network has. After a
-rename it reads the network again, and stops with an error if anything but the name changed.
+rename it reads the network again, and stops with an error if anything but the name changed (or what UniFi
+changes itself the first time: `setting_preference` added, a `dhcpdv6_enabled` that is off left out).
 
 **Networks OPNsense no longer has.** A Third-party Gateway network without an OPNsense VLAN gets a note that
-says what still uses it: Wi-Fi names, UniFi devices, and clients last seen on it. `delete_unused = true` in
-`[vlans]` deletes it when all of these show nothing.
+says what still uses it: Wi-Fi names, UniFi devices, switch port profiles, and clients last seen on it.
+`delete_unused = true` in `[vlans]` deletes it when all of these show nothing.
 
 - **This also deletes an unused network you made by hand in UniFi.** Put its VLAN number in `exclude_tags`
   to keep it.
 - UniFi doesn't list everything: a VLAN that only a switch's trunk port carries shows no use, and a device
   UniFi never saw isn't counted, nor one that has left and whose network UniFi never stored (many old records
-  have none); a Wi-Fi password or RADIUS server that puts devices on another network than the Wi-Fi's own may
-  not show either. Read the dry run first.
+  have none); a network that only a RADIUS server puts Wi-Fi devices on may not show either. Read the dry run first.
 - When a VLAN gets another number in OPNsense, its new UniFi network is called like "Sensors (VLAN 60)" while
   the old one still has the name. The next run after the old one is gone renames it; with `rename = false`,
   rename it in UniFi. Until then "Sensors" in `exclude_networks` and `[wifi]` means both, unless OPNsense has the
@@ -288,13 +302,16 @@ says what still uses it: Wi-Fi names, UniFi devices, and clients last seen on it
 
 **Wi-Fi names.** `[wifi]` holds the network you expect each Wi-Fi name on, and each run adds a note when one is
 on another, missing or turned off. The setup can save the current state. A name used by several Wi-Fi
-networks takes a list:
+networks takes a list, which can also hold the networks its further passwords lead to:
 
 ```toml
 [wifi]
 enabled = true
 networks = { "Office Wi-Fi" = "Office", "Two bands" = ["Office", "Sensors"] }
 ```
+
+For a Wi-Fi with further passwords the script may have to read its whole record in UniFi, passwords too: it uses
+only the networks in it, and never shows or saves the rest.
 
 ## Day to day
 
