@@ -14,9 +14,29 @@ versions: [Semantic Versioning](https://semver.org/).
   old password, that is one failed sign-in per run. Correct it, or take it out if no job needs it.
 - With the `vlans` job off, `joins` and `wifi` can need OPNsense's VLANs to tell which network a name means. If the
   API user lacks **Interfaces: VLAN** (it is in the README's list), they then say "not checked".
+- While UniFi refuses to make or rename a network, also the default one with `default_name = "rename"`, the `joins`
+  message waits, and a run that has one to send fails. Correct the name in OPNsense.
+
+### Changed
+
+- A VLAN's network or a client name that UniFi refuses no longer stops the run: a warning, the other changes are made,
+  and the run still fails at its end.
 
 ### Fixed
 
+- An OPNsense list that arrives cut off is asked for again, three times in all, and the error says so (OPNsense 26.7
+  can cut off answers over 64 KiB).
+- `delete_unused` keeps a network that only one of a Wi-Fi name's further passwords leads to; `[wifi]` can list it.
+- `delete_unused` keeps a network that a switch port profile has as its native or voice network. UniFi let it be
+  deleted, and put the profile's ports on the default network with every VLAN allowed.
+- `default_name = "rename"` no longer fails when UniFi, saving the network, adds its `setting_preference` or leaves
+  out a `dhcpdv6_enabled` that is off (Network 11.1.61 does both).
+- `--check` no longer fails when UniFi can't tell what uses one network (Network 11.1.56 and 11.1.58 answer HTTP 500
+  for some); when it can't for any, a note says so.
+- `--check` without an API key says when UniFi has no site called `unifi.site`, with the sites it has.
+- `--check` says to renew an expired certificate, and to replace one that Python 3.13 or later refuses (UniFi's own,
+  for one).
+- README, setup and `--check` say where Network 11 makes API keys and that it takes a Super Admin.
 - "Sensors" in `exclude_networks` or `[wifi]` no longer also means "Sensors (VLAN 60)" while another network is
   called just "Sensors": to leave out both, list both. It still means both when OPNsense no longer has that other
   network's VLAN, as after a VLAN got another number. The run that gives the name to another network says so.
