@@ -1741,6 +1741,8 @@ class FakeUniFi(Quiet):
             st["onets"].append(net)
             return self._send(net, 201)
         if path.startswith(base + "/") and path.endswith("/references") and method == "GET":
+            if any(n["id"] == path.split("/")[-2] and n.get("default") for n in st["onets"]):    # as Network 11.1.61
+                return self._send({"statusCode": 500, "message": "Unexpected error"}, 500)
             return self._send({"referenceResources": st.get("references", {}).get(path.split("/")[-2], [])})
         if path.startswith(base + "/"):
             nid = path.rsplit("/", 1)[1]
@@ -7081,6 +7083,23 @@ class OldNetworks(Shapes):
         self.go("--apply", vlans=self.on)
         self.assertNotIn("Altbau", self.left())
 
+    def test_a_connected_client_counts_by_its_vlan(self):
+        # UniFi can name another network for hours, or none; the VLAN beside it is right.
+        mac = "02:00:00:00:01:02"
+        self.client("c2", mac, on="d")
+        for vlan, on in ((318, "Standard"), ("318", "Standard"), (318, "")):
+            with self.subTest(vlan=vlan, on=on):
+                FakeUniFi.state["connected"] = [unifi_connected("c2", mac, network=on, vlan=vlan)]
+                self.assertIn("Still used by: 1 client last seen", self.go("--apply", vlans=self.on))
+                self.assertIn("Altbau", self.left())
+        for vlan in (0, 1, 4095, True, None, "", "x", "\u00b2", [205]):          # untagged, or no VLAN at all
+            with self.subTest(vlan=vlan):
+                FakeUniFi.state["connected"] = [unifi_connected("c2", mac, vlan=vlan)]
+                self.assertIn("Not known: the network of 1 connected client. Left as is", self.go("--apply", vlans=self.on))
+        FakeUniFi.state["connected"] = [unifi_connected("c2", mac, vlan=205)]      # on another one, by its VLAN alone
+        self.go("--apply", vlans=self.on)
+        self.assertNotIn("Altbau", self.left())
+
     def test_a_client_with_the_networks_id_from_before_a_move_counts(self):
         FakeUniFi.state["nets"][-1]["legacy_id"] = uuid_for("alt legacy")
         self.client("c2", "02:00:00:00:01:02", network_id=uuid_for("alt legacy"))
@@ -7374,6 +7393,45 @@ class Joins(Shapes):
         self.assertEqual((self.note(self.B), self.note(self.C)), (None, None))
         self.go("--apply")                                                         # none left out: no waiting
         self.assertIn(f"{self.C}, no address known, network not known", self.sent()[0][1])
+
+    def test_a_connected_devices_network_goes_by_its_vlan(self):
+        # UniFi can name another network for hours, in its record too.
+        self.client("c", self.C, on="d")
+        static, new = "02:00:00:00:03:04", "02:00:00:00:03:05"                    # UniFi keeps no record of these
+        FakeUniFi.state["connected"] = [
+            unifi_connected("a", self.A, "172.18.6.20", "Werkstatt", vlan=206),
+            unifi_connected("c", self.C, "172.18.5.30", "Standard", vlan=205, network_id=uuid_for("d")),
+            unifi_connected("s", static, "172.18.5.31", "Standard", vlan=205), unifi_connected("n", new, vlan=206)]
+        out = self.go("--apply", joins={"enabled": True, "exclude_networks": ["Werkstatt"]})
+        text = (f"tablet ({self.B}), 172.18.6.7, Hofladen\nWaage ({self.A}), 172.18.6.20, Hofladen\n"
+                f"{new}, no address known, Hofladen")
+        self.assertEqual(self.sent(), [("3 devices without a Hosts entry", text)])
+        self.assertNotIn("doesn't tell yet", out)
+        self.assertIsNone(self.note(self.C))
+        FakeUniFi.state["connected"][1]["vlan"] = 207                             # no UniFi network has it
+        self.go("--apply")
+        self.assertIn(f"{self.C}, 172.18.5.30, Standard", self.sent()[0][1])
+
+    def test_an_address_from_before_the_vlan_is_not_told(self):
+        # The VLAN says it is on another network than the last address UniFi has for it.
+        self.client("c", self.C, last_ip="172.18.0.5", last_connection_network_id=uuid_for("d"),
+                    last_connection_network_name="Standard")
+        for live, line in ((unifi_connected("c", self.C, vlan=205), "no address known, Werkstatt"),
+                           (unifi_connected("c", self.C, network="Standard", vlan=205, network_id=uuid_for("d")),
+                            "no address known, Werkstatt"),
+                           (unifi_connected("c", self.C, "172.18.5.6", "Standard", vlan=205), "172.18.5.6, Werkstatt"),
+                           (unifi_connected("c", self.C, network="Standard"), "172.18.0.5, Standard")):
+            with self.subTest(line=line):
+                FakeUniFi.state["connected"] = [live]
+                self.assertIn(f"{self.C}, {line}", self.go())
+        # A network made again: the old id, but the same name.
+        FakeUniFi.state["users"][-1].update(last_connection_network_id=uuid_for("gone"), last_connection_network_name="Werkstatt",
+                                            last_ip="172.18.5.7")
+        FakeUniFi.state["connected"] = [unifi_connected("c", self.C, vlan=205)]
+        self.assertIn(f"{self.C}, 172.18.5.7, Werkstatt", self.go())
+        # Its last network was called so before, and is another one by its id.
+        FakeUniFi.state["users"][-1].update(last_connection_network_id=uuid_for("g"), last_ip="172.18.6.7")
+        self.assertIn(f"{self.C}, no address known, Werkstatt", self.go())
 
     def test_a_left_out_network_made_again(self):
         # The record has the first one's id: only the name it carries tells.
@@ -7725,6 +7783,17 @@ class CheckNew(Shapes):
                      "client groups readable", "networks readable", "client notes"):
             self.assertIn(said, out)
         self.assertEqual(FakeAlerts.got, [])
+
+    def test_what_uses_a_network_is_asked_of_one_that_can_be_deleted(self):
+        # UniFi can't say it of its default network, and no run asks.
+        asked = lambda: [p for _, p in FakeUniFi.official_calls if p.endswith("/references")]
+        self.go("--check")
+        self.assertEqual(len(asked()), 1)
+        self.assertIn(uuid_for("w official"), asked()[0])
+        FakeUniFi.official_calls.clear()
+        FakeUniFi.state["onets"][1]["management"] = "GATEWAY"                     # none that can be deleted
+        self.assertNotIn("what uses a network", self.go("--check"))
+        self.assertEqual(asked(), [])
 
     def test_each_refusal_fails(self):
         for opn, off, classic, said in ((("interfaces/vlan_settings/get_item",), (), (), "FAIL  OPNsense"),
