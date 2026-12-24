@@ -5,6 +5,27 @@ versions: [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Updating
+
+- `exclude_networks = ["Sensors"]` with both "Sensors" and "Sensors (VLAN 60)" in UniFi: list both before the first
+  run, or its message tells of the devices on the second one. Not needed if OPNsense no longer has the first one's VLAN.
+- From 0.3.2 or earlier: since 0.4.0 the `vlans` job alone also reads UniFi's clients while UniFi has a network
+  OPNsense lacks. If UniFi refuses the API key there, each run signs in with the local admin in the config: with an
+  old password, that is one failed sign-in per run. Correct it, or take it out if no job needs it.
+- With the `vlans` job off, `joins` and `wifi` can need OPNsense's VLANs to tell which network a name means. If the
+  API user lacks **Interfaces: VLAN** (it is in the README's list), they then say "not checked".
+
+### Fixed
+
+- "Sensors" in `exclude_networks` or `[wifi]` no longer also means "Sensors (VLAN 60)" while another network is
+  called just "Sensors": to leave out both, list both. It still means both when OPNsense no longer has that other
+  network's VLAN, as after a VLAN got another number. The run that gives the name to another network says so.
+- `delete_unused` keeps a network "Sensors (VLAN 60)" that alone stands for a "Sensors" in `exclude_networks`.
+- `--setup` goes on when UniFi's clients can't be read for an option: it says why, and leaves the option off.
+- `--setup` saves the names its renames give the networks, also one that is free only after another network's rename.
+  `default_name = "rename"` takes such a name in the same run.
+- `--setup` says why when it skips `delete_unused`, the default network's name or the Wi-Fi check.
+
 ## [0.4.0] - 2026-12-24
 
 ### Updating

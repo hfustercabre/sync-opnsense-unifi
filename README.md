@@ -48,7 +48,8 @@ Without an API key everything goes through the classic API with a username + pas
   With a key, the `vlans` and `wifi` jobs need UniFi Network 10.0 or later.
   Only if the key is refused on the classic API (client names and notes, `default_name = "rename"`,
   `delete_unused`): a local-only admin (Site Admin, no two-step login; a UniFi Fabric member takes API
-  keys only).
+  keys only). The `vlans` job alone then signs in with it too, in each run while UniFi has a network
+  OPNsense lacks (to say which clients use it): an old password is one failed sign-in per run.
 - Self-hosted Network Application (`https://<address>:8443`; its last version is 10.6, UniFi OS
   Server replaces it): no API key; a local admin (username + password). DHCP Guarding,
   `delete_unused` and the `wifi` job are not available. If the login takes it for UniFi OS (or the
@@ -135,8 +136,8 @@ first one lists all those already there; past ntfy's 4,096 bytes it ends with ho
 
 - `exclude_networks = ["Visitors"]` leaves out the devices on these UniFi networks. A device whose
   network UniFi has never told then waits. When UniFi has no network with one of these names (you renamed
-  it), a note says so and no message is sent until you change the name here. A run that is about to rename one
-  says it too.
+  it), a note says so and no message is sent until you change the name here. A run that is about to rename one,
+  or to give its name to another network, says it too.
 - UniFi can name the wrong network for a device. While it is connected, its VLAN decides if UniFi tells it (on
   Wi-Fi); once it has left, only UniFi's record is known, so a device you leave out can still be told of.
 - A client you added in UniFi that has never connected is told of when it does.
@@ -268,11 +269,16 @@ says what still uses it: Wi-Fi names, UniFi devices, and clients last seen on it
 - **This also deletes an unused network you made by hand in UniFi.** Put its VLAN number in `exclude_tags`
   to keep it.
 - UniFi doesn't list everything: a VLAN that only a switch's trunk port carries shows no use, and a device
-  UniFi never saw isn't counted; a Wi-Fi password or RADIUS server that puts devices on another network than
-  the Wi-Fi's own may not show either. Read the dry run first.
+  UniFi never saw isn't counted, nor one that has left and whose network UniFi never stored (many old records
+  have none); a Wi-Fi password or RADIUS server that puts devices on another network than the Wi-Fi's own may
+  not show either. Read the dry run first.
 - When a VLAN gets another number in OPNsense, its new UniFi network is called like "Sensors (VLAN 60)" while
   the old one still has the name. The next run after the old one is gone renames it; with `rename = false`,
-  rename it in UniFi. Until then `exclude_networks` and `[wifi]` take both for "Sensors".
+  rename it in UniFi. Until then "Sensors" in `exclude_networks` and `[wifi]` means both, unless OPNsense has the
+  old number again or it is in `exclude_tags`: then list both. An old one that `exclude_networks` names is yours
+  to delete.
+- Two VLANs with the same description in OPNsense get such names too, for good. There "Sensors" means only the
+  network called just that: list each one you mean.
 - Never deleted: the default network, one that isn't a Third-party Gateway network, one left out by `parents`
   or `exclude_tags`, one named in `exclude_networks` while `[joins]` is on, one where a list can't be read, and any when
   OPNsense shows no VLAN on your cards or UniFi doesn't tell a connected device's network or VLAN (yet).
