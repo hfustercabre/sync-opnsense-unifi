@@ -89,7 +89,7 @@ SEEN_MARK_RE = re.compile(rf"(?:^|\s){SEEN_MARK}([0-9a-f]{{8}})(?![\w:])")
 ALIAS_MARK = "managed by unifi-sync"
 SKIP_TAG = "#nounifi"              # in an OPNsense Hosts description: don't copy this name to UniFi
 NAME_TAG_RE = re.compile(r"#name=([^#\r\n]*)", re.IGNORECASE)     # there too: the name for UniFi, up to the next #
-GIVEN_VLAN_RE = re.compile(r" \(vlan [0-9]+\)$")   # what plan_vlans adds to a name another network has, as compared
+GIVEN_VLAN_RE = re.compile(r" \(vlan ([0-9]{1,4})\)$")   # what plan_vlans adds to a name another network has, as compared
 TAG_RE = re.compile(r"#(\S+)")                 # a tag runs up to whitespace; a trailing , ; . is no part
 WORD_TAG_RE = re.compile(r"#([A-Za-z0-9_]+)")   # #nodns and require_tag: punctuation ends a tag (as before)
 NODNS_PUNCT_RE = re.compile(r"\W*nodns\W*", re.IGNORECASE)   # (#nodns), #nodns: the switch, no bad tag
@@ -1296,9 +1296,9 @@ def plan_default_name(plan: Plan, cfg: dict, nets: list[dict], cards: Callable[[
     if own is None:
         plan.notes.append(f"{differs}; not renamed: UniFi's classic API doesn't show it")
         return
-    others = {n["name"].strip().casefold() for n in rows + nets if not net_ids(n) & net_ids(own)}
-    given = {a.payload["name"].casefold() for a in plan.actions if a.job == "vlans" and a.op != "delete"}
-    if name.casefold() in others | given:
+    new_names = renamed(plan)               # these go first: a name one of them gives up is free
+    if name.casefold() in {name_to_be(n, new_names).strip().casefold() for n in rows + nets + created(plan)
+                           if not net_ids(n) & net_ids(own)}:
         plan.notes.append(f"{differs}; not renamed: another UniFi network has that name")
         return
     plan.actions.append(Action("vlans", "update", f"UniFi: rename the default network '{net['name']}' -> '{name}'",
@@ -1324,15 +1324,22 @@ def names_of(net: dict, new_names: dict[str, str]) -> set[str]:
     return {n.strip().casefold() for n in (net["name"], *(new_names[i] for i in net_ids(net) if i in new_names))}
 
 
-def with_plain(name: str, vlan: int | None) -> set[str]:
-    """A network's name as names are compared, and without the " (VLAN n)" plan_vlans adds while another has it."""
-    its = name.strip().casefold()
-    return {its, its.removesuffix(f" (vlan {vlan})")}
-
-
 def plain_names(net: dict, new_names: dict[str, str]) -> set[str]:
-    """names_of, also without that "(VLAN n)"."""
-    return {n for name in names_of(net, new_names) for n in with_plain(name, net["vlan"])}
+    """names_of, also without the " (VLAN n)" plan_vlans adds while another has the name."""
+    return {n for name in names_of(net, new_names) for n in (name, name.removesuffix(f" (vlan {net['vlan']})"))}
+
+
+def meant(wanted: Collection[str], net: dict, new_names: dict[str, str], after: list[dict],
+          opn_tags: Callable[[], set[int]]) -> set[str]:
+    """The names of wanted (a setting's) that mean this network. "Name (VLAN n)" goes by "Name" too, unless another
+    VLAN's network has it in after (nets_after's): not one whose VLAN OPNsense no longer has, as when a VLAN gets
+    another number. opn_tags: OPNsense's VLANs, read only when a name needs them."""
+    its = names_of(net, new_names)
+
+    def has_it(other: dict, name: str) -> bool:
+        return (other["name"].strip().casefold() == name and other["vlan"] != net["vlan"]
+                and (not can_be_unused(other) or other["vlan"] in opn_tags()))
+    return {w for w in plain_names(net, new_names) if w in wanted and (w in its or not any(has_it(n, w) for n in after))}
 
 
 def some(names: list[str], most: int = 5) -> str:
@@ -1453,12 +1460,10 @@ class NetworkUse:
 
 def plan_vlans(opn_vlans: list[dict], unifi_nets: list[dict], cfg: dict,
                supports_guard: bool = True, vlan_max: int = 4000,
-               use: Callable[[dict], tuple[list[str], list[str]]] | None = None,
-               left_out_names: Collection[str] = ()) -> Plan:
+               use: Callable[[dict], tuple[list[str], list[str]]] | None = None) -> Plan:
     """unifi_nets are normalized networks (normalize_*_network); vlan_max: the official API's
     highest VLAN (UniFiOfficial.vlan_max), 4000 for the classic API (its own limit is not known).
-    use: NetworkUse.of, for the networks OPNsense no longer has. left_out_names: joins.exclude_networks
-    (excluded_names): with one of those deleted, no message would be sent any more."""
+    use: NetworkUse.of, for the networks OPNsense no longer has."""
     plan = Plan()
     parents = set(setting(cfg, "vlans", "parents"))
     exclude = {int(t) for t in setting(cfg, "vlans", "exclude_tags")}
@@ -1584,25 +1589,58 @@ def plan_vlans(opn_vlans: list[dict], unifi_nets: list[dict], cfg: dict,
                 stays = "Not deleted: OPNsense shows no VLAN to sync at all"
             elif isinstance(made := net["raw"].get("metadata"), dict) and made.get("origin") not in (None, "USER_DEFINED"):
                 stays = "Not deleted: UniFi made it itself"
-            elif names_of(net, {}) & set(left_out_names):
-                stays = "Not deleted: joins.exclude_networks names it"
             else:
                 plan.actions.append(Action("vlans", "delete", f"UniFi: delete network '{net.get('name')}' (VLAN {tag}): "
-                                           "OPNsense has no such VLAN and UniFi shows no use of it", ref=net.get("id")))
+                                           "OPNsense has no such VLAN and UniFi shows no use of it",
+                                           {"net": net, "said": said}, ref=net.get("id")))
                 continue
         plan.notes.append(f"{said} {stays}.")
     return plan
 
 
+def keep_left_out(plan: Plan, nets: list[dict], left_out_names: Collection[str], opn_tags: set[int]) -> None:
+    """Takes back the deletions of networks that left_out_names (joins.exclude_networks) means, all renames made:
+    with one of those deleted, no message would be sent any more."""
+    after = nets_after(nets, plan)
+    for a in [a for a in plan.actions if a.op == "delete"]:
+        if meant(left_out_names, a.payload["net"], {}, after, lambda: opn_tags):
+            plan.actions.remove(a)
+            plan.notes.append(f"{a.payload['said']} Not deleted: joins.exclude_networks names it.")
+
+
 def plan_networks(opn: OPNsense, official: UniFiOfficial | None, nets: list[dict], cfg: dict,
                   classic_nets: Callable[[], list[dict]],
                   use: Callable[[dict], tuple[list[str], list[str]]] | None = None,
-                  left_out_names: Collection[str] = ()) -> Plan:
-    """The vlans job's plan. --check and --setup make it too, for the names the networks will have."""
-    plan = plan_vlans(opn.vlans(), nets, cfg, supports_guard=official is not None,
-                      vlan_max=official.vlan_max() if official else 4000, use=use, left_out_names=left_out_names)
+                  left_out_names: Collection[str] = (), opn_vlans: list[dict] | None = None) -> Plan:
+    """The vlans job's plan. --check and --setup make it too, for the names the networks will have.
+    left_out_names: joins.exclude_networks as compared: networks delete_unused keeps. opn_vlans: OPNsense's VLANs,
+    when they are read already."""
+    vlans = opn.vlans() if opn_vlans is None else opn_vlans
+    plan = plan_vlans(vlans, nets, cfg, supports_guard=official is not None,
+                      vlan_max=official.vlan_max() if official else 4000, use=use)
     plan_default_name(plan, cfg, nets, opn.vlan_cards, classic_nets)
+    keep_left_out(plan, nets, left_out_names,
+                  {int(v.get("tag") or 0) for v in vlans} | {int(t) for t in setting(cfg, "vlans", "exclude_tags")})
     return plan
+
+
+def lasting_names(opn: OPNsense, official: UniFiOfficial | None, nets: list[dict], cfg: dict,
+                  classic_nets: Callable[[], list[dict]]) -> dict[str, str]:
+    """As renamed, once the runs have made every rename: one to a name another network still has waits for the
+    run after that one's own."""
+    names: dict[str, str] = {}
+    made: list[dict] = []                               # the networks they create: these take names too
+
+    def as_called(rows: list[dict]) -> list[dict]:
+        return [{**n, "name": name_to_be(n, names)} for n in rows]
+    with contextlib.suppress(ApiError):                 # not planned: the names stay
+        for _ in nets:                                  # each run gives at least one its last name
+            plan = plan_networks(opn, official, as_called(nets + made), cfg, lambda: as_called(classic_nets()))
+            if not (new := renamed(plan)):
+                break
+            names.update(new)
+            made += created(plan)
+    return names
 
 
 def excluded_names(joins_cfg: dict) -> dict[str, str]:
@@ -1610,47 +1648,63 @@ def excluded_names(joins_cfg: dict) -> dict[str, str]:
     return {n.strip().casefold(): n for n in setting(joins_cfg, "joins", "exclude_networks")}
 
 
-def created_names(plan: Plan) -> set[str]:
-    """The networks this plan creates, as plain_names has them."""
-    return {n for a in plan.actions if a.job == "vlans" and a.op == "create"
-            for n in with_plain(a.payload["name"], a.payload["vlan"])}
+def created(plan: Plan) -> list[dict]:
+    """The networks this plan creates, as far as names go."""
+    return [{"id": f"new {a.payload['vlan']}", "name": a.payload["name"], "vlan": a.payload["vlan"], "third_party": True,
+             "raw": {}} for a in plan.actions if a.job == "vlans" and a.op == "create"]
+
+
+def nets_after(nets: list[dict], plan: Plan) -> list[dict]:
+    """The networks with the names this plan leaves them, and those it creates."""
+    new_names = renamed(plan)
+    return [{**n, "name": name_to_be(n, new_names)} for n in nets] + created(plan)
 
 
 def excluded_gone(exclude: dict[str, str], nets: list[dict], plan: Plan) -> str:
     """The note for names in joins.exclude_networks that no UniFi network has, nor gets from the plan; "" = none.
     Such a network was renamed or deleted: its devices can't be told from the others."""
     new_names = renamed(plan)
-    known = {name for n in nets for name in plain_names(n, new_names)} | created_names(plan)
+    known = {name for n in nets + created(plan) for name in plain_names(n, new_names)}
     gone = [f"'{n}'" for key, n in exclude.items() if key not in known]
     return gone and (f"joins: UniFi has no network {' or '.join(gone)} (joins.exclude_networks): no message until "
                      f"{'that name is' if len(gone) == 1 else 'those names are'} changed") or ""
 
 
-def excluded_renamed(exclude: dict[str, str], nets: list[dict], plan: Plan) -> list[str]:
-    """A note for each network of joins.exclude_networks the plan renames, unless the setting fits afterwards: it has
-    the new name, and the old one is another network's."""
-    new_names = renamed(plan)
+def excluded_changed(exclude: dict[str, str], nets: list[dict], plan: Plan, opn_tags: Callable[[], set[int]]) -> list[str]:
+    """A note for each network that joins.exclude_networks means and no longer does after the plan: it gets another
+    name, or was meant as "Name (VLAN n)" and another network gets "Name". None for a rename the setting still fits
+    after: it has the new name, and the old one is another network's. opn_tags: as meant has it."""
+    after, notes = nets_after(nets, plan), []
+    known = {name for n in after for name in plain_names(n, {})}
     deleted = {a.ref for a in plan.actions if a.job == "vlans" and a.op == "delete"}
-    after = {name for n in nets if n["id"] not in deleted
-             for name in with_plain(name_to_be(n, new_names), n["vlan"])} | created_names(plan)
-    return [f"joins.exclude_networks: '{exclude[old]}' becomes '{new}': write the new name there instead, or messages "
-            "stop or tell of its devices"
-            for n in nets
-            if (old := n["name"].strip().casefold()) in exclude
-            and (new := name_to_be(n, new_names)).strip().casefold() != old
-            and (not with_plain(new, n["vlan"]) & exclude.keys() or old not in after)]
+    for n, then in zip(nets, after, strict=False):          # after has the created ones too, last
+        if n["id"] in deleted:
+            continue
+        name, new = n["name"], then["name"]
+        was, now = meant(exclude, n, {}, nets, opn_tags), meant(exclude, then, {}, after, opn_tags)
+        for old in was & names_of(n, {}) or was:
+            if old in now or (now and old in known):
+                continue
+            if old in names_of(n, {}):
+                notes.append(f"'{exclude[old]}' becomes '{new}': write the new name there instead, or messages stop or tell "
+                             "of its devices (unless you mean a network that gets the old one)")
+            else:
+                why = f"which becomes '{new}'" if new != name else "another network gets that name"
+                notes.append(f"'{exclude[old]}' no longer means '{name}', {why}: "
+                             + (f"add '{new}' to leave it out too" if old in known else f"write '{new}' there instead"))
+    return [f"joins.exclude_networks: {note}" for note in notes]
 
 
-def plan_wifi(broadcasts: list[dict], nets: list[dict], cfg: dict, new_names: dict[str, str]) -> Plan:
+def plan_wifi(broadcasts: list[dict], nets: list[dict], cfg: dict, earlier: Plan, opn_tags: Callable[[], set[int]]) -> Plan:
     """The wifi job: a note for each Wi-Fi name of wifi.networks that is missing, turned off or on another
     network. One name can be several Wi-Fi networks (other access points, another band): its setting then lists
-    their networks. new_names: those this run gives (renamed)."""
-    plan = Plan()
+    their networks. earlier: the plan so far, for the names it gives; opn_tags: as meant has it."""
+    plan, new_names = Plan(), renamed(earlier)
     expected = setting(cfg, "wifi", "networks")
     if not expected:
         plan.notes.append("wifi.networks is empty: no Wi-Fi name to check")
     by_id = {n["id"]: n for n in nets}
-    default = default_network(nets)
+    default, after = default_network(nets), nets_after(nets, earlier)
     for ssid, want in expected.items():
         wants = {w.strip().casefold(): w for w in ([want] if isinstance(want, str) else want)}
         rows = [b for b in broadcasts if b["name"] == ssid]
@@ -1665,7 +1719,7 @@ def plan_wifi(broadcasts: list[dict], nets: list[dict], cfg: dict, new_names: di
         wrong: list[str] = []
         for b in (b for b in rows if b["enabled"]):
             net = default if b["network"] == "" else by_id.get(b["network"])
-            match = (names_of(net, new_names) & set(wants) or plain_names(net, new_names) & set(wants)) if net else set()
+            match = (names_of(net, new_names) & set(wants) or meant(wants, net, new_names, after, opn_tags)) if net else set()
             found |= match
             if not match:
                 wrong.append(f"'{net['name']}'" if net else "a network UniFi doesn't name")
@@ -1963,12 +2017,13 @@ def with_seen_code(note: str | None, mac: str) -> str:
 
 
 def plan_joins(hosts: list[dict], clients: list[dict], not_stored: list[dict], nets: list[dict], cfg: dict,
-               earlier: Plan, own_devices: Callable[[], set[str]], groups: Callable[[], list[dict]]) -> Plan:
+               earlier: Plan, own_devices: Callable[[], set[str]], groups: Callable[[], list[dict]],
+               opn_tags: Callable[[], set[int]]) -> Plan:
     """The joins job: one message about the UniFi clients that are in no Hosts entry and that it hasn't told of
     (seen_code in their note). clients, not_stored: seen_now's; one UniFi keeps no record of gets one, for the
     code. nets: the classic API's networks. earlier: the plan so far: a client's note it writes is built on, and
     a Hosts entry it makes counts.
-    own_devices: UniFi's own devices; groups: its client groups."""
+    own_devices: UniFi's own devices; groups: its client groups; opn_tags: as meant has it."""
     plan = Plan()
     if not hosts:
         plan.notes.append("joins: OPNsense has no Dnsmasq Hosts entries, so every device would be new: no message")
@@ -1978,6 +2033,7 @@ def plan_joins(hosts: list[dict], clients: list[dict], not_stored: list[dict], n
     exclude = excluded_names(cfg)
     by_id = {i: n for n in nets for i in net_ids(n)}
     by_vlan = {n["vlan"]: n for n in nets if n["vlan"]}
+    after = nets_after(nets, earlier)
     gone = excluded_gone(exclude, nets, earlier)
     if gone:
         plan.notes.append(gone)
@@ -2018,9 +2074,9 @@ def plan_joins(hosts: list[dict], clients: list[dict], not_stored: list[dict], n
                 if c.get("connected_now") or not stored:
                     waiting.add(mac)
                 continue
-            # Only a name left of its network: whose number "(VLAN n)" has can't be told.
-            if (plain_names(net, new_names) if net else
-                    {network.casefold(), GIVEN_VLAN_RE.sub("", network.casefold())}) & exclude.keys():
+            given = GIVEN_VLAN_RE.search(network.casefold())            # only a name left of its network: its number
+            if meant(exclude, net or {"name": network, "vlan": int(given[1]) if given else None, "raw": {}},
+                     new_names, after, opn_tags):
                 continue
         name = (c.get("name") or c.get("hostname") or "").strip()
         # Cut in the message: a device picks its own host name, and must leave room for the others.
@@ -2773,7 +2829,7 @@ OPN_PROBES = {
     "names": ("dnsmasq/settings/search_host?current=1&rowCount=1", "Services: Dnsmasq DNS/DHCP: Settings"),
     "aliases": ("firewall/alias/search_item?current=1&rowCount=1", ALIAS_EDIT),
 }
-OPN_PROBES["joins"] = OPN_PROBES["names"]     # it reads the Hosts entries too; the wifi job reads nothing here
+OPN_PROBES["joins"] = OPN_PROBES["names"]     # it reads the Hosts entries too; the wifi job reads at most the VLANs
 OPN_WHAT = {"vlans": "VLANs", "names": "Dnsmasq hosts", "aliases": "aliases", "joins": "Dnsmasq hosts"}
 LOGIN_REFUSED = (400, 401, 403)                # a local sign-in's wrong username or password
 
@@ -3212,7 +3268,8 @@ ENV_NAMES = ("OPN_KEY", "OPN_SECRET", "UNIFI_API_KEY", "UNIFI_USER", "UNIFI_PASS
 ENV_BAD_RE = re.compile(r"[\s'\"\\$`;&|<>()]")      # kept out of sync.env (README; systemd, Compose read ' " \ $)
 TRIES = 3
 VLAN_DEVICE_RE = re.compile(r"(vlan|qinq)\d.*|.+_vlan\d+")   # OPNsense's VLAN device names, new and old
-SIGN_IN_LIMIT = "UniFi limits sign-ins: wait a few minutes, then try again."
+TRY_LATER = ": wait a few minutes, then try again."
+SIGN_IN_LIMIT = f"UniFi limits sign-ins{TRY_LATER}"
 
 
 class SetupFailed(Exception):
@@ -3520,6 +3577,15 @@ def setup_client_names(uni: dict[str, Any], needed: bool = True) -> None:
         password = ask_secret("UniFi password")
 
 
+def setup_client_names_for_option(uni: dict[str, Any]) -> str:
+    """setup_client_names for an option, which what fails there only turns off: why it does; "" = it can be on."""
+    try:
+        setup_client_names(uni, needed=False)
+    except SetupFailed as err:
+        return str(err).removesuffix(TRY_LATER).rstrip(".")
+    return "" if uni["classic"] else "No local admin"
+
+
 def pick_site(sites: list[tuple[str, str]]) -> str:
     """The short name of the one site, or of the one picked; sites are (short name, name)."""
     sites = [s for s in sites if s[0]]
@@ -3580,6 +3646,7 @@ def setup_default_name(opn: OPNsense, parents: list[str], nets: list[dict]) -> t
         return "off", ""
     net = default_network(nets)
     if net is None:
+        say(f"{what}: can't tell which one it is: its name is left alone.")
         return "off", ""
     if len(parents) == 1:
         card = parents[0]
@@ -3604,7 +3671,7 @@ def setup_default_name(opn: OPNsense, parents: list[str], nets: list[dict]) -> t
 def setup_checks(opn: OPNsense, uni: dict[str, Any], on: dict[str, Any], ntfy: str) -> dict[str, Any]:
     """The questions about networks and Wi-Fi names, with those found on the two servers; returns their
     settings for config_text. on: the jobs' answers and parents. The names saved are those the networks have
-    once this setup's own renames are made."""
+    once this setup's own renames are made (lasting_names)."""
     a: dict[str, Any] = {"default_name": "off", "default_card": "", "delete_unused": False,
                          "joins": False, "exclude_networks": [], "wifi": False, "wifi_networks": {}}
     official = UniFiOfficial(uni["url"], uni["api_key"], site=uni["site"], verify_tls=uni["verify"]) \
@@ -3614,23 +3681,21 @@ def setup_checks(opn: OPNsense, uni: dict[str, Any], on: dict[str, Any], ntfy: s
     except ApiError as err:
         say(f"UniFi's networks can't be read, so there are no questions about them ({err}).")
         nets = []
-    coming = Plan()
+    new_names: dict[str, str] = {}
     if on["vlans"] and nets:
         a["default_name"], a["default_card"] = setup_default_name(opn, on["parents"], nets)
         if official:
             a["delete_unused"] = ask_yes("Delete the UniFi networks OPNsense no longer has, when nothing uses them? This "
                                          "also deletes an unused one made by hand in UniFi.", False)
-        if a["default_name"] == "rename" or a["delete_unused"]:
-            # The classic API renames, and tells which clients use a network.
-            setup_client_names(uni, needed=False)
-            if not uni["classic"]:
-                a.update(default_name="warn" if a["default_name"] == "rename" else a["default_name"], delete_unused=False)
-                note = 'a note when the names differ ("warn"), and ' if a["default_name"] == "warn" else ""
-                say(f"No local admin: {note}no networks deleted.")
+        else:
+            say("No UniFi API key: networks OPNsense no longer has are not deleted.")
+        # The classic API renames, and tells which clients use a network.
+        if (a["default_name"] == "rename" or a["delete_unused"]) and (why := setup_client_names_for_option(uni)):
+            a.update(default_name="warn" if a["default_name"] == "rename" else a["default_name"], delete_unused=False)
+            note = 'a note when the names differ ("warn"), and ' if a["default_name"] == "warn" else ""
+            say(f"{why}: {note}no networks deleted.")
         chosen = {"parents": on["parents"], "default_name": a["default_name"], "default_card": a["default_card"]}
-        with contextlib.suppress(ApiError):             # as a run plans them
-            coming = plan_networks(opn, official, nets, chosen, uni["classic"].networks if uni["classic"] else lambda: nets)
-    new_names = renamed(coming)
+        new_names = lasting_names(opn, official, nets, chosen, uni["classic"].networks if uni["classic"] else lambda: nets)
 
     def named(net: dict) -> str:
         return name_to_be(net, new_names)
@@ -3643,10 +3708,10 @@ def setup_checks(opn: OPNsense, uni: dict[str, Any], on: dict[str, Any], ntfy: s
         say("No ntfy address: no messages about new devices.")
     elif ask_yes("Send an ntfy message when a device without a Hosts entry joins? It holds the device's name, MAC "
                  "address, address and network.", False):
-        setup_client_names(uni, needed=False)
-        a["joins"] = bool(uni["classic"])
-        if not a["joins"]:
-            say("No local admin: no messages about new devices.")
+        why = setup_client_names_for_option(uni)
+        a["joins"] = not why
+        if why:
+            say(f"{why}: no messages about new devices.")
         elif local:
             say("UniFi networks:")
             a["exclude_networks"] = list(dict.fromkeys(named(local[i]) for i in pick(
@@ -3662,9 +3727,8 @@ def setup_checks(opn: OPNsense, uni: dict[str, Any], on: dict[str, Any], ntfy: s
         return a
     default, by_id = default_network(nets), {n["id"]: n for n in nets}
     expected: dict[str, list[str]] = {}
-    for i, b in enumerate(sorted(rows, key=lambda b: b["name"])):
-        if not i:
-            say("Wi-Fi names:")
+    say("Wi-Fi names:" if rows else "UniFi has no Wi-Fi names to check.")
+    for b in sorted(rows, key=lambda b: b["name"]):
         net = default if b["network"] == "" else by_id.get(b["network"])
         saved = net and b["enabled"]
         say(f"  {printable(b['name'])}: {printable(shown(net)) if net else 'network not known'}"
@@ -4208,6 +4272,14 @@ def run(cfg: dict, jobs: list[str], *, do_apply: bool, force: bool,
     def clients_now() -> tuple[list[dict], list[dict]]:
         return once("clients", lambda: seen_now(clients or classic.known_clients(), classic.connected_clients()))
 
+    def opn_vlans() -> list[dict]:
+        return once("vlans", opn.vlans)
+
+    def opn_tags() -> set[int]:
+        # exclude_tags: maybe another OPNsense's on this UniFi site, so not gone.
+        return {int(v.get("tag") or 0) for v in opn_vlans()} | {
+            int(t) for t in setting(cfg.get("vlans", {}), "vlans", "exclude_tags")}
+
     def left_out(job: str, why: str, failed: bool) -> None:
         """An optional job that can't be done: a note, and the other jobs go on. failed: once they are done, the
         run is an error, or it would say that all is well for as long as the job doesn't work."""
@@ -4240,8 +4312,8 @@ def run(cfg: dict, jobs: list[str], *, do_apply: bool, force: bool,
         exclude = excluded_names(cfg.get("joins", {})) if job_enabled(cfg, "joins") else {}
         use = NetworkUse(official, classic_nets, clients_now, setting(vlans_cfg, "vlans", "delete_unused")
                          or setting(vlans_cfg, "vlans", "default_name") == "rename")
-        total.add(plan_networks(opn, official, nets, vlans_cfg, classic_nets, use.of, exclude))
-        total.notes += excluded_renamed(exclude, nets, total)
+        total.add(plan_networks(opn, official, nets, vlans_cfg, classic_nets, use.of, exclude, opn_vlans()))
+        total.notes += excluded_changed(exclude, nets, total, opn_tags)
 
     if "names" in jobs and direction == "opnsense_to_unifi":
         hosts = once("hosts", opn.hosts)
@@ -4286,7 +4358,7 @@ def run(cfg: dict, jobs: list[str], *, do_apply: bool, force: bool,
             if stored:
                 total.add(plan_joins(hosts, stored, others, joins_nets(joins_cfg, classic_nets, total), joins_cfg, total,
                                      official.device_macs if official else lambda: classic.device_macs(waiting=False),
-                                     classic.usergroups))
+                                     classic.usergroups, opn_tags))
             else:
                 left_out("joins", "UniFi returned no clients at all: no message", True)
         except ApiError as err:
@@ -4296,15 +4368,17 @@ def run(cfg: dict, jobs: list[str], *, do_apply: bool, force: bool,
         if official is None:
             total.notes.append("wifi: the Wi-Fi names check needs the official API (unifi.api_key)")
         else:
+            broadcasts = None
             try:
-                total.add(plan_wifi(official.broadcasts(), nets_now(), cfg.get("wifi", {}), renamed(total)))
+                broadcasts = official.broadcasts()
+                total.add(plan_wifi(broadcasts, nets_now(), cfg.get("wifi", {}), total, opn_tags))
             except ApiError as err:
-                old = ""
-                if err.status == 404:                   # no such list before 10.0
+                old, no_list = "", err.status == 404 and broadcasts is None
+                if no_list:                             # no such list before 10.0
                     with contextlib.suppress(ApiError):
                         old = official.below_10()
                 left_out("wifi", f"not checked: UniFi Network {old}: it needs 10.0 or later" if old else
-                         f"not checked: {err}", no_sign_in(err) or not may_not_read(err) and err.status != 404)
+                         f"not checked: {err}", no_sign_in(err) or not may_not_read(err) and not no_list)
 
     for n in total.notes:
         say(f"note: {printable(n)}")
