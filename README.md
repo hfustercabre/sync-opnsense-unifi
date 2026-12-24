@@ -79,7 +79,7 @@ switched on; `--check`: a FAIL line), `2` stopped by a safety check (too many ch
 every alias emptied, empty source), `64` wrong option, `130` `--setup` stopped (Ctrl-C or end of input), `143`
 stopped by SIGTERM (time limit or stop). Use `--force` only after reading the list of changes.
 When the `joins` or `wifi` job can't do its check, the other jobs' changes are made first, then the run ends with
-`1`; a list its sign-in may not read is only a note.
+`1`; a list its sign-in may not read, or a UniFi Network before 10.0 (`wifi`), is only a note.
 
 ### First real run
 
@@ -130,11 +130,11 @@ character in the address.
 
 `enabled = true` in `[joins]` sends one ntfy message per run about the UniFi clients that have no Hosts
 entry with their MAC address and that it hasn't told of yet: name, MAC address, address and network. The
-first one lists all those already there; past ntfy's 4,096 bytes it ends with how many more, and the run's
-output has them all.
+first one lists all those already there; past ntfy's 4,096 bytes it ends with how many more, and a name over
+60 characters is cut. The run's output has them all, whole.
 
 - `exclude_networks = ["Visitors"]` leaves out the devices on these UniFi networks. A device whose
-  network UniFi doesn't tell yet then waits. When UniFi has no network with one of these names (you renamed
+  network UniFi has never told then waits. When UniFi has no network with one of these names (you renamed
   it), a note says so and no message is sent until you change the name here. A run that is about to rename one
   says it too.
 - UniFi can name the wrong network for a device. While it is connected, its VLAN decides if UniFi tells it (on
@@ -150,8 +150,8 @@ output has them all.
 - With two OPNsense on one UniFi site, each leaves out the other's networks here.
 - Without `ntfy_url`, or with an empty Hosts list, it does nothing and says so.
 - Phones and laptops can change their private Wi-Fi address: each new one is a new device.
-- Whoever knows the ntfy topic can read these names and addresses: pick one that is hard to guess, or set
-  `ntfy_token`.
+- Whoever knows the ntfy topic can read these names and addresses: pick one that is hard to guess, or one
+  only you may read on the ntfy server (then set `ntfy_token`).
 
 ## Where to run it
 
@@ -272,9 +272,9 @@ says what still uses it: Wi-Fi names, UniFi devices, and clients last seen on it
   the Wi-Fi's own may not show either. Read the dry run first.
 - When a VLAN gets another number in OPNsense, its new UniFi network is called like "Sensors (VLAN 60)" while
   the old one still has the name. The next run after the old one is gone renames it; with `rename = false`,
-  rename it in UniFi.
+  rename it in UniFi. Until then `exclude_networks` and `[wifi]` take both for "Sensors".
 - Never deleted: the default network, one that isn't a Third-party Gateway network, one left out by `parents`
-  or `exclude_tags`, one named in `exclude_networks` of `[joins]`, one where a list can't be read, and any when
+  or `exclude_tags`, one named in `exclude_networks` while `[joins]` is on, one where a list can't be read, and any when
   OPNsense shows no VLAN on your cards or UniFi doesn't tell a connected device's network or VLAN (yet).
   Deletions count toward `max_deletes`.
 - With two OPNsense on one UniFi site, put the other's VLAN numbers in `exclude_tags`, and set `default_name` in

@@ -35,7 +35,7 @@ versions: [Semantic Versioning](https://semver.org/).
 - The note about a UniFi network without an OPNsense VLAN says what still uses it: Wi-Fi names, UniFi
   devices and clients.
 - A UniFi network whose VLAN is in `exclude_tags` is noted as left out also when OPNsense doesn't have the VLAN.
-- `--check` points to `verify_tls`, not to the address, when a server's certificate is refused.
+- `--check` points to `verify_tls`, not to the address, when a server's certificate isn't trusted.
 - `--setup` asks again for an ntfy address without a topic, and for the cards when none is typed.
 
 ### Fixed
@@ -43,7 +43,8 @@ versions: [Semantic Versioning](https://semver.org/).
 - An error about UniFi's networks no longer quotes them: they can hold WAN and VPN passwords.
 - A connected device whose UniFi network was just renamed is no longer taken for one that moved, so it gets its
   name at once.
-- No warning when an alert server takes a message but cuts its answer short.
+- An alert server that takes a message but cuts its answer short gives no warning, and one that never ends
+  it no longer holds the run.
 
 ## [0.3.2] - 2026-12-23
 
