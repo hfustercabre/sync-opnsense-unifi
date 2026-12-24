@@ -1213,6 +1213,12 @@ def net_ids(net: dict[str, Any]) -> set[str]:
     return {str(i) for i in (net.get("id"), net["raw"].get("external_id"), net["raw"].get("legacy_id")) if i}
 
 
+def can_be_unused(net: dict[str, Any]) -> bool:
+    """A Third-party Gateway network that isn't the default one (VLAN 1), which is one too on a UniFi without a
+    gateway: the others are never called stale, and UniFi can't say what uses its default network (HTTP 500)."""
+    return bool(net.get("third_party")) and not net["raw"].get("default") and net["vlan"] != 1
+
+
 def default_network(nets: list[dict]) -> dict | None:
     """UniFi's default network, the one without a VLAN: marked so by the official API and by the classic one
     (whatever its name), else the only one with vlanId 1 (the official API of 10.0 marks none), else the only
@@ -1407,7 +1413,8 @@ class NetworkUse:
                 its.append(c.get("virtual_network_override_id"))
             # The name counts whatever the id: a network deleted and made again leaves the first one's in the record.
             return any(isinstance(i, str) and i in ids for i in its) or names_of(net, {}) == {
-                (c.get("last_connection_network_name") or "").strip().casefold()}
+                (c.get("last_connection_network_name") or "").strip().casefold()} or (
+                c.get("vlan_now") is not None and c["vlan_now"] == net["vlan"])
         if self.official:                       # else nothing is deleted, and more isn't known
             unplaced = {norm_mac(c.get("mac")) for c in stored + others if c.get("network_told") is False}
             if unplaced:
@@ -1534,8 +1541,8 @@ def plan_vlans(opn_vlans: list[dict], unifi_nets: list[dict], cfg: dict,
         plan.notes.append("vlans.delete_unused needs the official API (unifi.api_key); nothing deleted")
         delete = False
     for tag, net in sorted(by_tag.items()):
-        if tag in wanted_tags or not net.get("third_party") or net["raw"].get("default") or tag == 1:
-            continue                            # the default network (VLAN 1) is one too on a UniFi without a gateway
+        if tag in wanted_tags or not can_be_unused(net):
+            continue
         its = f"UniFi network '{net.get('name')}' (VLAN {tag})"
         if tag in left_out or tag in exclude:           # excluded, and OPNsense may not have it at all
             plan.notes.append(f"{its}: left out by {left_out.get(tag, 'vlans.exclude_tags')}")
@@ -1642,6 +1649,13 @@ def default_usergroup(groups: list[dict]) -> str | None:
     return groups[0].get("_id") if groups else None
 
 
+def live_vlan(c: dict) -> int | None:
+    """The VLAN a stat/sta row has its client on. UniFi's network beside it can be missing, or another one, for
+    hours. None: untagged, or not told (wired clients)."""
+    text = str(c.get("vlan"))
+    return int(text) if re.fullmatch(r"[0-9]{1,4}", text) and 2 <= int(text) <= 4094 else None
+
+
 def seen_now(clients: list[dict], connected: list[dict]) -> tuple[list[dict], list[dict]]:
     """The stored clients, those connected right now with the live list's address, network and time: UniFi
     stores a client's when it leaves, so they can be old. Second, the connected ones it hasn't stored
@@ -1654,7 +1668,8 @@ def seen_now(clients: list[dict], connected: list[dict]) -> tuple[list[dict], li
             now_on = ("network_id", "network") if c.get("network_id") or c.get("network") else (
                 "last_connection_network_id", "last_connection_network_name")
             live[mac] = {**c, "last_ip": c.get("ip") or c.get("last_ip") or "",
-                         "network_told": now_on[0] == "network_id",        # not yet for one that has just connected
+                         "ip_now": c.get("ip") or "", "vlan_now": (vlan := live_vlan(c)),
+                         "network_told": vlan is not None or now_on[0] == "network_id",     # else maybe just connected
                          "last_connection_network_id": c.get(now_on[0]), "last_connection_network_name": c.get(now_on[1]) or ""}
     rows = []
     for c in clients:
@@ -1675,7 +1690,7 @@ def seen_now(clients: list[dict], connected: list[dict]) -> tuple[list[dict], li
                  "last_connection_network_name": now_name, "last_connection_network_id": now_id,
                  "last_seen": now.get("last_seen") or c.get("last_seen"),
                  "hostname": c.get("hostname") or now.get("hostname"), "connected_now": True,
-                 "network_told": now["network_told"]}
+                 "ip_now": now["ip_now"], "vlan_now": now["vlan_now"], "network_told": now["network_told"]}
         rows.append(c)
     stored = {norm_mac(c.get("mac")) for c in clients}
     return rows, [c for mac, c in live.items() if mac not in stored]
@@ -1928,6 +1943,7 @@ def plan_joins(hosts: list[dict], clients: list[dict], not_stored: list[dict], n
     new_names = renamed(earlier)
     exclude = excluded_names(cfg)
     by_id = {i: n for n in nets for i in net_ids(n)}
+    by_vlan = {n["vlan"]: n for n in nets if n["vlan"]}
     gone = excluded_gone(exclude, nets, earlier)
     if gone:
         plan.notes.append(gone)
@@ -1954,7 +1970,13 @@ def plan_joins(hosts: list[dict], clients: list[dict], not_stored: list[dict], n
         # A record that never connected (added ahead, by hand or by the names job) is told of when it does.
         if gone or seen_code(mac) in codes or (stored and not any(c.get(k) for k in SEEN_FIELDS)):
             continue
-        net = by_id.get(c.get("last_connection_network_id") or "")
+        net, vlan = by_id.get(c.get("last_connection_network_id") or ""), c.get("vlan_now")
+        ip = c.get("last_ip") or ""
+        if vlan in by_vlan and (net is None or net["vlan"] != vlan):
+            there = by_vlan[vlan]
+            if net or (c.get("last_connection_network_name") or "").strip().casefold() not in names_of(there, {}):
+                ip = c["ip_now"]                        # the last one can be from the network UniFi names
+            net = there
         network = net["name"] if net else (c.get("last_connection_network_name") or "").strip()
         if exclude:
             if not network:
@@ -1963,7 +1985,7 @@ def plan_joins(hosts: list[dict], clients: list[dict], not_stored: list[dict], n
                 continue
             if (names_of(net, new_names) if net else {network.casefold()}) & exclude.keys():
                 continue
-        name, ip = (c.get("name") or c.get("hostname") or "").strip(), c.get("last_ip") or ""
+        name = (c.get("name") or c.get("hostname") or "").strip()
         line = f"{f'{name} ({mac})' if name else mac}, {ip or 'no address known'}, {network or 'network not known'}"
         fresh.append(((network.casefold(), address_key(ip), mac), mac, line,
                       {"mac": mac, "stored": stored}))
@@ -2927,9 +2949,9 @@ def check_unifi_reads(cfg: dict, jobs: list[str], has_key: bool, official: UniFi
     if official and ("wifi" in jobs or delete):
         reads.append(("Wi-Fi names", official.broadcasts))
     if official and delete:
-        def use_of_one() -> None:
-            for net in (found.get("networks") or official.networks())[:1]:
-                official.references(net["id"])
+        def use_of_one() -> Any:                       # None: there is none a run could ask about
+            net = next(filter(can_be_unused, found.get("networks") or official.networks()), None)
+            return net and official.references(net["id"])
         reads.append(("what uses a network", use_of_one))
     if (classic and (rename or delete or ("joins" in jobs and setting(joins, "joins", "exclude_networks")))
             and (classic is not nets_api or "vlans" not in jobs)):              # else read above
@@ -2952,7 +2974,7 @@ def check_unifi_reads(cfg: dict, jobs: list[str], has_key: bool, official: UniFi
         else:
             if what == "networks" and "vlans" in jobs and not found[what]:      # each run would stop
                 rep.fail("UniFi: no networks at all", "check unifi.site")
-            else:
+            elif found[what] is not None:
                 rep.ok(f"UniFi: {what} readable")
     if "joins" in jobs:
         nets = found.get("networks")

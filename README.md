@@ -137,6 +137,8 @@ output has them all.
   network UniFi doesn't tell yet then waits. When UniFi has no network with one of these names (you renamed
   it), a note says so and no message is sent until you change the name here. A run that is about to rename one
   says it too.
+- UniFi can name the wrong network for a device. While it is connected, its VLAN decides if UniFi tells it (on
+  Wi-Fi); once it has left, only UniFi's record is known, so a device you leave out can still be told of.
 - A client you added in UniFi that has never connected is told of when it does.
 - It remembers a device by a code in its UniFi note, like `unifi-seen:5bed85bd`: leave it there. It
   goes once the device has a Hosts entry. A connected device UniFi keeps no record of (a static address)
@@ -273,7 +275,7 @@ says what still uses it: Wi-Fi names, UniFi devices, and clients last seen on it
   rename it in UniFi.
 - Never deleted: the default network, one that isn't a Third-party Gateway network, one left out by `parents`
   or `exclude_tags`, one named in `exclude_networks` of `[joins]`, one where a list can't be read, and any when
-  OPNsense shows no VLAN on your cards or a device has just connected and UniFi doesn't tell its network yet.
+  OPNsense shows no VLAN on your cards or UniFi doesn't tell a connected device's network or VLAN (yet).
   Deletions count toward `max_deletes`.
 - With two OPNsense on one UniFi site, put the other's VLAN numbers in `exclude_tags`, and set `default_name` in
   one only.
