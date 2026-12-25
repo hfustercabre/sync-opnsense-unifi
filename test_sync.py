@@ -7198,6 +7198,7 @@ class NetworkWrites(Shapes):
         for why, server, cfg in (("key refused", {"key_on_classic": False}, {}), ("admin refused", {"key_on_classic": False}, wrong),
                                  ("may not read", {"classic_deny": {self.CLASSIC}}, {}), ("part refused", {"put_part": "refused"}, {}),
                                  ("part not kept", {"put_part": "kept"}, {}), ("server error", {"put_status": 500}, {}),
+                                 ("change refused to the key and the admin", {"put_status": 403}, wrong),
                                  ("four guards", {"put_part": None}, four), ("not listed", {"put_part": None}, {})):
             FakeUniFi.state.update(nets=[dict(n) for n in rows[0]], onets=[dict(n) for n in rows[1]])
             FakeUniFi.official_calls.clear()
@@ -7216,6 +7217,23 @@ class NetworkWrites(Shapes):
         with mock.patch.object(s.UniFiClassic, "change_network", side_effect=s.Unreachable("gone")):
             self.assertIn("error: gone", self.go("--apply", rc=1))
         self.assertEqual(self.official_puts(), [])
+
+    def test_a_server_in_trouble_before_the_change_stops_the_run(self):
+        # The whole network over the official API would put the other settings back; the next run can do better.
+        before = [dict(n) for n in FakeUniFi.state["nets"]]
+        for status in (429, 500, 503):
+            busy = s.ApiError(f"UniFi GET rest/networkconf: HTTP {status}", status)
+            with self.subTest(status), mock.patch.object(s.UniFiClassic, "networks", side_effect=busy):
+                self.assertIn(f"error: UniFi GET rest/networkconf: HTTP {status}", self.go("--apply", rc=1))
+        admin = {"unifi": {"url": self.u_url, "api_key": "key", "username": "u", "password": "p"}}
+        for why, server in (("reading", {"key_on_classic": False}), ("changing", {"put_status": 403})):
+            busy = s.LoginError("UniFi login failed: HTTP 429: zu viele", 429)
+            with self.subTest(why), mock.patch.multiple(FakeUniFi, **server), \
+                    mock.patch.object(s.UniFiClassic, "login", side_effect=busy):
+                self.assertIn("error: UniFi login failed: HTTP 429", self.go("--apply", rc=1, **admin))
+        self.assertEqual((self.official_puts(), FakeUniFi.state["nets"]), ([], before))
+        self.go("--apply")
+        self.assertEqual((self.official_puts(), self.names()[1]), ([], "Presse"))
 
     def test_a_change_that_cant_be_read_back_is_not_sent_again(self):
         # The whole network over the official API would put the other settings back.

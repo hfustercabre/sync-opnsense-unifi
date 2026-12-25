@@ -5,10 +5,16 @@ versions: [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-25
+
 ### Updating
 
 - `exclude_networks = ["Sensors"]` with both "Sensors" and "Sensors (VLAN 60)" in UniFi: list both before the first
-  run, or its message tells of the devices on the second one. Not needed if OPNsense no longer has the first one's VLAN.
+  run, or its message tells of the devices on the second one. Not needed if OPNsense no longer has the first one's VLAN
+  and it isn't in `exclude_tags`.
+- With `delete_unused = true` and a Wi-Fi name with further passwords, 0.4.0 could keep every unused network ("Not
+  known: the network of Wi-Fi ..."). They are now deleted: do a dry run first, and put the VLAN number of one to keep
+  in `exclude_tags`.
 - From 0.3.2 or earlier: since 0.4.0 the `vlans` job alone also reads UniFi's clients while UniFi has a network
   OPNsense lacks. If UniFi refuses the API key there, each run signs in with the local admin in the config: with an
   old password, that is one failed sign-in per run. Correct it, or take it out if no job needs it.
@@ -27,14 +33,16 @@ versions: [Semantic Versioning](https://semver.org/).
 
 - A VLAN's network or a client name that UniFi refuses no longer stops the run, nor does an alias that OPNsense refuses:
   a warning, the other changes are made, and the run still fails at its end.
-- A network name that UniFi may refuse for its length (2 to 32 characters) gets a note in the dry run and `--check`.
+- A network name that UniFi may refuse for its length gets a note in the dry run and `--check`: outside 2 to 32
+  characters with an API key, else (and for the default network) 1 to 128.
 
 ### Fixed
 
 - An OPNsense list that arrives cut off is asked for again, three times in all, and the error says so (OPNsense 26.7
   can cut off answers over 64 KiB).
 - With an API key, a network's new name or DHCP Guarding no longer switches off its own IGMP snooping or puts back other
-  settings that the official API doesn't know: only what changes is sent, over the classic API.
+  settings that the official API doesn't know: only what changes is sent, over the classic API. Where that can't be
+  done it is as before, or the run stops (README, Which UniFi API does what).
 - A network whose DHCP Guarding was saved with empty places can be renamed again.
 - `joins` sends no message when the Hosts entries have no MAC address: one entry with just a name was enough for it to
   tell of every device.
@@ -53,10 +61,12 @@ versions: [Semantic Versioning](https://semver.org/).
 - `--check` without an API key says when UniFi has no site called `unifi.site`, with the sites it has.
 - `--check` says to renew an expired certificate, and to replace one that Python 3.13 or later refuses (UniFi's own,
   for one).
-- README, setup and `--check` say where Network 11 makes API keys and that it takes a Super Admin.
+- The README and the config file say where Network 11 makes API keys; the README and `--check`, that it takes a Super
+  Admin.
 - "Sensors" in `exclude_networks` or `[wifi]` no longer also means "Sensors (VLAN 60)" while another network is
   called just "Sensors": to leave out both, list both. It still means both when OPNsense no longer has that other
-  network's VLAN, as after a VLAN got another number. The run that gives the name to another network says so.
+  network's VLAN (and it isn't in `exclude_tags`), as after a VLAN got another number. The run that gives the name to
+  another network says so.
 - `delete_unused` keeps a network "Sensors (VLAN 60)" that alone stands for a "Sensors" in `exclude_networks`.
 - `--setup` goes on when UniFi's clients can't be read for an option: it says why, and leaves the option off.
 - `--setup` saves the names its renames give the networks, also one that is free only after another network's rename.
@@ -480,6 +490,7 @@ First release. Tested against fake servers only, not yet against a real OPNsense
 - `install.sh`: installs a release, checked against `SHA256SUMS`, as an LXC systemd timer, a
   Docker Compose service, or an OPNsense cron job.
 
-[Unreleased]: https://github.com/hfustercabre/sync-opnsense-unifi/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/hfustercabre/sync-opnsense-unifi/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/hfustercabre/sync-opnsense-unifi/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/hfustercabre/sync-opnsense-unifi/compare/v0.3.2...v0.4.0
 [0.3.2]: https://github.com/hfustercabre/sync-opnsense-unifi/releases/tag/v0.3.2
