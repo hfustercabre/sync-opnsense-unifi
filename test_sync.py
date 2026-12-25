@@ -4139,7 +4139,8 @@ class CheckMore(FakeServers):
 
     def test_lists_are_read_whole(self):
         # Each once, as a run reads them: one OPNsense cuts off, which a run stops at, fails here too.
-        self.cfg.update(joins={"enabled": True}, alerts={"ntfy_url": self.a_url + "/t"})
+        self.cfg.update(joins={"enabled": True}, alerts={"ntfy_url": self.a_url + "/t"},
+                        aliases={"enabled": True, "groups": ["Smart TVs"]})        # its notes need the aliases too
         hosts, aliases = ("POST", "dnsmasq/settings/search_host"), ("POST", "firewall/alias/search_item")
         for jobs, read in ((s.JOBS, (1, 1)), (["names"], (1, 0)), (["joins"], (1, 0)), (["aliases"], (0, 1)), (["vlans"], (0, 0))):
             with self.subTest(jobs=jobs):
@@ -7718,8 +7719,7 @@ class UniFiTrouble(Shapes):
     def test_a_self_hosted_app_that_is_starting(self):
         # It answers every path with one page.
         page = ('<html><head><base href="/manage/"></head></html>', 200)
-        FakeUniFi.mode = "legacy"
-        self.with_password()
+        self.self_hosted()
         for args, said in ((), "error: UniFi is still starting\n"), (
                 ("--check",), "FAIL  UniFi: UniFi is still starting -> try again in a few minutes\n"):
             with self.subTest(args=args):
@@ -7789,7 +7789,7 @@ class UniFiTrouble(Shapes):
         FakeUniFi.key_on_classic = False
         admin = s.UniFiClassic(self.u_url, api_key="key", username="u", password="p")
         self.before_its_own([("", 404)], lambda method, path: path.endswith("/login"))
-        with self.assertRaises(s.LoginError) as ctx:
+        with redirect_stdout(io.StringIO()), self.assertRaises(s.LoginError) as ctx:
             admin.networks()
         self.assertEqual((ctx.exception.status, admin.prefix), (404, "/proxy/network"))
         self.assertEqual([p for _, p in self.sent if p.endswith("/login")], ["/api/auth/login"])
@@ -8127,7 +8127,6 @@ class UniFiTrouble(Shapes):
         self.assertEqual([c for c in self.sent if c[0] == "PUT"],
                          [("PUT", f"{self.NETS}/{uuid_for('p')}")])            # not the whole network too
         self.assertEqual(self.names(), ["Standard", "Presse"])
-        self.go("--apply")
         FakeOPNsense.state["vlans"][0]["descr"] = "Lager"
         with mock.patch.object(s, "paused", wraps=s.paused) as waited:         # it shows at once: no wait
             self.go("--apply")

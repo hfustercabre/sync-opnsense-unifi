@@ -3589,6 +3589,7 @@ class Report:
 
     def __init__(self) -> None:
         self.failed = False
+        self.aliases: list[dict] = []           # OPNsense's, once read
 
     def ok(self, text: str) -> None:
         say(f"ok    {printable(text)}")          # the lines can hold names and versions from the servers
@@ -3758,6 +3759,7 @@ def check_opnsense_job(cfg: dict, opn: OPNsense, job: str, answer: tuple[int, An
     if job != "aliases" and not reserved_macs(rows):
         rep.note("OPNsense: no Dnsmasq Hosts entry has a MAC address; Kea's and ISC's reservations aren't read")
     if job == "aliases":
+        rep.aliases = rows
         # Saves nothing: OPNsense refuses an add without an alias (HTTP 200, result failed).
         code, data = opn_answer(opn, "POST", "firewall/alias/add_item", {})
         if code == 200 and isinstance(data, dict) and data.get("result") == "failed":
@@ -3872,10 +3874,7 @@ def check_unifi_reads(cfg: dict, jobs: list[str], has_key: bool, official: UniFi
     for note in of_use + of_joins.notes:
         rep.note(note)
     if groups_read in found:                            # what each run says of them
-        aliases: list[dict] = []
-        with contextlib.suppress(ApiError):             # OPNsense's list: said above
-            aliases = opn.aliases() if opn else []
-        for note in plan_aliases([], aliases, aliases_cfg, found[groups_read]).notes:
+        for note in plan_aliases([], rep.aliases, aliases_cfg, found[groups_read]).notes:
             rep.note(note)
     nets = found.get("networks")
     check_names(cfg, jobs, opn, official, nets, found.get("networks (classic API)", None if has_key else nets), rep)
