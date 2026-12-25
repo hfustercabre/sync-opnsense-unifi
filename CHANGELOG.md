@@ -65,7 +65,8 @@ versions: [Semantic Versioning](https://semver.org/).
   someone changed in UniFi meanwhile.
 - A client UniFi has but doesn't list no longer makes each run fail: it gets its name.
 - A new client gets only UniFi's Default bandwidth profile. When none was called so, it got the first of the list, with
-  its speed limit; without any it wasn't added, and when they couldn't be read, a `names` run and `--check` failed.
+  its speed limit; without any it wasn't added, and when they couldn't be read, a `names` run and `--check` failed. In
+  either of these last two cases `joins` didn't tell of it.
 - `joins` names the right network for a device connected to one that the same run makes, and leaves it out if
   `exclude_networks` has that one. Before, it went by the device's old network.
 - The message about new devices calls a network by the name the same run gives it, not by its old one.

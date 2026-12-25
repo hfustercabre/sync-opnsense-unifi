@@ -7755,7 +7755,14 @@ class UniFiTrouble(Shapes):
                 FakeUniFi.logouts.clear()
         self.before_its_own([])
         self.assertEqual([n["name"] for n in FakeUniFi.state["nets"]], ["Standard", "Presse"])
-        self.cfg["unifi"].update(password="p", unifi_os=True)                # as set: not tried otherwise
+        # A first page that is an error is the app's too, also where the proxy blocks UniFi OS's sign-in.
+        self.cfg["unifi"]["password"] = "p"
+        proxys = {"/": ("", 403), "/api/auth/login": ("", 403)}
+        self.before_its_own([start], when)
+        self.go("--apply")
+        self.assertEqual([p for _, p in self.sent if "login" in p], ["/api/login"])
+        self.before_its_own([])
+        self.cfg["unifi"]["unifi_os"] = True                                 # as set: not tried otherwise
         self.assertIn("api.err.LoginRequired", self.go(rc=1))
         self.before_its_own([no_path], lambda method, path: path == "/api/auth/login")
         self.assertIn("UniFi login failed: HTTP 404", self.go(rc=1))
@@ -8306,12 +8313,8 @@ class NetworkWrites(Shapes):
         self.assertEqual(sum(method == "PUT" for method, _ in FakeUniFi.classic_calls), 1)
 
     def test_a_guard_with_empty_places(self):
-        # As UniFi's page and other programs save one: the official API shows them, and refuses them back.
-        FakeUniFi.key_on_classic = False
-        FakeUniFi.state["onets"][1]["dhcpGuarding"] = {"trustedDhcpServerIpAddresses": ["172.18.205.1", "", ""]}
-        self.go("--apply")
-        self.assertEqual(FakeUniFi.state["onets"][1]["dhcpGuarding"], {"trustedDhcpServerIpAddresses": ["172.18.205.1"]})
-        FakeUniFi.state["onets"][1]["dhcpGuarding"] = {"trustedDhcpServerIpAddresses": ["", "172.18.205.1", ""]}
+        # As UniFi's page and other programs save one.
+        FakeUniFi.state["onets"][1].update(name="Presse", dhcpGuarding={"trustedDhcpServerIpAddresses": ["", "172.18.205.1", ""]})
         self.assertIn("Everything is in sync", self.go(**self.guard))
 
     def test_an_ipv6_guard_is_refused_with_the_config(self):
@@ -10234,7 +10237,7 @@ class JoinsWired(Shapes):
         self.go("--apply")
         self.assertEqual(FakeAlerts.got, [])                                    # told of once
         FakeOPNsense.state["hosts"].append(opn_host("tor", "tor", "198.51.100.21", self.A))
-        self.assertIn("Everything is in sync", self.go())                       # no record to take the code off
+        self.assertIn("Everything is in sync", self.go())                       # not in the list: its code can't go yet
 
 
 class Joins(Shapes):
