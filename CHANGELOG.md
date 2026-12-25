@@ -12,20 +12,37 @@ versions: [Semantic Versioning](https://semver.org/).
 - From 0.3.2 or earlier: since 0.4.0 the `vlans` job alone also reads UniFi's clients while UniFi has a network
   OPNsense lacks. If UniFi refuses the API key there, each run signs in with the local admin in the config: with an
   old password, that is one failed sign-in per run. Correct it, or take it out if no job needs it.
+- If UniFi refuses the API key for client names, the `vlans` job alone now also signs in with the local admin in the
+  config to change a network's name or DHCP Guarding.
 - With the `vlans` job off, `joins` and `wifi` can need OPNsense's VLANs to tell which network a name means. If the
   API user lacks **Interfaces: VLAN** (it is in the README's list), they then say "not checked".
 - While UniFi refuses to make or rename a network, also the default one with `default_name = "rename"`, the `joins`
   message waits, and a run that has one to send fails. Correct the name in OPNsense.
+- An IPv6 address in `dhcp_guard` now stops the run and `--check` before anything is done: UniFi takes only IPv4 there,
+  and refused every network with it. Take it out.
+- With `names.direction = "unifi_to_opnsense"` and `reserve_ip`, a device whose host name Dnsmasq reads as a setting
+  (`ignore`, `infinite`, or a number like `201` or `45m`) gets the last four digits of its MAC address added to it.
 
 ### Changed
 
-- A VLAN's network or a client name that UniFi refuses no longer stops the run: a warning, the other changes are made,
-  and the run still fails at its end.
+- A VLAN's network or a client name that UniFi refuses no longer stops the run, nor does an alias that OPNsense refuses:
+  a warning, the other changes are made, and the run still fails at its end.
+- A network name that UniFi may refuse for its length (2 to 32 characters) gets a note in the dry run and `--check`.
 
 ### Fixed
 
 - An OPNsense list that arrives cut off is asked for again, three times in all, and the error says so (OPNsense 26.7
   can cut off answers over 64 KiB).
+- With an API key, a network's new name or DHCP Guarding no longer switches off its own IGMP snooping or puts back other
+  settings that the official API doesn't know: only what changes is sent, over the classic API.
+- A network whose DHCP Guarding was saved with empty places can be renamed again.
+- `joins` sends no message when the Hosts entries have no MAC address: one entry with just a name was enough for it to
+  tell of every device.
+- With `prefix = ""`, an alias OPNsense has is no longer emptied because its name is a service on the machine that runs
+  the script.
+- With an API key and UniFi Network before 9.1.119, the "no site" error says to use a username and password.
+- Notes say "UniFi has no record of it" for a device that UniFi may well see, and why an alias is emptied also when it
+  was renamed in OPNsense.
 - `delete_unused` keeps a network that only one of a Wi-Fi name's further passwords leads to; `[wifi]` can list it.
 - `delete_unused` keeps a network that a switch port profile has as its native or voice network. UniFi let it be
   deleted, and put the profile's ports on the default network with every VLAN allowed.
