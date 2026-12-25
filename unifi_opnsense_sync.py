@@ -2394,14 +2394,13 @@ def plan_name_clears(plan: Plan, hosts: list[dict], by_mac: dict[str, dict], gro
 def plan_names_to_unifi(hosts: list[dict], clients: list[dict], groups: list[dict] | None, cfg: dict,
                         not_stored: list[dict] | None = None, leases: Callable[[], list[dict]] = list,
                         opn_vlans: Callable[[], list[dict]] = list, nets: Callable[[], list[dict]] = list,
-                        vlans: dict | None = None, new_names: dict[str, str] | None = None) -> Plan:
+                        vlans: dict | None = None, earlier: Plan | None = None) -> Plan:
     """OPNsense owns the names: each Dnsmasq Hosts entry names its device(s) in UniFi. not_stored: the
     connected clients UniFi has no record of (seen_now); only their address and network are used. leases
     reads OPNsense's: called once, for the devices with several names and no address, old or new, in UniFi.
-    nets (the classic API's networks and those this run makes), opn_vlans: for the leases' networks, each called
-    once, when needed too.
-    vlans: that section. new_names: the networks this run renames (renamed)."""
-    plan = Plan()
+    nets (the classic API's networks), opn_vlans: for the leases' networks, each called once, when needed too.
+    vlans: that section. earlier: the plan so far, for the networks it makes and the names it gives."""
+    plan, made, new_names = Plan(), created(earlier or Plan()), renamed(earlier or Plan())
     name_from = setting(cfg, "names", "name_from")
     if name_from not in CONFIG_KEYS["names", "name_from"].allowed:
         raise ConfigError("names.name_from must be 'host' or 'description'")
@@ -2468,7 +2467,7 @@ def plan_names_to_unifi(hosts: list[dict], clients: list[dict], groups: list[dic
                 except ApiError as err:                 # no right: the interfaces' names tell, as without a VLAN
                     if no_sign_in(err) or not may_not_read(err):
                         leased = unread("UniFi networks", err)
-            net = network_seen(its, unifi_nets)
+            net = network_seen(its, unifi_nets) or network_seen(its, made)
             vlan = net["vlan"] if net else None
             if vlan and vlan_on is None:
                 vlan_on, on_vlans = {}, leased
@@ -2480,7 +2479,7 @@ def plan_names_to_unifi(hosts: list[dict], clients: list[dict], groups: list[dic
                     if no_sign_in(err) or not may_not_read(err):
                         on_vlans = unread("OPNsense VLANs", err, " on a VLAN")
             # The record's name can be an old one.
-            its_net = name_to_be(net, new_names or {}) if net else its.get("last_connection_network_name") or ""
+            its_net = name_to_be(net, new_names) if net else its.get("last_connection_network_name") or ""
             choice = name_where_leased(its_entries, mac, its_net, on_vlans if vlan else leased, networks, vlan, vlan_on)
         if choice is None:
             plan.notes.append(f"{mac}: several OPNsense Hosts entries with different names; skipped until UniFi sees "
@@ -2590,7 +2589,6 @@ def plan_joins(hosts: list[dict], clients: list[dict], not_stored: list[dict], n
     reserved = reserved_macs([*hosts, *(a.payload for a in earlier.actions if a.job == "names" and a.op != "delete")])
     new_names = renamed(earlier)
     exclude = excluded_names(cfg)
-    by_id = {i: n for n in nets for i in net_ids(n)}
     by_vlan = {n["vlan"]: n for n in created(earlier) + nets if n["vlan"]}      # those this run makes too
     after = nets_after(nets, earlier)
     gone = excluded_gone(exclude, nets, earlier)
@@ -2637,7 +2635,7 @@ def plan_joins(hosts: list[dict], clients: list[dict], not_stored: list[dict], n
         # A record that never connected (added ahead, by hand or by the names job) is told of when it does.
         if gone or seen_code(mac) in codes or (stored and not any(c.get(k) for k in SEEN_FIELDS)):
             continue
-        net, vlan = by_id.get(c.get("last_connection_network_id") or ""), c.get("vlan_now")
+        net, vlan = network_seen(c, nets), c.get("vlan_now")
         ip = c.get("last_ip") or ""
         if vlan in by_vlan and (net is None or net["vlan"] != vlan):
             there = by_vlan[vlan]
@@ -5216,8 +5214,7 @@ def run(cfg: dict, jobs: list[str], *, do_apply: bool, force: bool,
         else:
             use_groups = setting(names_cfg, "names", "create_missing") or setting(names_cfg, "names", "clear_names")
             names_plan = plan_names_to_unifi(hosts, clients, usergroups() if use_groups else [], names_cfg,
-                                             not_stored, leases, opn_vlans, lambda: classic_nets() + created(total),
-                                             cfg.get("vlans", {}), renamed(total))
+                                             not_stored, leases, opn_vlans, classic_nets, cfg.get("vlans", {}), total)
             if cut_short(clients):                      # those that add a client or remove one have its MAC address
                 names_plan.actions = [a for a in names_plan.actions if "mac" not in a.payload]
             if any(a.op == "create" for a in names_plan.actions):

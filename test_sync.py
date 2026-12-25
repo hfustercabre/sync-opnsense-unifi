@@ -8046,6 +8046,16 @@ class UniFiTrouble(Shapes):
         self.assertIn(("GET", self.LIST), self.sent)
         self.assertEqual(self.records_read(), [])
 
+    def once_listed(self, net, **changes):
+        """A network changed in UniFi after the run has read its list."""
+        networks = s.UniFiOfficial.networks
+
+        def read(*args, **kwargs):
+            nets = networks(*args, **kwargs)
+            net.update(changes)
+            return nets
+        return mock.patch.object(s.UniFiOfficial, "networks", read)
+
     def test_a_guard_not_read_is_kept_by_a_whole_network_write(self):
         self.vlan(205, "Presse")
         self.net("p", "Werkstatt", 205, dhcpGuarding={"trustedDhcpServerIpAddresses": ["192.0.2.1", "", ""]})
@@ -8058,16 +8068,10 @@ class UniFiTrouble(Shapes):
             with self.subTest(said):
                 self.assertIn(f"error: UniFi official API GET {record}: {said}", self.go("--apply", rc=1))
                 self.assertEqual((net, ("PUT", record) in self.sent), (before, False))
-        networks = s.UniFiOfficial.networks
-
-        def switched_off_after(*args, **kwargs):
-            nets = networks(*args, **kwargs)
-            net.update(enabled=False, vlanId=206)                           # that answer's, not the list's
-            return nets
         for guard, reads in ("", 1), ("192.0.2.1", 2):                      # with one, the run reads each network's too
             net.update(before)
             self.sent.clear()
-            with self.subTest(guard), mock.patch.object(s.UniFiOfficial, "networks", switched_off_after):
+            with self.subTest(guard), self.once_listed(net, enabled=False, vlanId=206):         # that answer's, not the list's
                 self.go("--apply", vlans={"parents": ["ix0"], "dhcp_guard": guard})
                 self.assertEqual((net["name"], net["enabled"], net["vlanId"], net["dhcpGuarding"]),
                                  ("Presse", False, 206, {"trustedDhcpServerIpAddresses": ["192.0.2.1"]}))
@@ -8076,14 +8080,9 @@ class UniFiTrouble(Shapes):
     def test_a_guard_alone_leaves_a_name_given_meanwhile(self):
         self.vlan(205, "Presse")
         self.net("p", "Werkstatt", 205)
-        net, networks = FakeUniFi.state["onets"][1], s.UniFiOfficial.networks
+        net = FakeUniFi.state["onets"][1]
         FakeUniFi.key_on_classic = False
-
-        def renamed_after(*args, **kwargs):
-            nets = networks(*args, **kwargs)
-            net["name"] = "Halle"
-            return nets
-        with mock.patch.object(s.UniFiOfficial, "networks", renamed_after):
+        with self.once_listed(net, name="Halle"):
             self.go("--apply", vlans={"parents": ["ix0"], "rename": False, "dhcp_guard": "192.0.2.1"})
         self.assertEqual((net["name"], net["dhcpGuarding"]), ("Halle", {"trustedDhcpServerIpAddresses": ["192.0.2.1"]}))
 
@@ -8091,14 +8090,9 @@ class UniFiTrouble(Shapes):
         self.vlan(205, "Presse")
         self.vlan(206, "Lager")
         self.net("p", "Werkstatt", 205)
-        net, networks = FakeUniFi.state["onets"][1], s.UniFiOfficial.networks
+        net = FakeUniFi.state["onets"][1]
         FakeUniFi.key_on_classic = False
-
-        def routed_after(*args, **kwargs):
-            nets = networks(*args, **kwargs)
-            net.update(management="GATEWAY", ipv4Configuration={"hostIpAddress": "192.0.2.1"})
-            return nets
-        with mock.patch.object(s.UniFiOfficial, "networks", routed_after):
+        with self.once_listed(net, management="GATEWAY", ipv4Configuration={"hostIpAddress": "192.0.2.1"}):
             out = self.go("--apply", rc=1)
         self.assertIn(": no longer a Third-party Gateway network", out)
         self.assertEqual((net["name"], net["management"], net["ipv4Configuration"]),
@@ -8940,6 +8934,15 @@ class VlanNamesAndLimits(Shapes):
         self.cfg["vlans"] = {"parents": ["ix0"]}
         self.assertEqual(self.named(), "drucker-lager")
         self.assertIn("Everything is in sync", self.go("--apply"))
+
+    def test_a_network_whose_name_goes_to_one_this_run_makes(self):
+        self.two_reservations(last_connection_network_id=uuid_for("gone"))
+        for v, descr in zip(FakeOPNsense.state["vlans"], ("Werkstatt", "Lager"), strict=True):
+            v["descr"] = descr
+        for api in "nets", "onets":
+            FakeUniFi.state[api] = [n for n in FakeUniFi.state[api] if n["name"] != "Halle"]
+        self.cfg["vlans"] = {"parents": ["ix0"]}
+        self.assertEqual(self.named(), "drucker-lager")
 
     def test_leases_on_the_default_network(self):
         # It has no VLAN: the name tells, and OPNsense's VLANs aren't read.
@@ -10001,12 +10004,13 @@ class JoinsWired(Shapes):
         # The old one is another network's by then. The second device's network: from its lease.
         FakeOPNsense.state["vlans"][0]["descr"] = "Lager"
         self.vlan(207, "Werkstatt")
-        self.client("a", self.A, on="w", last_ip="198.51.100.21")
+        self.client("a", self.A, last_ip="198.51.100.21", last_connection_network_name="Werkstatt")
         FakeUniFi.state["connected"] = [unifi_connected("b", self.B)]
         self.lease("198.51.100.22", self.B)
-        for left_out, lines in (([], [f"{self.A}, 198.51.100.21, Lager", f"{self.B}, 198.51.100.22, Lager"]),
-                                (["Werkstatt"], []), (["Lager"], [])):
-            with self.subTest(left_out=left_out):
+        for on, left_out, lines in ((on, *case) for on in ("w", "gone") for case in (           # "gone": its name tells
+                ([], [f"{self.A}, 198.51.100.21, Lager", f"{self.B}, 198.51.100.22, Lager"]), (["Werkstatt"], []), (["Lager"], []))):
+            with self.subTest(on=on, left_out=left_out):
+                FakeUniFi.state["users"][-1]["last_connection_network_id"] = uuid_for(on)
                 for api in "nets", "onets":
                     del FakeUniFi.state[api][3:]
                     FakeUniFi.state[api][1]["name"] = "Werkstatt"
