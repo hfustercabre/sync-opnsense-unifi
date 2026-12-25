@@ -36,9 +36,11 @@ in the code as `names.direction = "unifi_to_opnsense"`, kept for a future two-wa
 | Used for | networks (`vlans` job), Wi-Fi names (`wifi`) | client names and notes (`names`, `aliases`, `joins`), a network's new name or DHCP Guarding |
 | Sign-in | API key | the same API key; if refused, a local admin username + password |
 
-A new name or DHCP Guarding goes over the classic API because it changes only that. Where it can't (key refused, or
-more than three DHCP servers), the official one does it, and also puts settings it doesn't know back to their
-defaults, such as the network's own IGMP snooping.
+A new name or DHCP Guarding goes over the classic API because it changes only that. Where it can't (the key is
+refused and no local admin works, UniFi answers the change with an error, or more than three DHCP servers), the
+official one does it, and also puts settings it doesn't know back to their defaults, such as the network's own IGMP
+snooping. If UniFi answers the sign-in or the list of networks with HTTP 429 or 5xx, the run stops, and the next one
+tries again.
 
 Without an API key everything goes through the classic API with a username + password
 (DHCP Guarding, `delete_unused` and the `wifi` job are then not available).
@@ -143,7 +145,8 @@ In `[alerts]`: `ntfy_url` gets a message when a run fails or stops, and the `joi
 `healthchecks_url` gets a ping after every run (`…/fail` when it failed), so a run that stops
 happening is noticed too.
 Its text says how the run ended: `ok`, `ok: dry run, 3 change(s) not made`, with `(forced)` when
-`--force` let it past a limit.
+`--force` let it past a limit. A failed run's says why, to both addresses; it can name the first change a server
+refused, for a client with its name and MAC address.
 Write an international host name in its `xn--…` form; percent-encode any other non-ASCII
 character in the address.
 
@@ -285,9 +288,10 @@ cards in `parents`, `default_card` says which one. It never takes a name another
 rename it reads the network again, and stops with an error if anything but the name changed (or what UniFi
 changes itself the first time: `setting_preference` added, a `dhcpdv6_enabled` that is off left out).
 
-**Short and long names.** UniFi takes 2 to 32 characters for a network's name (seen on Network 11.1.61), with the
-" (VLAN 60)" that a second one of the same name gets. For others the dry run and `--check` have a note; the run still
-tries, and fails if UniFi refuses.
+**Short and long names.** With an API key, UniFi takes 2 to 32 characters for a new network's name, with the
+" (VLAN 60)" that a second one of the same name gets; without a key, and for the default network, 1 to 128 (seen on
+Network 11.1.61). For others the dry run and `--check` have a note, also for a new name of a network UniFi has, which
+can go through up to 128. The run still tries, and fails if UniFi refuses.
 
 **Networks OPNsense no longer has.** A Third-party Gateway network without an OPNsense VLAN gets a note that
 says what still uses it: Wi-Fi names, UniFi devices, switch port profiles, and clients last seen on it.
@@ -301,7 +305,8 @@ says what still uses it: Wi-Fi names, UniFi devices, switch port profiles, and c
 - When a VLAN gets another number in OPNsense, its new UniFi network is called like "Sensors (VLAN 60)" while
   the old one still has the name. The next run after the old one is gone renames it; with `rename = false`,
   rename it in UniFi. Until then "Sensors" in `exclude_networks` and `[wifi]` means both, unless OPNsense has the
-  old number again or it is in `exclude_tags`: then list both. An old one that `exclude_networks` names is yours
+  old number again or it is in `exclude_tags`: then list both in `exclude_networks`, and in `[wifi]` the one the Wi-Fi
+  is on. An old one that `exclude_networks` names is yours
   to delete.
 - Two VLANs with the same description in OPNsense get such names too, for good. There "Sensors" means only the
   network called just that: list each one you mean.

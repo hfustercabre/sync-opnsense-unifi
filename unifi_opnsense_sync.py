@@ -2672,8 +2672,8 @@ def send_join(a: Action, classic: UniFiClassic, official: UniFiOfficial | None, 
 class NetworkUpdates:
     """Gives UniFi networks their new names and DHCP Guarding. The official API replaces a whole network: a setting
     it doesn't know (IGMP snooping, for one) goes back to its default. So the classic API gets just what changes.
-    Where that can't be done (it answers with an error, or doesn't show the network, or the change afterwards; more
-    than three guard addresses), nets_api gets the whole network."""
+    Where that can't be done (it refuses the sign-in, answers the change with an error, or doesn't show the network, or
+    the change afterwards; more than three guard addresses), nets_api gets the whole network."""
 
     def __init__(self, classic: UniFiClassic, nets_api: Any):
         self.classic, self.nets_api = classic, nets_api
@@ -2697,8 +2697,13 @@ class NetworkUpdates:
             own = next((n for n in self.rows if net_ids(n) & net_ids(net)), None)
             return own is not None and self.classic.change_network(own["id"], changes)
         except ApiError as err:
-            if isinstance(err, (Unreachable, NotReadBack)) or (self.nets_api is self.classic and not not_taken(err)):
+            # In trouble (429: too many sign-ins) before the change was sent: the next run can send it as it should be.
+            passing = err.status is not None and (err.status == 429 or err.status >= 500)
+            if (isinstance(err, (Unreachable, NotReadBack)) or (self.nets_api is self.classic and not not_taken(err))
+                    or (passing and (not self.rows or isinstance(err, LoginError)))):
                 raise
+            if isinstance(err, LoginError):
+                self.rows = []                      # nor signed in to again for the next network
             return False
 
 
