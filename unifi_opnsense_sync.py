@@ -2694,7 +2694,9 @@ def plan_joins(hosts: list[dict], clients: list[dict], not_stored: list[dict], n
             if network:
                 # Another network's: a lease from before it moved. Only its name fits a network made again.
                 if leased_net and (net is leased_net if net else names_of(leased_net, {}) == {network.casefold()}):
-                    ip = its_ip
+                    ip, network = its_ip, name_to_be(leased_net, new_names)     # two can have that name: the lease's
+                    if left_out(leased_net, network):
+                        continue
             elif c.get("vlan_now") in (None, vlan) and here in ("", its_ip) and (leased_net or vlan or not exclude):
                 ip, network = its_ip, name_to_be(leased_net, new_names) if leased_net and (vlan or not label) else label
                 if left_out(leased_net, network) or (       # by the interface's name too

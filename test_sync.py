@@ -10158,6 +10158,19 @@ class JoinsWired(Shapes):
                 self.lease("203.0.113.22", self.B, vlan=vlan)
                 self.assertEqual(self.told()[0], [f"{self.B}, {ip}, Presse"])
 
+    def test_a_lease_tells_which_of_two_networks_of_a_name(self):
+        # Its id is gone, two networks have its name, and this run renames the lease's.
+        self.net("q", "Presse", 207)
+        self.vlan(207, "Presse")
+        FakeOPNsense.state["vlans"][1]["descr"] = "Lager"
+        self.client("a", self.A, last_connection_network_id=uuid_for("gone"), last_connection_network_name="Presse")
+        self.lease("198.51.100.21", self.A, vlan=206)
+        for left_out, lines in ([], [f"{self.A}, 198.51.100.21, Lager"]), (["Lager"], []):
+            with self.subTest(left_out=left_out):
+                for api in "nets", "onets":
+                    FakeUniFi.state[api][2]["name"] = "Presse"
+                self.assertEqual(self.told(vlans={"parents": ["ix0"]}, joins={"enabled": True, "exclude_networks": left_out})[0], lines)
+
     def test_one_of_unifis_own_devices_alone(self):
         self.client("b", self.B, on="p")                                        # no address known
         FakeUniFi.state["devices"] = [{"mac": self.B, "name": "Antenne"}]
