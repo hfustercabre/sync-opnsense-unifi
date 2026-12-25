@@ -125,7 +125,6 @@ class PlanVlans(unittest.TestCase):
         self.assertTrue(any("Stale" in n for n in p.notes))
         upd = next(a for a in p.actions if a.op == "update")
         self.assertEqual(upd.ref, "n2")
-        self.assertEqual(upd.payload["net"]["raw"]["_id"], "n2")      # full object kept for the PUT
 
     def test_in_sync_is_noop(self):
         unifi = classic([{"_id": "x", "name": "Sensors", "purpose": "vlan-only", "vlan_enabled": True, "vlan": 60}])
@@ -1290,6 +1289,11 @@ class ApplyReloads(unittest.TestCase):
         with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()), self.assertRaises(s.ApiError):
             s.apply(s.Plan(actions[::-1]), Opn(), None, None, "opnsense_to_unifi")
         self.assertEqual(calls, ["set_alias", "add_alias", "apply_aliases"])
+        # A Hosts entry's refusal ends the run: nothing saved, no restart of Dnsmasq.
+        opn = mock.Mock(add_host=mock.Mock(side_effect=s.Refused("add_host failed: invalid")))
+        with redirect_stdout(io.StringIO()), self.assertRaises(s.Refused):
+            s.apply(s.Plan([s.Action("names", "create", "add host", {"host": "h"})]), opn, None, None, "unifi_to_opnsense")
+        self.assertEqual([c[0] for c in opn.method_calls], ["add_host"])
 
     def test_failed_reload_does_not_hide_the_write_error(self):
         opn, calls = self.opn({"set_alias": "set_item failed: invalid", "apply_dnsmasq": "dnsmasq HTTP 500",
@@ -4046,6 +4050,7 @@ class OpnsenseTrouble(FakeServers):
         for broken, which, gone in (False, ["a presse"], True), (False, [], False), (True, ["a presse"], False):
             with self.subTest(broken=broken, which=which), mock.patch.object(FakeOPNsense, "_handle", answer), \
                     self.deleted_meanwhile(*which):
+                FakeOPNsense.calls = []                 # the case before looked too
                 out, err = self.go(self.one_change(), "aliases", rc=0 if gone else 1)
                 self.assertEqual((err == self.GONE, "Done." in out, self.reloads), (gone, gone, []))
                 self.assertEqual("HTTP 500" in err, not gone, err)
@@ -8389,11 +8394,6 @@ class DefaultName(Shapes):
                 self.assertEqual([a.summary.partition(": ")[2] for a in p.actions],
                                  [f"network VLAN 205: DHCP Guarding {said} -> 192.0.205.1"])
 
-    def test_a_third_party_network_without_its_vlan(self):
-        FakeUniFi.state["onets"].append({"id": uuid_for("p"), "name": "Presse", "management": "UNMANAGED", "enabled": True,
-                                         "default": False, "metadata": {"origin": "USER_DEFINED"}})
-        self.assertIn("unexpected answer", self.go(rc=1))
-
     def test_a_network_without_its_id(self):
         self.net("p", "Presse", 205)
         del FakeUniFi.state["onets"][1]["id"]
@@ -9711,6 +9711,10 @@ class ClientGroups(Shapes):
                            [{"name": long, "members": [self.A]}])
         self.assertEqual(p.notes, [(f"client group '{long}': alias name unifi_werkstatt_und_lager_im_ar is already used by "
                                     "#werkstatt_und_lager_im_arbeit; skipped")])
+        p = s.plan_aliases([{"mac": self.B, "note": "#werkstatt_und_lager_im_archiv_2"}], [], {"groups": [long]},
+                           [{"name": long, "members": [self.A, "x"]}])          # "x": no MAC address, left out
+        self.assertEqual(([a.payload["content"] for a in p.actions], p.notes), ([self.A], [
+            f"#werkstatt_und_lager_im_archiv_2: alias name unifi_werkstatt_und_lager_im_ar is already used by client group '{long}'; skipped"]))
 
     def test_the_check_reads_them(self):
         self.assertIn("ok    UniFi: client groups (aliases.groups) readable\n", self.go("--check"))

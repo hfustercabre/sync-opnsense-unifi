@@ -62,7 +62,7 @@ versions: [Semantic Versioning](https://semver.org/).
 - A run no longer fails when UniFi says "Configured network does not exist" while networks are being made: it asks again.
 - A network's change that UniFi shows a moment late no longer counts as not made.
 - Where a network can only be written whole, a run no longer puts back a name, VLAN, DHCP Guarding or on/off state that
-  someone changed in UniFi meanwhile.
+  someone changed in UniFi meanwhile, nor turns one given to a UniFi gateway back into a Third-party Gateway network.
 - A client UniFi has but doesn't list no longer makes each run fail: it gets its name.
 - A new client gets only UniFi's Default bandwidth profile. When none was called so, it got the first of the list, with
   its speed limit; without any it wasn't added, and when they couldn't be read, a `names` run and `--check` failed. In
