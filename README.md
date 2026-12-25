@@ -21,10 +21,11 @@ Interfaces → Neighbors → Automatic Discovery).
 
 `groups = ["Smart TVs"]` in `[aliases]` does the same with a UniFi client group (not a bandwidth profile, which older
 UniFi pages call "Client Group"): its devices go into `unifi_smart_tvs`, together with those tagged `#smart_tvs`. The alias
-has the group's name in small letters, with `_` for other characters, cut to 31 characters with the prefix. Other groups
-are left out. A group without devices, or one you take out of `groups`, empties its alias unless a tag fills it. For a
-group UniFi doesn't have (renamed or deleted) a note says so, and its alias is neither made nor changed. UniFi 11.1.61 has
-these groups, older ones may not: when they can't be read, no alias is changed and the run fails.
+has the group's name in small letters, without accents and apostrophes, with one `_` between words, cut to 31 characters
+with the prefix. Other groups are left out. A group without devices, or one you take out of `groups`, empties its alias
+unless a tag fills it. For a group UniFi doesn't have (renamed or deleted) a note says so, and its alias is neither made
+nor changed. UniFi 11.1.61 has these groups, older ones may not: when they can't be read, no alias is changed and the run
+fails.
 
 An alias is the script's when its description is exactly `managed by unifi-sync`: keep it. An
 alias with the wanted name and another description is left alone, with a note. When a tag is
@@ -75,8 +76,9 @@ Without an API key everything goes through the classic API with a username + pas
 - A UniFi API key: UniFi Network → **Integrations** (before Network 11: Settings → Control Plane →
   Integrations) → Create API Key. Only a Super Admin can make one, and it has its admin's rights at most. With an
   end date, the runs fail from that day on. A key made at unifi.ui.com doesn't work here. For fewer rights, give its
-  admin a lower role afterwards: Site Admin is enough. With View Only the sync can only read, and `--check` fails if a job
-  writes to UniFi. UniFi can take 5 minutes to apply a new role: then run `--check` again before you make another key.
+  admin a lower role afterwards: Site Admin is enough. With View Only the key can only read, and `--check` fails if a job
+  needs it to write; a local admin in the config still writes. UniFi can take 5 minutes to apply a new role: then run
+  `--check` again before you make another key.
   With a key you need UniFi Network 9.1.119 or later, for the `vlans` and `wifi` jobs 10.0; before that, use a
   username and password.
   Only if the key is refused on the classic API (client names and notes, `default_name = "rename"`,
@@ -117,7 +119,7 @@ stopped by SIGTERM (time limit or stop). Use `--force` only after reading the li
 When UniFi refuses a VLAN's network or a client's name, or OPNsense an alias, or UniFi lists no client at all (`names`,
 `aliases`, `joins`), or its client groups can't be read (`aliases`), or the `joins` or `wifi` job can't do its check, the
 other changes are made first, then the run ends with `1`. Only a note, for `joins` and `wifi`: a list the sign-in may not
-read, and a UniFi Network before 10.0 (`wifi`).
+read, OPNsense's leases or VLANs that can't be read (`joins`), and a UniFi Network before 10.0 (`wifi`).
 When UniFi lists exactly 3,000 clients, the list may be cut short: each such run adds no client, changes no alias and
 deletes nothing, with a note (the alerts still say `ok`), and `joins` doesn't tell of a connected device missing from the
 list. Remove old clients in UniFi to end it.
@@ -184,10 +186,10 @@ character in the address.
 `enabled = true` in `[joins]` sends one ntfy message per run about the UniFi clients that have no Hosts
 entry with their MAC address and that it hasn't told of yet: name, MAC address, address, network, and the maker UniFi
 knows, or "private address" when the device made its MAC address up. An address or network UniFi doesn't know comes from
-the device's IPv4 lease in OPNsense, if it has exactly one and that fits what UniFi knows. If UniFi's default network
-isn't on the card in `parents`, put its card in `default_card` (`[vlans]`), or its leases may be ignored. The
-first message lists all those already there; past ntfy's 4,096 bytes it ends with how many more, and a name over
-60 characters is cut. The run's output has them all, with their whole names.
+the device's IPv4 lease in OPNsense, if it has exactly one and that fits what UniFi knows. Unless UniFi's default
+network is on the only card in `parents`, put its card in `default_card` (`[vlans]`), or leases may be ignored or taken
+for the wrong network's. The first message lists all those already there; past ntfy's 4,096 bytes it ends with how many
+more, and a name over 60 characters is cut. The run's output has them all, with their whole names.
 
 - `exclude_networks = ["Visitors"]` leaves out the devices on these UniFi networks. Any other new
   device then waits until UniFi or a lease tells its network (a lease counts only while the device is connected). When
@@ -315,8 +317,8 @@ uv run --no-project --with "$(grep -o '^hypothesis==[0-9.]*' requirements-ci.txt
 ## Networks and Wi-Fi
 
 **Names.** A network is called like the VLAN's description in OPNsense; without one, like the interface the VLAN is
-assigned to (not one OPNsense itself named, like "OPT3"); else "VLAN201". One that UniFi Fabric manages keeps its name and
-DHCP Guarding, with a note: change it there.
+assigned to (not if that is only "OPT" and a number); else "VLAN201". One that UniFi Fabric manages keeps its name and DHCP
+Guarding, with a note: change it there.
 
 **New networks and switch ports.** A port or port profile set to custom VLANs doesn't carry a new network until you add it
 there.
@@ -332,8 +334,8 @@ on it. Otherwise the sync makes a new network, and they stay on the old one.
 **The default network's name.** `default_name` in `[vlans]` compares UniFi's default network (the one
 without a VLAN) with OPNsense's interface on the card that carries the VLANs: `"warn"` adds a note when the
 names differ, `"rename"` gives UniFi's OPNsense's name, `"off"` (the default) does nothing. With several
-cards in `parents`, `default_card` says which one. It never takes a name another UniFi network has, nor one OPNsense
-itself gave, like "OPT3" (a note instead). After a rename it reads the network again, and stops with an error if anything
+cards in `parents`, `default_card` says which one. It never takes a name another UniFi network has, nor one that is
+only "OPT" and a number (a note instead). After a rename it reads the network again, and stops with an error if anything
 but the name changed (or what UniFi changes itself the first time: `setting_preference` added, a `dhcpdv6_enabled` that
 is off left out).
 

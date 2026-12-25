@@ -7,10 +7,10 @@ versions: [Semantic Versioning](https://semver.org/).
 
 ### Updating
 
-- A VLAN without a description in OPNsense is now called like the interface it is assigned to (not one OPNsense itself
-  named, like "OPT3"), no longer "VLAN201": with `rename = true` the next run renames its UniFi network. Do a dry run
-  first (README, Install), and put the new name in `exclude_networks` and `[wifi]` if the old one is there. To keep the
-  old name, write it as the VLAN's description.
+- A VLAN without a description in OPNsense is now called like the interface it is assigned to (not if that is only "OPT"
+  and a number), no longer "VLAN201": with `rename = true` the next run renames its UniFi network. Do a dry run first
+  (README, Install), and put the new name in `exclude_networks` and `[wifi]` if the old one is there. To keep the old
+  name, write it as the VLAN's description.
 - A wired device with several Hosts entries whose address UniFi doesn't know: OPNsense's leases are now matched to its
   UniFi network by VLAN, no longer by the interface's name (still so for UniFi's default network, which has no VLAN). It
   can get another name, or its first one: do a dry run first.
@@ -20,12 +20,14 @@ versions: [Semantic Versioning](https://semver.org/).
   no longer tells of its device, and the `names` job gives it the entry's name, in place of one it has in UniFi, or adds
   the device. One that also has an entry by MAC address with another name now has two names: see README, Day to day. To
   keep a name typed in UniFi, also in the case of several entries above, put it in each entry as `#name=…`, or add
-  `#nounifi`.
+  `#nounifi`. Do a dry run first.
 - With `exclude_networks`, devices that waited for their network are now told of when a DHCP lease in OPNsense tells it.
 - Without an API key, VLANs 4001 to 4009 are now made in UniFi (before: skipped with a note). Put one to leave out in
   `exclude_tags`, also one an older UniFi refuses: each run would fail.
 - With UniFi Network before 10.0 too, `--check` now fails for an API key whose admin may only read (there it was a note).
   It also fails for a Hosts or alias list that OPNsense 26.7 cuts off, as the runs did already.
+- Without an API key, a run now stops when UniFi's first page answers HTTP 502 or 503 three times; before, it took the
+  server for the self-hosted Network Application. If a proxy in front of yours always answers so, set `unifi_os = false`.
 - When a network is made, changed or deleted over the official API and the answer isn't UniFi's, such as a proxy's web
   page, the run now stops; it counted as done.
 
@@ -35,7 +37,8 @@ versions: [Semantic Versioning](https://semver.org/).
   `unifi_smart_tvs`.
 - The message about new devices names each one's maker, or says "private address" when a device made its MAC address up.
 - `joins` takes an address or network UniFi doesn't know from the device's IPv4 lease in OPNsense, if it has exactly one.
-- A note for a Hosts entry whose MAC address has no colons: OPNsense makes no reservation of it.
+- `names`, in its default direction, notes a Hosts entry whose MAC address has no colons: OPNsense makes no reservation of
+  it.
 - `--check` reads the whole Hosts and alias lists, as a run does, and says when `names`, `joins` or `wifi` may
   need **Interfaces: VLAN** and when no Hosts entry has a MAC address.
 - `--setup` goes on with the https address when a server redirects an `http://` one there, before it asks for a key; else
@@ -47,7 +50,7 @@ versions: [Semantic Versioning](https://semver.org/).
 - When UniFi lists exactly 3,000 clients, its list may be cut short: that run adds no client, changes no alias and
   deletes nothing, with a note; `joins` doesn't tell of a connected device missing from the list.
 - `delete_unused` deletes nothing while UniFi lists no connected device at all.
-- `default_name` no longer gives UniFi's default network a name OPNsense made itself, like "OPT3": a note instead.
+- `default_name` no longer gives UniFi's default network a name that is only "OPT" and a number: a note instead.
 - A VLAN's network that UniFi Fabric manages is no longer renamed, nor its DHCP Guarding changed: a note instead.
 - With Dnsmasq switched off in OPNsense, the old names direction no longer fails when it loads the Hosts entries.
 - A Hosts entry or alias that someone deletes in OPNsense during a run is left out of that run, with a warning; the next
