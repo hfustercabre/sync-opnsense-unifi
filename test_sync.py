@@ -10233,6 +10233,8 @@ class JoinsWired(Shapes):
         FakeAlerts.got = []
         self.go("--apply")
         self.assertEqual(FakeAlerts.got, [])                                    # told of once
+        FakeOPNsense.state["hosts"].append(opn_host("tor", "tor", "198.51.100.21", self.A))
+        self.assertIn("Everything is in sync", self.go())                       # no record to take the code off
 
 
 class Joins(Shapes):
@@ -10550,8 +10552,17 @@ class Joins(Shapes):
         FakeUniFi.state["connected"] = [unifi_connected("c", self.C, vlan=205)]
         self.assertIn(f"{self.C}, 172.18.5.7, Werkstatt", self.go())
         # Its last network was called so before, and is another one by its id.
-        FakeUniFi.state["users"][-1].update(last_connection_network_id=uuid_for("g"), last_ip="172.18.6.7")
+        its = FakeUniFi.state["users"][-1]
+        its.update(last_connection_network_id=uuid_for("g"), last_ip="172.18.6.7")
         self.assertIn(f"{self.C}, no address known, Werkstatt", self.go())
+        # A deleted one of another name; then of the name of one this run makes again.
+        its.update(last_connection_network_id=uuid_for("gone"), last_connection_network_name="Archiv", last_ip="172.18.5.7")
+        self.assertIn(f"{self.C}, no address known, Werkstatt", self.go())
+        its["last_connection_network_name"] = "Werkstatt"
+        for api in "nets", "onets":
+            FakeUniFi.state[api] = [n for n in FakeUniFi.state[api] if n["name"] != "Werkstatt"]
+        self.vlan(205, "Werkstatt")
+        self.assertIn(f"{self.C}, 172.18.5.7, Werkstatt", self.go(vlans={"parents": ["ix0"]}))
 
     def test_a_left_out_network_made_again(self):
         # The record has the first one's id: only the name it carries tells.
@@ -10927,6 +10938,8 @@ class Joins(Shapes):
         self.client("c", self.C)
         self.assertIn("own devices not read, so no message", self.go("--apply"))
         self.assertEqual(self.sent(), [])
+        FakeUniFi.state["users"] = [u for u in FakeUniFi.state["users"] if u["mac"] == self.A]     # told of: nothing new
+        self.assertNotIn("own devices", self.go("--apply"))
 
     def test_one_note_refused_the_others_are_marked(self):
         self.client("c", self.C, on="w")
@@ -11083,6 +11096,12 @@ class NamesNetworks(unittest.TestCase):
             opn_lease("172.22.200.9", mac, "", "vlan0205", "Werkstatt")]
         self.assertIsNone(s.name_where_leased(entries, mac, "Werkstatt", leases))
         self.assertEqual(s.name_where_leased(entries, mac, "Werkstatt", leases, ["172.22.0.0/16"]), "saege")
+        hosts = [opn_host(name, name, ips[0], mac) for name, ips in entries]
+        for seen in {"last_connection_network_name": "Werkstatt"}, {"last_ip": "172.22.200.9"}:    # by its lease, its address
+            with self.subTest(seen=seen):
+                p = s.plan_names_to_unifi(hosts, [unifi_client("c1", mac, **seen)], [], {"networks": ["172.22.0.0/16"]},
+                                          leases=lambda: leases)
+                self.assertEqual([a.payload["name"] for a in p.actions], ["saege"])
 
     def test_a_network_that_is_not_a_24(self):
         entries = [("saege", ["172.22.1.5"]), ("saege-alt", ["172.23.1.5"])]
@@ -11345,6 +11364,9 @@ class CheckNew(Shapes):
         self.assertIn(said, out)
         self.assertIn("the wifi job needs the official API", out)
         self.assertIn("vlans.delete_unused needs the official API", out)
+        out = self.go("--check", joins={}, wifi={})                 # nothing is deleted: what only that needs isn't read
+        for what in "connected clients", "port profiles":
+            self.assertNotIn(what, out)
 
 
 class SetupNew(Setup):

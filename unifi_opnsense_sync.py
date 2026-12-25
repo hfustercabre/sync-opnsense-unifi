@@ -2594,7 +2594,6 @@ def plan_joins(hosts: list[dict], clients: list[dict], not_stored: list[dict], n
     gone = excluded_gone(exclude, nets, earlier)
     if gone:
         plan.notes.append(gone)
-    forgotten = {a.payload["mac"] for a in earlier.actions if a.op == "delete" and "mac" in a.payload}
     writes = {a.ref: a for a in earlier.actions if a.job == "names" and a.ref}
     # (sort key, MAC, its line and the message's, how its code is kept)
     fresh: list[tuple[tuple, str, tuple[str, str], dict]] = []
@@ -2619,7 +2618,7 @@ def plan_joins(hosts: list[dict], clients: list[dict], not_stored: list[dict], n
 
     for c, stored in [(c, True) for c in clients] + [(c, False) for c in not_stored]:
         mac = norm_mac(c.get("mac"))
-        if not mac or mac in done or mac in forgotten or (stored and not c.get("_id")):
+        if not mac or mac in done or (stored and not c.get("_id")):
             continue
         done.add(mac)
         write = writes.get(c["_id"]) if stored else None
