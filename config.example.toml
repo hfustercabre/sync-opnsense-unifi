@@ -27,7 +27,7 @@ enabled = true
 parents = ["igb1"]                   # OPNsense card(s) carrying the VLANs. Keeps a provider's VLANs out.
 exclude_tags = []                    # e.g. [99] for a VLAN UniFi should never see
 rename = true                        # keep UniFi network names equal to the OPNsense VLAN description
-dhcp_guard = ""                      # e.g. "192.168.{vlan}.1": only OPNsense may hand out addresses (official API only)
+dhcp_guard = ""                      # e.g. "192.168.{vlan}.1": only OPNsense may hand out addresses (IPv4, official API only)
 default_name = "off"                 # UniFi's default network (no VLAN) named unlike OPNsense's interface:
                                      # "off" = do nothing, "warn" = a note, "rename" = change it in UniFi
 default_card = ""                    # the OPNsense card it goes with; "" = the only one in parents

@@ -18,7 +18,9 @@ to block or group devices, not to grant access.
 
 An alias is the script's when its description is exactly `managed by unifi-sync`: keep it. An
 alias with the wanted name and another description is left alone, with a note. When a tag is
-no longer used, its alias is emptied, never deleted (rules may use it). Emptying an alias, or
+no longer used, its alias is emptied, never deleted (rules may use it). Don't rename one in OPNsense: the
+next run makes the old name again and empties the renamed one. For another name, change the tag and put
+the new alias in your rules. Emptying an alias, or
 taking more than half of its devices, counts as a delete toward `max_deletes`; a plan that
 empties every managed alias (two or more) stops the run. `--force` lets both through.
 
@@ -31,8 +33,12 @@ in the code as `names.direction = "unifi_to_opnsense"`, kept for a future two-wa
 |---|---|---|
 | Path | `/proxy/network/integration/v1/…` | `/proxy/network/api/s/<site>/…` |
 | Documented | yes | no (what the UniFi web page uses) |
-| Used for | networks (`vlans` job), Wi-Fi names (`wifi`) | client names and notes (`names`, `aliases`, `joins`), the default network's name |
+| Used for | networks (`vlans` job), Wi-Fi names (`wifi`) | client names and notes (`names`, `aliases`, `joins`), a network's new name or DHCP Guarding |
 | Sign-in | API key | the same API key; if refused, a local admin username + password |
+
+A new name or DHCP Guarding goes over the classic API because it changes only that. Where it can't (key refused, or
+more than three DHCP servers), the official one does it, and also puts settings it doesn't know back to their
+defaults, such as the network's own IGMP snooping.
 
 Without an API key everything goes through the classic API with a username + password
 (DHCP Guarding, `delete_unused` and the `wifi` job are then not available).
@@ -50,11 +56,13 @@ Without an API key everything goes through the classic API with a username + pas
 - A UniFi API key: UniFi Network → **Integrations** (before Network 11: Settings → Control Plane →
   Integrations) → Create API Key. Only a Super Admin can make one, and it has its admin's rights at most. With an
   end date, the runs fail from that day on. A key made at unifi.ui.com doesn't work here.
-  With a key, the `vlans` and `wifi` jobs need UniFi Network 10.0 or later.
+  With a key you need UniFi Network 9.1.119 or later, for the `vlans` and `wifi` jobs 10.0; before that, use a
+  username and password.
   Only if the key is refused on the classic API (client names and notes, `default_name = "rename"`,
   `delete_unused`): a local-only admin (Site Admin, no two-step login; a UniFi Fabric member takes API
-  keys only). The `vlans` job alone then signs in with it too, in each run while UniFi has a network
-  OPNsense lacks (to say which clients use it): an old password is one failed sign-in per run.
+  keys only). The `vlans` job alone then signs in with it too: in each run while UniFi has a network OPNsense lacks
+  (to say which clients use it), and to change a network's name or DHCP Guarding. An old password is one failed
+  sign-in each time.
 - Self-hosted Network Application (`https://<address>:8443`; its last version is 10.6, UniFi OS
   Server replaces it): no API key; a local admin (username + password). DHCP Guarding,
   `delete_unused` and the `wifi` job are not available. If the login takes it for UniFi OS (or the
@@ -84,8 +92,8 @@ Exit codes: `0` done (or dry run), `1` error (cannot connect, refused, bad confi
 switched on; `--check`: a FAIL line), `2` stopped by a safety check (too many changes or deletes,
 every alias emptied, empty source), `64` wrong option, `130` `--setup` stopped (Ctrl-C or end of input), `143`
 stopped by SIGTERM (time limit or stop). Use `--force` only after reading the list of changes.
-When UniFi refuses a VLAN's network or a client's name, or the `joins` or `wifi` job can't do its check, the other
-changes are made first, then the run ends with `1`; a list its sign-in may not read, or a UniFi Network before 10.0
+When UniFi refuses a VLAN's network or a client's name, or OPNsense an alias, or the `joins` or `wifi` job can't do its
+check, the other changes are made first, then the run ends with `1`; a list its sign-in may not read, or a UniFi Network before 10.0
 (`wifi`), is only a note.
 
 ### First real run
@@ -163,7 +171,7 @@ first one lists all those already there; past ntfy's 4,096 bytes it ends with ho
 - With about 1,000 devices in the first message, writing the codes can take longer than a run may (5 minutes):
   the next runs tell of the rest again.
 - With two OPNsense on one UniFi site, each leaves out the other's networks here.
-- Without `ntfy_url`, or with an empty Hosts list, it does nothing and says so.
+- Without `ntfy_url`, or with no MAC address in the Hosts list, it does nothing and says so.
 - Phones and laptops can change their private Wi-Fi address: each new one is a new device.
 - Whoever knows the ntfy topic can read these names and addresses: pick one that is hard to guess, or one
   only you may read on the ntfy server (then set `ntfy_token`).
@@ -276,6 +284,10 @@ names differ, `"rename"` gives UniFi's OPNsense's name, `"off"` (the default) do
 cards in `parents`, `default_card` says which one. It never takes a name another UniFi network has. After a
 rename it reads the network again, and stops with an error if anything but the name changed (or what UniFi
 changes itself the first time: `setting_preference` added, a `dhcpdv6_enabled` that is off left out).
+
+**Short and long names.** UniFi takes 2 to 32 characters for a network's name (seen on Network 11.1.61), with the
+" (VLAN 60)" that a second one of the same name gets. For others the dry run and `--check` have a note; the run still
+tries, and fails if UniFi refuses.
 
 **Networks OPNsense no longer has.** A Third-party Gateway network without an OPNsense VLAN gets a note that
 says what still uses it: Wi-Fi names, UniFi devices, switch port profiles, and clients last seen on it.
