@@ -5,6 +5,79 @@ versions: [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Updating
+
+- A VLAN without a description in OPNsense is now called like the interface it is assigned to (not one OPNsense itself
+  named, like "OPT3"), no longer "VLAN201": with `rename = true` the next run renames its UniFi network. Do a dry run
+  first, and put the new name in `exclude_networks` and `[wifi]` if the old one is there. To keep the old name, write it
+  as the VLAN's description.
+- A wired device with several Hosts entries whose address UniFi doesn't know: OPNsense's leases are now matched to its
+  UniFi network by VLAN, no longer by the interface's name (still so for UniFi's default network, which has no VLAN). It
+  can get another name, or its first one: do a dry run first.
+- On a UniFi without any client the `names`, `aliases` and `joins` jobs fail and the others go on: the run ends with `1`.
+  Before, with `names` or `aliases` on, it ended with `2` before anything was done.
+- A Hosts entry with a client ID like `01:02:00:5e:00:53:01` now counts as one for the MAC address after the `01:`: `joins`
+  no longer tells of its device, and the `names` job gives it the entry's name, in place of one it has in UniFi.
+- With `exclude_networks`, devices that waited for their network are now told of when a DHCP lease in OPNsense tells it.
+- Without an API key, VLANs 4001 to 4009 are now made in UniFi (before: skipped with a note). Put one to leave out in
+  `exclude_tags`, also one an older UniFi refuses: each run would fail.
+- `--check` now fails for an API key whose admin may only read with UniFi Network before 10.0 too (there it was a note),
+  and for a Hosts or alias list that OPNsense 26.7 cuts off, as the runs did already.
+- When a network is made, changed or deleted over the official API and the answer isn't UniFi's, such as a proxy's web
+  page, the run now stops; it counted as done.
+
+### Added
+
+- `groups` in `[aliases]`: UniFi client groups fill MAC aliases too, beside the `#tags`. `groups = ["Smart TVs"]` makes
+  `unifi_smart_tvs`.
+- The message about new devices names each one's maker, or says "private address" when a device made its MAC address up.
+- `joins` takes an address or network UniFi doesn't know from the device's DHCP lease in OPNsense, if it has exactly one.
+- A note for a Hosts entry whose MAC address has no colons: OPNsense makes no reservation of it.
+- `--check` reads the whole Hosts and alias lists, as a run does, and says when `names`, `joins` or `wifi` may
+  need **Interfaces: VLAN** and when no Hosts entry has a MAC address.
+- `--setup` goes on with the https address when a server redirects an `http://` one there, before it asks for a key; else
+  it says that the key goes unencrypted.
+
+### Changed
+
+- A list UniFi answers with HTTP 502 or 503 (busy, or a backup being written) is asked for twice more.
+- When UniFi lists exactly 3,000 clients, its list may be cut short: that run adds no client, changes no alias and
+  deletes nothing, with a note.
+- `delete_unused` deletes nothing while UniFi lists no connected device at all.
+- `default_name` no longer gives UniFi's default network a name OPNsense made itself, like "OPT3": a note instead.
+- A VLAN's network that UniFi Fabric manages is no longer renamed, nor its DHCP Guarding changed: a note instead.
+- With Dnsmasq switched off in OPNsense, the old names direction no longer fails when it loads the Hosts entries.
+- A Hosts entry or alias that someone deletes in OPNsense during a run is left out of that run, with a warning; the next
+  one makes it anew if UniFi still asks for it. Before, the same run did.
+- DHCP Guarding is read network by network only when `dhcp_guard` is set: fewer calls.
+- `--check` and `--setup` say UniFi's reason for a refused sign-in, for example that the account is locked, no longer only
+  that the username or password is wrong.
+- `--check` and `--setup` say to try again in a few minutes when a server is only busy (HTTP 502 or 503).
+- `--check` without an API key says that `dhcp_guard` does nothing there, as a run does.
+
+### Fixed
+
+- A UniFi OS whose first page redirects to its own sign-in page is no longer taken for the self-hosted Network
+  Application, and `--check` no longer fails on it.
+- A run no longer fails when UniFi says "Configured network does not exist" while networks are being made: it asks again.
+- A network's change that UniFi shows a moment late no longer counts as not made.
+- Where a network can only be written whole, a run no longer puts back a name, VLAN, DHCP Guarding or on/off state that
+  someone changed in UniFi meanwhile.
+- A client UniFi has but doesn't list no longer makes each run fail: it gets its name.
+- A new client gets only UniFi's Default bandwidth profile. When none was called so, it got the first of the list, with
+  its speed limit; without any it wasn't added, and when they couldn't be read, a `names` run and `--check` failed.
+- `joins` names the right network for a device connected to one that the same run makes, and leaves it out if
+  `exclude_networks` has that one. Before, it went by the device's old network.
+- The message about new devices calls a network by the name the same run gives it, not by its old one.
+- A wired device with several Hosts entries, last seen before UniFi's default network was renamed, could be skipped or get
+  the other entry's name: OPNsense's leases are now matched by the network's present name.
+- The alert of a run stopped by its time limit also names the jobs that had failed before.
+- A sign-in UniFi answers without a session says to wait, not that rights are missing.
+- After an OPNsense reload that took over a minute, the error says that OPNsense may still be working on it. Dnsmasq isn't
+  reloaded a second time when it is running by then.
+- The README says what `dhcp_guard` has to hold, how to change a VLAN's number, what `delete_unused` can't see, what an
+  alias matches and when, and to back up both servers first.
+
 ## [0.4.1] - 2026-12-25
 
 ### Updating

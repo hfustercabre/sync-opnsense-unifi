@@ -9,12 +9,21 @@ server. Writing changes is not tested there yet.
 |---|---|---|
 | `vlans` | OPNsense → UniFi | Each VLAN on the OPNsense card(s) you name becomes a **Third-party Gateway** network in UniFi with the same number and name. Optional **DHCP Guarding** (only OPNsense may hand out addresses). Optional too: the default network's name, and deleting unused networks (Networks and Wi-Fi). |
 | `names` | OPNsense → UniFi (default) | **OPNsense owns the names.** Each Dnsmasq **Hosts** entry (reservation: name, MAC address, address) gives its name to that device in UniFi's client list. Devices UniFi hasn't seen yet are added already named. Devices without a Hosts entry are left alone, unless `clear_names` is on (Day to day). |
-| `aliases` | UniFi → OPNsense (off by default) | `#tags` in a client's UniFi **note** (e.g. `#tv #printer`) become OPNsense firewall aliases of type MAC: `unifi_tv`, `unifi_printer`. `#nodns` and `ignore_tag` make no alias. |
+| `aliases` | UniFi → OPNsense (off by default) | `#tags` in a client's UniFi **note** (e.g. `#tv #printer`) become OPNsense firewall aliases of type MAC: `unifi_tv`, `unifi_printer`. `#nodns` and `ignore_tag` make no alias. UniFi client groups can fill them too (`groups`). |
 | `joins` | UniFi → ntfy (off by default) | A message when UniFi sees a device that has no Hosts entry (Alerts). |
 | `wifi` | a check of UniFi (off by default) | A note when a Wi-Fi name is on another network than you expect. It changes nothing (Networks and Wi-Fi). |
 
-Alias members are whoever UniFi admins tag, and MAC addresses can be spoofed: use these aliases
-to block or group devices, not to grant access.
+Alias members are whoever UniFi admins tag or put in a client group that fills one, and MAC addresses can be spoofed: use
+these aliases to block or group devices, not to grant access. OPNsense turns the MAC addresses into IP addresses once a minute: a
+device that has just joined is matched up to a minute later, and an address it had before can stay in the alias until
+another device takes it, or for the time set in Interfaces → Hostwatch (before OPNsense 26.7.9:
+Interfaces → Neighbors → Automatic Discovery).
+
+`groups = ["Smart TVs"]` in `[aliases]` does the same with a UniFi client group: its devices go into `unifi_smart_tvs`,
+together with those tagged `#smart_tvs`. Other groups are left out. A group without devices, or one you take out of
+`groups`, empties its alias unless a tag fills it. For a group UniFi doesn't have (renamed or deleted) a note says so, and
+its alias is neither made nor changed. UniFi 11.1.61 has these groups, older ones may not: when they can't be read, no alias
+is changed and the run fails.
 
 An alias is the script's when its description is exactly `managed by unifi-sync`: keep it. An
 alias with the wanted name and another description is left alone, with a note. When a tag is
@@ -22,7 +31,11 @@ no longer used, its alias is emptied, never deleted (rules may use it). Don't re
 next run makes the old name again and empties the renamed one. For another name, change the tag and put
 the new alias in your rules. Emptying an alias, or
 taking more than half of its devices, counts as a delete toward `max_deletes`; a plan that
-empties every managed alias (two or more) stops the run. `--force` lets both through.
+empties every managed alias (two or more; those of `groups` don't count while one of them stays filled) stops the run.
+`--force` lets both through.
+
+After a change to an alias OPNsense loads its firewall rules again: rules you saved there but haven't applied yet go
+live with it.
 
 The old names direction (UniFi → OPNsense, reserving the device's current address) is still
 in the code as `names.direction = "unifi_to_opnsense"`, kept for a future two-way mode.
@@ -31,16 +44,16 @@ in the code as `names.direction = "unifi_to_opnsense"`, kept for a future two-wa
 
 | | Official UniFi Network API | Classic API |
 |---|---|---|
-| Path | `/proxy/network/integration/v1/…` | `/proxy/network/api/s/<site>/…` |
+| Path | `/proxy/network/integration/v1/…` | `/proxy/network/api/s/<site>/…`; client groups: `/proxy/network/v2/api/site/<site>/…` |
 | Documented | yes | no (what the UniFi web page uses) |
-| Used for | networks (`vlans` job), Wi-Fi names (`wifi`) | client names and notes (`names`, `aliases`, `joins`), a network's new name or DHCP Guarding |
+| Used for | networks (`vlans` job), Wi-Fi names (`wifi`) | client names and notes (`names`, `aliases`, `joins`), client groups (`aliases`), a network's new name or DHCP Guarding |
 | Sign-in | API key | the same API key; if refused, a local admin username + password |
 
 A new name or DHCP Guarding goes over the classic API because it changes only that. Where it can't (the key is
 refused and no local admin works, UniFi answers the change with an error, or more than three DHCP servers), the
 official one does it, and also puts settings it doesn't know back to their defaults, such as the network's own IGMP
-snooping. If UniFi answers the sign-in or the list of networks with HTTP 429 or 5xx, the run stops, and the next one
-tries again.
+snooping. A list UniFi answers with HTTP 502 or 503 is asked for twice more. If UniFi answers the sign-in or the list of
+networks with HTTP 429 or 5xx, the run stops, and the next one tries again.
 
 Without an API key everything goes through the classic API with a username + password
 (DHCP Guarding, `delete_unused` and the `wifi` job are then not available).
@@ -50,14 +63,19 @@ Without an API key everything goes through the classic API with a username + pas
 - OPNsense with **Dnsmasq** as DHCP server (default since 25.7).
 - An OPNsense API key: System → Access → Users → a dedicated user (for example `unifisync`) with
   only the privileges it needs (**Services: Dnsmasq DNS/DHCP: Settings**, **Interfaces: VLAN**,
-  plus **Firewall: Alias: Edit** if the aliases job is on), then **API keys → +**.
+  plus **Firewall: Alias: Edit** if the aliases job is on), then **API keys → +**. With the aliases job off the sync
+  only reads OPNsense: give the user **System: Deny config write** too. Take it away before you switch on aliases or the
+  old names direction: `--check` can't see it, and each change would fail with HTTP 500. Privileges from a group with **Source Networks** count only from those networks.
+- With two OPNsense in a cluster, `url` is the primary's own address, not the shared one.
 - OPNsense 26.7 can cut off answers over 64 KiB, such as a list of some 200 Hosts entries
   ([core issue 11312](https://github.com/opnsense/core/issues/11312)). The sync then asks again, three times in all.
   If a run still ends with "the answer was cut off" and you chose the web interface's SSL ciphers by hand, go back to
   the default ones (26.7.1 or later), or set the tunable `kern.ipc.tls.enable` to `0` and restart the web interface.
 - A UniFi API key: UniFi Network → **Integrations** (before Network 11: Settings → Control Plane →
   Integrations) → Create API Key. Only a Super Admin can make one, and it has its admin's rights at most. With an
-  end date, the runs fail from that day on. A key made at unifi.ui.com doesn't work here.
+  end date, the runs fail from that day on. A key made at unifi.ui.com doesn't work here. For fewer rights, give its
+  admin a lower role afterwards: Site Admin is enough. With View Only the sync can only read, and `--check` fails if a job
+  writes to UniFi. UniFi can take 5 minutes to apply a new role: then run `--check` again before you make another key.
   With a key you need UniFi Network 9.1.119 or later, for the `vlans` and `wifi` jobs 10.0; before that, use a
   username and password.
   Only if the key is refused on the classic API (client names and notes, `default_name = "rename"`,
@@ -67,7 +85,8 @@ Without an API key everything goes through the classic API with a username + pas
   sign-in each time.
 - Self-hosted Network Application (`https://<address>:8443`; its last version is 10.6, UniFi OS
   Server replaces it): no API key; a local admin (username + password). DHCP Guarding,
-  `delete_unused` and the `wifi` job are not available. If the login takes it for UniFi OS (or the
+  `delete_unused` and the `wifi` job are not available. UniFi refuses more than some 5 sign-ins in a few minutes, and an
+  install alone can need that many: wait a few minutes before you run it again. If the login takes it for UniFi OS (or the
   reverse), set `unifi_os = false` (or `true`) in `[unifi]`; the default `"auto"` asks the server.
 
 ## Run
@@ -92,13 +111,21 @@ reads its admin's role and asks for a new network without any fields, which UniF
 
 Exit codes: `0` done (or dry run), `1` error (cannot connect, refused, bad config, no job
 switched on; `--check`: a FAIL line), `2` stopped by a safety check (too many changes or deletes,
-every alias emptied, empty source), `64` wrong option, `130` `--setup` stopped (Ctrl-C or end of input), `143`
+every alias emptied, no network in UniFi), `64` wrong option, `130` `--setup` stopped (Ctrl-C or end of input), `143`
 stopped by SIGTERM (time limit or stop). Use `--force` only after reading the list of changes.
-When UniFi refuses a VLAN's network or a client's name, or OPNsense an alias, or the `joins` or `wifi` job can't do its
-check, the other changes are made first, then the run ends with `1`; a list its sign-in may not read, or a UniFi Network before 10.0
-(`wifi`), is only a note.
+When UniFi refuses a VLAN's network or a client's name, or OPNsense an alias, or UniFi lists no client at all (`names`,
+`aliases`, `joins`), or its client groups can't be read (`aliases`), or the `joins` or `wifi` job can't do its check, the
+other changes are made first, then the run ends with `1`. Only a note, for `joins` and `wifi`: a list the sign-in may not
+read, and a UniFi Network before 10.0 (`wifi`).
+When UniFi lists exactly 3,000 clients, the list may be cut short: that run adds no client, changes no alias and deletes
+nothing, and says so.
 
 ### First real run
+
+Download a backup of both servers first (OPNsense: System → Configuration → Backups). UniFi keeps no old names, and
+OPNsense's own history keeps only its last saves (100 by default); each changed alias is one. Before you restore one server
+later, take `--apply` out of `SYNC_ARGS` (Docker: then run `docker compose up -d --force-recreate`), and do a dry run after
+it: an older OPNsense's VLANs and names go to UniFi, an older UniFi's tags and client groups to OPNsense's aliases.
 
 Before each `--apply`, run the same without it and read the list of changes:
 
@@ -153,14 +180,17 @@ character in the address.
 ### New devices
 
 `enabled = true` in `[joins]` sends one ntfy message per run about the UniFi clients that have no Hosts
-entry with their MAC address and that it hasn't told of yet: name, MAC address, address and network. The
-first one lists all those already there; past ntfy's 4,096 bytes it ends with how many more, and a name over
-60 characters is cut. The run's output has them all, whole.
+entry with their MAC address and that it hasn't told of yet: name, MAC address, address, network, and the maker UniFi
+knows, or "private address" when the device made its MAC address up. An address or network UniFi doesn't know comes from
+the device's DHCP lease in OPNsense, if it has exactly one and that fits what UniFi knows. If UniFi's default network
+isn't on the card in `parents`, put its card in `default_card` (`[vlans]`), or its leases may be ignored. The
+first message lists all those already there; past ntfy's 4,096 bytes it ends with how many more, and a name over
+60 characters is cut. The run's output has them all, with their whole names.
 
-- `exclude_networks = ["Visitors"]` leaves out the devices on these UniFi networks. A device whose
-  network UniFi has never told then waits. When UniFi has no network with one of these names (you renamed
-  it), a note says so and no message is sent until you change the name here. A run that is about to rename one,
-  or to give its name to another network, says it too.
+- `exclude_networks = ["Visitors"]` leaves out the devices on these UniFi networks. Any other new
+  device then waits until UniFi or a lease tells its network (a lease counts only while the device is connected). When
+  UniFi has no network with one of these names (you renamed it), a note says so and no message is sent until you change
+  the name here. A run that is about to rename one, or to give its name to another network, says it too.
 - UniFi can name the wrong network for a device. While it is connected, its VLAN decides if UniFi tells it (on
   Wi-Fi); once it has left, only UniFi's record is known, so a device you leave out can still be told of.
 - A client you added in UniFi that has never connected is told of when it does.
@@ -188,7 +218,7 @@ Every 10 minutes is plenty. Wherever it runs, it must reach the OPNsense and Uni
 |---|---|---|
 | LXC (systemd timer) | a Linux container or machine is always on | one more small system to update |
 | Docker | a Docker host is always on | a stopped loop is only noticed through healthchecks.io |
-| OPNsense (cron job) | no other always-on machine | not a supported OPNsense setup: puts UniFi secrets on the firewall; a reinstall or configuration restore loses it (run the installer again) |
+| OPNsense (cron job) | no other always-on machine | not a supported OPNsense setup: puts UniFi secrets on the firewall; a reinstall loses it, and a configuration backup doesn't hold it (run the installer again) |
 
 ### Install
 
@@ -281,6 +311,20 @@ uv run --no-project --with "$(grep -o '^hypothesis==[0-9.]*' requirements-ci.txt
 
 ## Networks and Wi-Fi
 
+**Names.** A network is called like the VLAN's description in OPNsense; without one, like the interface the VLAN is
+assigned to (not one OPNsense itself named, like "OPT3"); else "VLAN201". One that UniFi Fabric manages keeps its name and
+DHCP Guarding, with a note: change it there.
+
+**New networks and switch ports.** A port or port profile set to custom VLANs doesn't carry a new network until you add it
+there.
+
+**DHCP Guarding.** `dhcp_guard` in `[vlans]` is OPNsense's own address in each VLAN, `{vlan}` standing for its number:
+`"192.168.{vlan}.1"`, or a list when it has several (with two OPNsense in a cluster, each one's own). A wrong address there stops DHCP in
+that VLAN. Empty changes nothing: a guard UniFi has stays until you take it out there. UniFi's default network isn't covered.
+
+**Another number for a VLAN.** Change it in UniFi's network too, before the next run: its Wi-Fi names and port profiles stay
+on it. Otherwise the sync makes a new network, and they stay on the old one.
+
 **The default network's name.** `default_name` in `[vlans]` compares UniFi's default network (the one
 without a VLAN) with OPNsense's interface on the card that carries the VLANs: `"warn"` adds a note when the
 names differ, `"rename"` gives UniFi's OPNsense's name, `"off"` (the default) does nothing. With several
@@ -301,18 +345,20 @@ says what still uses it: Wi-Fi names, UniFi devices, switch port profiles, and c
   to keep it.
 - UniFi doesn't list everything: a VLAN that only a switch's trunk port carries shows no use, and a device
   UniFi never saw isn't counted, nor one that has left and whose network UniFi never stored (many old records
-  have none); a network that only a RADIUS server puts Wi-Fi devices on may not show either. Read the dry run first.
-- When a VLAN gets another number in OPNsense, its new UniFi network is called like "Sensors (VLAN 60)" while
+  have none). Nor does it show a network that only a RADIUS server or a single WPA3 password's own VLAN puts devices on, or
+  the settings of a single switch port. Read the dry run first.
+- When a VLAN gets another number in OPNsense only, its new UniFi network is called like "Sensors (VLAN 60)" while
   the old one still has the name. The next run after the old one is gone renames it; with `rename = false`,
   rename it in UniFi. Until then "Sensors" in `exclude_networks` and `[wifi]` means both, unless OPNsense has the
   old number again or it is in `exclude_tags`: then list both in `exclude_networks`, and in `[wifi]` the one the Wi-Fi
   is on. An old one that `exclude_networks` names is yours
   to delete.
-- Two VLANs with the same description in OPNsense get such names too, for good. There "Sensors" means only the
+- Two VLANs with the same name in OPNsense get such names too, for good. There "Sensors" means only the
   network called just that: list each one you mean.
-- Never deleted: the default network, one that isn't a Third-party Gateway network, one left out by `parents`
-  or `exclude_tags`, one named in `exclude_networks` while `[joins]` is on, one where a list can't be read, and any when
-  OPNsense shows no VLAN on your cards or UniFi doesn't tell a connected device's network or VLAN (yet).
+- Never deleted: the default network, one that isn't a Third-party Gateway network, one UniFi made itself or UniFi Fabric
+  manages, one left out by `parents` or `exclude_tags`, one named in `exclude_networks` while `[joins]` is on, one where a
+  list can't be read, and any when OPNsense shows no VLAN on your cards, UniFi doesn't tell a connected device's network or
+  VLAN (yet), or it lists no connected device or exactly 3,000 clients.
   Deletions count toward `max_deletes`.
 - With two OPNsense on one UniFi site, put the other's VLAN numbers in `exclude_tags`, and set `default_name` in
   one only.
@@ -333,16 +379,19 @@ only the networks in it, and never shows or saves the rest.
 ## Day to day
 
 - Add a device = add its Hosts entry in OPNsense (name, MAC address, address). After the next
-  run it shows with that name in UniFi.
+  run it shows with that name in UniFi. Write the MAC address with colons: OPNsense reserves nothing for one with
+  hyphens or dots. An entry with a client ID like `01:02:00:5e:00:53:01` counts as one for the MAC
+  address after the `01:`, here `02:00:5e:00:53:01`.
+- A fixed address set for a client in UniFi does nothing here: OPNsense hands out the addresses.
 - Add `#nounifi` to a Hosts entry's description to keep its name out of UniFi.
 - Add `#name=Meeting room TV` to it to use that name in UniFi instead of the host name (up to the
   next `#` or the end).
 - A device reserved in two networks (two Hosts entries, one MAC address) gets the name of the entry
   with the address UniFi last saw it at, else of the one in the same network: a /24, unless `networks` in
   `[names]` says otherwise (`networks = ["172.16.0.0/16"]`). UniFi may know no address
-  for a wired device: then its DHCP lease decides, or other devices' in the OPNsense interface named like
-  the network UniFi saw it in. If that doesn't leave one name, it is skipped with a note: add `#nounifi`
-  to one entry, or the same `#name=…` to both.
+  for a wired device: then its DHCP lease decides, or other devices' in the VLAN of the network UniFi saw it
+  in (UniFi's default network has none: in the OPNsense interface of the same name). If that doesn't leave one name, it is
+  skipped with a note: add `#nounifi` to one entry, or the same `#name=…` to both.
 - `list_unreserved = true` in `[names]` lists, in each run, the UniFi clients without a Hosts entry:
   last address, network and day. It changes nothing.
 - `clear_names = true` in `[names]` clears a name the script gave once its Hosts entry is gone (one
