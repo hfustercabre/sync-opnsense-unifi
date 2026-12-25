@@ -19,11 +19,12 @@ device that has just joined is matched up to a minute later, and an address it h
 another device takes it, or for the time set in Interfaces → Hostwatch (before OPNsense 26.7.9:
 Interfaces → Neighbors → Automatic Discovery).
 
-`groups = ["Smart TVs"]` in `[aliases]` does the same with a UniFi client group: its devices go into `unifi_smart_tvs`,
-together with those tagged `#smart_tvs`. Other groups are left out. A group without devices, or one you take out of
-`groups`, empties its alias unless a tag fills it. For a group UniFi doesn't have (renamed or deleted) a note says so, and
-its alias is neither made nor changed. UniFi 11.1.61 has these groups, older ones may not: when they can't be read, no alias
-is changed and the run fails.
+`groups = ["Smart TVs"]` in `[aliases]` does the same with a UniFi client group (not a bandwidth profile, which older
+UniFi pages call "Client Group"): its devices go into `unifi_smart_tvs`, together with those tagged `#smart_tvs`. The alias
+has the group's name in small letters, with `_` for other characters, cut to 31 characters with the prefix. Other groups
+are left out. A group without devices, or one you take out of `groups`, empties its alias unless a tag fills it. For a
+group UniFi doesn't have (renamed or deleted) a note says so, and its alias is neither made nor changed. UniFi 11.1.61 has
+these groups, older ones may not: when they can't be read, no alias is changed and the run fails.
 
 An alias is the script's when its description is exactly `managed by unifi-sync`: keep it. An
 alias with the wanted name and another description is left alone, with a note. When a tag is
@@ -117,8 +118,9 @@ When UniFi refuses a VLAN's network or a client's name, or OPNsense an alias, or
 `aliases`, `joins`), or its client groups can't be read (`aliases`), or the `joins` or `wifi` job can't do its check, the
 other changes are made first, then the run ends with `1`. Only a note, for `joins` and `wifi`: a list the sign-in may not
 read, and a UniFi Network before 10.0 (`wifi`).
-When UniFi lists exactly 3,000 clients, the list may be cut short: that run adds no client, changes no alias and deletes
-nothing, and says so.
+When UniFi lists exactly 3,000 clients, the list may be cut short: each such run adds no client, changes no alias and
+deletes nothing, with a note (the alerts still say `ok`), and `joins` doesn't tell of a connected device missing from the
+list. Remove old clients in UniFi to end it.
 
 ### First real run
 
@@ -182,7 +184,7 @@ character in the address.
 `enabled = true` in `[joins]` sends one ntfy message per run about the UniFi clients that have no Hosts
 entry with their MAC address and that it hasn't told of yet: name, MAC address, address, network, and the maker UniFi
 knows, or "private address" when the device made its MAC address up. An address or network UniFi doesn't know comes from
-the device's DHCP lease in OPNsense, if it has exactly one and that fits what UniFi knows. If UniFi's default network
+the device's IPv4 lease in OPNsense, if it has exactly one and that fits what UniFi knows. If UniFi's default network
 isn't on the card in `parents`, put its card in `default_card` (`[vlans]`), or its leases may be ignored. The
 first message lists all those already there; past ntfy's 4,096 bytes it ends with how many more, and a name over
 60 characters is cut. The run's output has them all, with their whole names.
@@ -241,8 +243,9 @@ takes `SYNC_ARGS` (on a later run of the installer, it checks again first). Its 
 now, read the logs and switch to `--apply` (or that it is on).
 
 Runs stay dry runs (they only log the plan) until `SYNC_ARGS=--apply` is set in `sync.env`.
-To update, download `install.sh` again (as above) and run it: `config.toml` and
-`sync.env` are kept.
+To update, read the release's Updating notes first. If they ask for a dry run, take `--apply` out of `SYNC_ARGS`. Then
+download `install.sh` again (as above) and run it: `config.toml` and `sync.env` are kept. After the dry run put `--apply`
+back (Docker: then run `docker compose up -d --force-recreate`).
 
 Installer options: `--release vX.Y.Z` (default: the latest release; `--version` also works), `--dir DIR` (Docker; default
 `./unifi-opnsense-sync`), `--dry-run` (show the steps, change nothing), `--no-setup`.
@@ -319,8 +322,9 @@ DHCP Guarding, with a note: change it there.
 there.
 
 **DHCP Guarding.** `dhcp_guard` in `[vlans]` is OPNsense's own address in each VLAN, `{vlan}` standing for its number:
-`"192.168.{vlan}.1"`, or a list when it has several (with two OPNsense in a cluster, each one's own). A wrong address there stops DHCP in
-that VLAN. Empty changes nothing: a guard UniFi has stays until you take it out there. UniFi's default network isn't covered.
+`"192.168.{vlan}.1"`, or a list when it has several (with two OPNsense in a cluster, each one's own). A wrong address
+there stops DHCP in that VLAN. The value is for all VLANs: leave it empty if one's addresses don't follow its number.
+Empty changes nothing: a guard UniFi has stays until you take it out there. UniFi's default network isn't covered.
 
 **Another number for a VLAN.** Change it in UniFi's network too, before the next run: its Wi-Fi names and port profiles stay
 on it. Otherwise the sync makes a new network, and they stay on the old one.
@@ -328,9 +332,10 @@ on it. Otherwise the sync makes a new network, and they stay on the old one.
 **The default network's name.** `default_name` in `[vlans]` compares UniFi's default network (the one
 without a VLAN) with OPNsense's interface on the card that carries the VLANs: `"warn"` adds a note when the
 names differ, `"rename"` gives UniFi's OPNsense's name, `"off"` (the default) does nothing. With several
-cards in `parents`, `default_card` says which one. It never takes a name another UniFi network has. After a
-rename it reads the network again, and stops with an error if anything but the name changed (or what UniFi
-changes itself the first time: `setting_preference` added, a `dhcpdv6_enabled` that is off left out).
+cards in `parents`, `default_card` says which one. It never takes a name another UniFi network has, nor one OPNsense
+itself gave, like "OPT3" (a note instead). After a rename it reads the network again, and stops with an error if anything
+but the name changed (or what UniFi changes itself the first time: `setting_preference` added, a `dhcpdv6_enabled` that
+is off left out).
 
 **Short and long names.** With an API key, UniFi takes 2 to 32 characters for a new network's name, with the
 " (VLAN 60)" that a second one of the same name gets; without a key, and for the default network, 1 to 128 (seen on
@@ -345,8 +350,8 @@ says what still uses it: Wi-Fi names, UniFi devices, switch port profiles, and c
   to keep it.
 - UniFi doesn't list everything: a VLAN that only a switch's trunk port carries shows no use, and a device
   UniFi never saw isn't counted, nor one that has left and whose network UniFi never stored (many old records
-  have none). Nor does it show a network that only a RADIUS server or a single WPA3 password's own VLAN puts devices on, or
-  the settings of a single switch port. Read the dry run first.
+  have none). Nor does it show a network that only a RADIUS server or a single WPA3 password's own VLAN puts devices on while
+  none is connected there, or the settings of a single switch port. Read the dry run first.
 - When a VLAN gets another number in OPNsense only, its new UniFi network is called like "Sensors (VLAN 60)" while
   the old one still has the name. The next run after the old one is gone renames it; with `rename = false`,
   rename it in UniFi. Until then "Sensors" in `exclude_networks` and `[wifi]` means both, unless OPNsense has the
@@ -382,7 +387,8 @@ only the networks in it, and never shows or saves the rest.
   run it shows with that name in UniFi. Write the MAC address with colons: OPNsense reserves nothing for one with
   hyphens or dots. An entry with a client ID like `01:02:00:5e:00:53:01` counts as one for the MAC
   address after the `01:`, here `02:00:5e:00:53:01`.
-- A fixed address set for a client in UniFi does nothing here: OPNsense hands out the addresses.
+- A fixed address set for a client in UniFi does nothing here (only the old names direction reserves it): OPNsense hands
+  out the addresses.
 - Add `#nounifi` to a Hosts entry's description to keep its name out of UniFi.
 - Add `#name=Meeting room TV` to it to use that name in UniFi instead of the host name (up to the
   next `#` or the end).

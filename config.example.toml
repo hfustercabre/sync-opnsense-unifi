@@ -31,7 +31,7 @@ dhcp_guard = ""                      # OPNsense's own address in each VLAN, e.g.
                                      # only it may hand out addresses there; "" = change nothing (official API only)
 default_name = "off"                 # UniFi's default network (no VLAN) named unlike OPNsense's interface:
                                      # "off" = do nothing, "warn" = a note, "rename" = change it in UniFi
-default_card = ""                    # the OPNsense card it goes with; "" = the only one in parents
+default_card = ""                    # the OPNsense card of UniFi's default network, also for joins; "" = the only one in parents
 delete_unused = false                # true: delete a UniFi network OPNsense no longer has when nothing uses it;
                                      # also an unused one made by hand in UniFi (official API only)
 

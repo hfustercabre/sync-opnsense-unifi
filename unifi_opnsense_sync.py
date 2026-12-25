@@ -386,7 +386,7 @@ class Unreachable(ApiError):
 class LoginError(ApiError):
     """The UniFi username/password sign-in was refused. code: the answer's reason (login_code)."""
 
-    def __init__(self, msg: str, status: int | None = None, code: str = ""):
+    def __init__(self, msg: str, status: int, code: str = ""):
         super().__init__(msg, status)
         self.code = code
 
@@ -402,7 +402,7 @@ def no_sign_in(err: ApiError) -> bool:
 
 def may_not_read(err: ApiError) -> bool:
     """A list the sign-in has no right to."""
-    return isinstance(err, KeyRefused) or err.status == 403
+    return isinstance(err, KeyRefused) or (err.status == 403 and not isinstance(err, LoginError))
 
 
 def timed_out(err: ApiError) -> bool:
@@ -421,7 +421,7 @@ def not_taken(err: ApiError) -> bool:
 
 
 class NotReadBack(ApiError):
-    """UniFi said ok to a change, and the look at the result failed."""
+    """UniFi said ok to a change, and the look at the result failed. No status: that look's 404 is no refusal (not_taken)."""
 
     def __init__(self, err: ApiError):
         super().__init__(f"UniFi took a network's change, but it couldn't be checked: {err}")
@@ -721,7 +721,7 @@ class OPNsense:
             raise ApiError(f"OPNsense POST {path}: unexpected answer {server_text(data)}")
 
     def _look(self, path: str, key: str, name: str, uuid: str) -> None:
-        """Right before a set, which makes an entry deleted since the run read it anew. Gone: OPNsense answers [],
+        """Raises Gone when OPNsense no longer has the entry: a set would make it again. Its answer is then [],
         for an alias one that has no name, only a content (Firewall/Api/AliasController.php getItemAction)."""
         path = f"{path}/{path_part(uuid)}"
         try:
@@ -825,7 +825,7 @@ class OPNsense:
                 with contextlib.suppress(ApiError):
                     gone = all(a.get("uuid") != uuid for a in self.aliases())
             if gone:
-                raise Gone(str(err), err.status) from err
+                raise Gone(str(err)) from err
             raise
         self._write(f"firewall/alias/set_item/{path_part(uuid)}", {"alias": alias})
 
@@ -843,7 +843,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 SELF_HOSTED_MARK = re.compile(r"<base\s+href=[\"']/manage/[\"']", re.IGNORECASE)
-SETTLE = 1                  # seconds before UniFi is asked once more what a change made a moment ago can hold up
+SETTLE = 1                  # seconds before UniFi is asked once more: a change just made can show late, or hold up the next call
 
 
 def to_manage(location: str) -> bool:
@@ -863,7 +863,8 @@ def same_server(url: str, location: str) -> bool:
     return False
 
 
-# How UniFi OS and the self-hosted app call a wrong username or password.
+# How UniFi OS and the self-hosted app call a wrong username or password; api.err.LoginRequired is the app's answer to
+# UniFi OS's sign-in path (unifi_os = true there).
 WRONG_PASSWORD = ("AUTHENTICATION_FAILED_INVALID_CREDENTIALS", "api.err.Invalid", "api.err.LoginRequired")
 
 
@@ -949,9 +950,9 @@ class UniFiClassic:
             try:
                 status, headers, data = self.http.request("POST", path, {"username": self.username, "password": self.password})
             except ApiError as err:
-                if err.status is None or isinstance(err, Redirected):
+                if err.status is None or err.status < 400:
                     raise
-                raise LoginError(f"UniFi login failed: HTTP {err.status}: {err}", err.status) from err      # cut off
+                status, headers, data = err.status, {}, str(err)            # cut off: an answer without a meta
             meta = data.get("meta") if isinstance(data, dict) else None
             return status, headers, data, meta if isinstance(meta, dict) else None
         status, headers, data, meta = ask("/api/auth/login" if self.unifi_os else "/api/login")
@@ -959,13 +960,11 @@ class UniFiClassic:
             # The self-hosted app itself, which has no such path: a proxy before it redirects / to another page.
             # UniFi OS can answer 404 too, while it starts; what it says to the other path has no meta.
             other = ask("/api/login")
-            if status != 404 or other[3]:
+            if meta or other[3]:
                 self.unifi_os, self.prefix = False, ""
                 status, headers, data, meta = other
-        if status >= 400:
-            raise LoginError(f"UniFi login failed: HTTP {status}: {server_text(data)}", status, login_code(data))
-        if meta and meta.get("rc") == "error":                          # the self-hosted app can refuse with a 200
-            raise LoginError(f"UniFi login failed: HTTP {status}: {server_text(data)}", 400, login_code(data))
+        if status >= 400 or (meta and meta.get("rc") == "error"):       # the self-hosted app can refuse with a 200
+            raise LoginError(f"UniFi login failed: HTTP {status}: {server_text(data)}", max(status, 400), login_code(data))
         token = headers.get("x-csrf-token") or headers.get("x-updated-csrf-token")
         if not token:
             token = next((c.value for c in self.http.cookies if c.name == "csrf_token"), None)
@@ -1024,17 +1023,18 @@ class UniFiClassic:
         if status < 400 and isinstance(data, dict) and not isinstance(meta, dict):
             raise ApiError(f"UniFi {method} {path}: unexpected answer {self._quoted(path, status, data)}")
         if status >= 400 or not isinstance(meta, dict) or meta.get("rc") != "ok":
-            said = f"UniFi {method} {path}: HTTP {status}: {self._quoted(path, status, data)}"
-            if status in (401, 403) and self.api_key:
-                raise KeyRefused(f"{said} (the API key was refused here; "
-                                 "add a local admin username/password to the config; a UniFi Fabric member takes API keys "
-                                 "only)", status)
-            raise ApiError(said, status)
+            raise self._refusal(f"UniFi {method} {path}: HTTP {status}: {self._quoted(path, status, data)}", status)
         rows, count = data.get("data", []), meta.get("count")
         # meta.count above the rows sent: the server cut the list.
         if isinstance(rows, list) and isinstance(count, int) and not isinstance(count, bool) and len(rows) < count:
             raise ApiError(f"UniFi {method} {path}: answer cut short ({len(rows)} of {count} rows)")
         return rows
+
+    def _refusal(self, said: str, status: int) -> ApiError:
+        if status in (401, 403) and self.api_key:
+            return KeyRefused(f"{said} (the API key was refused here; add a local admin username/password to the config; "
+                              "a UniFi Fabric member takes API keys only)", status)
+        return ApiError(said, status)
 
     def _send(self, method: str, path: str, body: Any = None, timeout: float | None = None) -> tuple[int, Any]:
         """HTTP status and answer of one call, signed in as the config says."""
@@ -1156,8 +1156,8 @@ class UniFiClassic:
     def client_by_mac(self, mac: str) -> dict[str, Any] | None:
         """UniFi's record of one client, also when its list leaves it out. It has none: an ApiError (HTTP 400,
         api.err.UnknownUser), or None."""
-        rows = checked_rows(self._call("GET", f"stat/user/{norm_mac(mac)}"), "UniFi GET stat/user", ("mac", "name", "note"))
-        return next((self._with_note(c) for c in rows if c.get("_id") and norm_mac(c.get("mac")) == norm_mac(mac)), None)
+        rows = checked_rows(self._call("GET", f"stat/user/{mac}"), "UniFi GET stat/user", ("mac", "note"))
+        return next((self._with_note(c) for c in rows if c.get("_id") and norm_mac(c.get("mac")) == mac), None)
 
     def _with_note(self, c: dict[str, Any]) -> dict[str, Any]:
         """The client with the note this run gave it: a read right after a write can still show the one before. A note
@@ -1174,7 +1174,7 @@ class UniFiClassic:
         path = f"v2/api/site/{path_part(self.site)}/network-members-groups"
         status, data = self._send("GET", path)
         if status >= 400:
-            raise ApiError(f"UniFi GET {path}: HTTP {status}: {server_text(data)}", status)
+            raise self._refusal(f"UniFi GET {path}: HTTP {status}: {server_text(data)}", status)
         rows = checked_rows(data, f"UniFi GET {path}", ("type",), ("name",))
         for g in rows:
             if not isinstance(g.get("members"), list) or not all(isinstance(m, str) for m in g["members"]):
@@ -1607,7 +1607,7 @@ def card_label(card: str, text: str) -> str:
 def no_card_name(card: str, label: str) -> str:
     """Why card_label's label is no name for a network: none, or only the one OPNsense gives; "" = it is one."""
     if OPT_NAME_RE.fullmatch(label):
-        return f"OPNsense's interface on {card} has only the name {label}"
+        return f"OPNsense's interface on {card} has only the name {label}: give it a description there"
     return "" if label else f"OPNsense has no interface name for {card}"
 
 
@@ -1637,8 +1637,7 @@ def plan_default_name(plan: Plan, cfg: dict, nets: list[dict], cards: Callable[[
         return
     net = default_network(nets)
     if (why := no_card_name(card, name)) or net is None:
-        plan.notes.append(f"{what}: name not checked: " + (why or "not found in UniFi")
-                          + (": give it a description there" if why and name else ""))
+        plan.notes.append(f"{what}: name not checked: {why or 'not found in UniFi'}")
         return
     if net["name"] == name:
         return
@@ -1859,7 +1858,7 @@ class NetworkUse:
 def vlan_device(v: dict) -> tuple[str, str]:
     """A VLAN row's device and the interface it is assigned to, "" = none: "vlan0201 [Halle]" (core,
     Interfaces/Api/VlanSettingsController.php searchItemAction)."""
-    device, _, label = str(v.get("vlanif") or "").strip().partition(" [")
+    device, _, label = str(v.get("vlanif") or "").partition(" [")
     return device, label.removesuffix("]").strip()
 
 
@@ -2222,8 +2221,8 @@ def maker_text(c: dict) -> str:
 
 def seen_now(clients: list[dict], connected: list[dict]) -> tuple[list[dict], list[dict]]:
     """The stored clients, those connected right now with the live list's address, network and time: UniFi
-    stores a client's when it leaves, so they can be old. Second, the connected ones it hasn't stored
-    (a static address, never asked DHCP); their ids name no stored client."""
+    stores a client's when it leaves, so they can be old; its host name and maker too, where the record has none.
+    Second, the connected ones it hasn't stored (a static address, never asked DHCP); their ids name no stored client."""
     live = {}
     for c in connected:
         mac = norm_mac(c.get("mac"))
@@ -2254,7 +2253,7 @@ def seen_now(clients: list[dict], connected: list[dict]) -> tuple[list[dict], li
                  "last_connection_network_name": now_name, "last_connection_network_id": now_id,
                  "last_seen": now.get("last_seen") or c.get("last_seen"),
                  "hostname": c.get("hostname") or now.get("hostname"), "connected_now": True,
-                 "oui": c.get("oui") if maker_text(c) else now.get("oui"),
+                 "oui": maker_text(c) or now.get("oui"),
                  "ip_now": now["ip_now"], "vlan_now": now["vlan_now"], "network_told": now["network_told"]}
         rows.append(c)
     stored = {norm_mac(c.get("mac")) for c in clients}
@@ -2350,7 +2349,7 @@ def mark_mac(descr: str) -> str | None:
 
 
 # A DHCP client id as most devices send it: 01 (Ethernet), then the MAC address.
-CLIENT_ID_MAC_RE = re.compile(r"\s*01((?::[0-9a-fA-F]{2}){6})\s*")
+CLIENT_ID_MAC_RE = re.compile(r"01((?::[0-9a-fA-F]{2}){6})")
 
 
 def client_id_mac(h: dict) -> str:
@@ -2382,7 +2381,8 @@ def plan_name_clears(plan: Plan, hosts: list[dict], by_mac: dict[str, dict], gro
             plan.actions.append(Action("names", "update", f"UniFi: take the mark off the note of {mac} (its name was "
                                        "changed since)", {"note": note}, ref=c.get("_id")))
         elif grouped and groups is None and not in_use:
-            continue                    # maybe the Default group it was added with: a later run tells, by the mark
+            # Maybe the Default one it was added with: a later run tells, by the mark.
+            plan.notes.append(f"{mac} '{name}': its Hosts entry is gone; not removed, as UniFi's bandwidth profiles can't be read")
         elif in_use or grouped:
             plan.actions.append(Action("names", "delete", f"UniFi: clear the name '{name}' of {mac} (its Hosts entry is "
                                        "gone)", {"name": "", "note": note}, ref=c.get("_id")))
@@ -2465,7 +2465,7 @@ def plan_names_to_unifi(hosts: list[dict], clients: list[dict], groups: list[dic
                 try:
                     unifi_nets = nets() if leased else []
                 except ApiError as err:                 # no right: the interfaces' names tell, as without a VLAN
-                    if no_sign_in(err) or not may_not_read(err):
+                    if not may_not_read(err):
                         leased = unread("UniFi networks", err)
             net = network_seen(its, unifi_nets) or network_seen(its, made)
             vlan = net["vlan"] if net else None
@@ -2476,7 +2476,7 @@ def plan_names_to_unifi(hosts: list[dict], clients: list[dict], groups: list[dic
                     # Still one on two cards: their interfaces' names tell.
                     vlan_on = {d: tag for d, tag in tags.items() if tag == -1 or list(tags.values()).count(tag) == 1}
                 except ApiError as err:                 # the same (the names job's API user may lack this right)
-                    if no_sign_in(err) or not may_not_read(err):
+                    if not may_not_read(err):
                         on_vlans = unread("OPNsense VLANs", err, " on a VLAN")
             # The record's name can be an old one.
             its_net = name_to_be(net, new_names) if net else its.get("last_connection_network_name") or ""
@@ -2659,7 +2659,7 @@ def plan_joins(hosts: list[dict], clients: list[dict], not_stored: list[dict], n
         try:
             own = own_devices()
         except ApiError as err:
-            if no_sign_in(err) or not may_not_read(err):
+            if not may_not_read(err):
                 raise
             plan.notes.append(f"joins: UniFi's own devices not read, so no message: {err}")
             return plan
@@ -2700,7 +2700,7 @@ def plan_joins(hosts: list[dict], clients: list[dict], not_stored: list[dict], n
             elif c.get("vlan_now") in (None, vlan) and here in ("", its_ip) and (leased_net or vlan or not exclude):
                 ip, network = its_ip, name_to_be(leased_net, new_names) if leased_net and (vlan or not label) else label
                 if left_out(leased_net, network) or (       # by the interface's name too
-                        leased_net and network.strip().casefold() not in names_of(leased_net, new_names) and left_out(None, network)):
+                        leased_net and network.casefold() not in names_of(leased_net, new_names) and left_out(None, network)):
                     continue
         if exclude and not network:
             waiting += 1
@@ -2727,7 +2727,7 @@ def plan_names_to_opnsense(clients: list[dict], leases: list[dict], hosts: list[
 
     Kept for a future two-way mode. A device gets an entry only once it has a lease or a
     fixed address, so on its own this direction can't add new ones. A list of clients that may be
-    cut (cut_short) removes no entry, nor renames one for a name that only looks free.
+    cut (cut_short) removes no entry, nor takes the longer name off one.
     """
     plan = Plan()
     domain = setting(cfg, "names", "domain")
@@ -3782,7 +3782,7 @@ def check_default_card(cfg: dict, opn: OPNsense, rep: Report) -> None:
         return
     label = card_label(card, opn.vlan_cards().get(card, ""))
     if why := no_card_name(card, label):
-        rep.note(f"UniFi's default network: name not checked: {why}" + (": give it a description there" if label else ""))
+        rep.note(f"UniFi's default network: name not checked: {why}")
     else:
         rep.ok(f"OPNsense: the interface on {card} is '{label}'")
 
@@ -4032,7 +4032,7 @@ def read_todo(err: ApiError, url: str) -> str:
 def check_unifi_classic(cfg: dict, site: str, api_key: str | None, username: str | None, password: str | None,
                         rep: Report, needs_clients: bool, more_jobs: bool) -> UniFiClassic | None:
     """The classic API (client names and notes): with the key, falling back to the login. None: a FAIL.
-    needs_clients: a job reads them, so an empty list fails as the run would. more_jobs: one but vlans does."""
+    needs_clients: a job reads them, so an empty list fails as the run would. more_jobs: names, aliases or joins does."""
     u = cfg["unifi"]
     classic = None
     try:
@@ -4210,12 +4210,12 @@ def _tried(tries: int, what: str, why: str = "") -> int:
     return tries
 
 
-def _login_tried(tries: int, err: LoginError, url: str) -> int:
+def _login_tried(tries: int, err: LoginError) -> int:
     """_tried for a refused username and password, or what else the answer names."""
     if err.status == 499:
         say("This account needs two-step login; use a local-only admin.")
     elif err.code:
-        return _tried(tries, "Sign-in", f"{': '.join(login_problem(err, url))} before you type it again.")
+        return _tried(tries, f"Sign-in ({err.code})", f"{': '.join(login_problem(err, ''))} before you type it again.")
     return _tried(tries, "Username or password")
 
 
@@ -4281,7 +4281,7 @@ def setup_opnsense() -> tuple[str, str, str, OPNsense, bool]:
                 url = https_address("OPNsense", url)
                 verify = certificate_ok("OPNsense", url)
             except Unreachable as err:
-                say(f"Cannot connect to {url}: {err}")
+                say(not_reached(url, err))
                 url = ""
                 continue
         if not key:
@@ -4322,7 +4322,7 @@ def setup_unifi() -> dict[str, Any]:
                 url = https_address("UniFi", url)
                 verify = certificate_ok("UniFi", url)
             except Unreachable as err:
-                say(f"Cannot connect to {url}: {err}")
+                say(not_reached(url, err))
                 url = ""
                 continue
         if key is None:
@@ -4368,7 +4368,7 @@ def setup_unifi() -> dict[str, Any]:
                     say(f"{url} answered HTTP {err.status} to the sign-in; {unless_busy(err.status, 'is it UniFi?')}")
                     url, key = "", None
                     continue
-                tries = _login_tried(tries, err, url)
+                tries = _login_tried(tries, err)
                 key = None
                 continue
             except ApiError as err:
@@ -4409,7 +4409,7 @@ def setup_client_names(uni: dict[str, Any], needed: bool = True) -> None:
                 raise SetupFailed(SIGN_IN_LIMIT) from err
             if err.status not in (*LOGIN_REFUSED, 499):
                 raise SetupFailed(f"UniFi: {uni['url']} answered HTTP {err.status} to the sign-in.") from err
-            tries = _login_tried(tries, err, uni["url"])
+            tries = _login_tried(tries, err)
         except ApiError as err:
             if user or err.status not in (401, 403):
                 raise SetupFailed(f"UniFi: {err}") from err
@@ -4504,7 +4504,7 @@ def setup_default_name(opn: OPNsense, parents: list[str], nets: list[dict]) -> t
         card = parents[picked[0]]
     label = card_label(card, texts.get(card, ""))
     if why := no_card_name(card, label):
-        say(f"{what}: {printable(why)}: its name is left alone.")
+        say(f"{what}: its name is left alone: {printable(why)}{', then run --setup again' if label else ''}.")
         return "off", ""
     say(f"{what} is called '{printable(net['name'])}', OPNsense's interface on {printable(card)} '{printable(label)}'.")
     modes = ("off", "warn", "rename")
@@ -4643,7 +4643,8 @@ def config_text(a: dict[str, Any]) -> str:
            "(IPv4, official API only)"),
         kv("default_name", a.get("default_name", "off"), "UniFi's default network named unlike OPNsense's interface: "
            '"off", "warn" (a note) or "rename"'),
-        kv("default_card", a.get("default_card", ""), 'the OPNsense card it goes with; "" = the only one in parents'),
+        kv("default_card", a.get("default_card", ""),
+           'the OPNsense card of UniFi\'s default network, also for joins; "" = the only one in parents'),
         kv("delete_unused", a.get("delete_unused", False), "true: delete unused UniFi networks OPNsense no longer has, "
            "also ones made by hand (official API only)"),
         "",
@@ -5214,7 +5215,7 @@ def run(cfg: dict, jobs: list[str], *, do_apply: bool, force: bool,
         else:
             use_groups = setting(names_cfg, "names", "create_missing") or setting(names_cfg, "names", "clear_names")
             names_plan = plan_names_to_unifi(hosts, clients, usergroups() if use_groups else [], names_cfg,
-                                             not_stored, leases, opn_vlans, classic_nets, cfg.get("vlans", {}), total)
+                                             not_stored, leases, opn_vlans, classic_nets, cfg.get("vlans"), total)
             if cut_short(clients):                      # those that add a client or remove one have its MAC address
                 names_plan.actions = [a for a in names_plan.actions if "mac" not in a.payload]
             if any(a.op == "create" for a in names_plan.actions):
@@ -5263,7 +5264,7 @@ def run(cfg: dict, jobs: list[str], *, do_apply: bool, force: bool,
             else:
                 left_out("joins", "UniFi returned no clients at all: no message", True)
         except ApiError as err:
-            left_out("joins", f"not checked: {err}", no_sign_in(err) or not may_not_read(err))
+            left_out("joins", f"not checked: {err}", not may_not_read(err))
 
     if "wifi" in jobs:
         if official is None:
