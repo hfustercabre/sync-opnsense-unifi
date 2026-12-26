@@ -48,7 +48,7 @@ versions: [Semantic Versioning](https://semver.org/).
   it.
 - `--check` reads the whole Hosts and alias lists, as a run does, and says when the API user lacks **Interfaces: VLAN**,
   which `names`, `joins` and `wifi` can need, when no Hosts entry has a MAC address, and, for `joins`, when no DHCP
-  lease is on `default_card`.
+  lease is on the card it goes by (`default_card`, else the only one in `parents`).
 - `--setup` goes on with the https address when a server redirects an `http://` one there, before it asks for a key; else
   it says that the key goes unencrypted.
 
@@ -71,7 +71,8 @@ versions: [Semantic Versioning](https://semver.org/).
 ### Fixed
 
 - A UniFi OS whose first page redirects to its own sign-in page is no longer taken for the self-hosted Network
-  Application, and `--check` no longer fails on it.
+  Application, and `--check` no longer fails on it, nor on a self-hosted one behind a proxy that redirects the first page
+  to another page of the same server.
 - A run no longer fails when UniFi says "Configured network does not exist" while networks are being made: it asks again.
 - A network's change that UniFi shows a moment late no longer counts as not made.
 - Where a network can only be written whole, a run no longer puts back a name, VLAN, DHCP Guarding or on/off state that

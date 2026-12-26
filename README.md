@@ -19,15 +19,17 @@ device that has just joined is matched up to a minute later, and an address it h
 another device takes it, or for the time set in Interfaces → Hostwatch (none by default; before OPNsense 26.7.9:
 Interfaces → Neighbors → Automatic Discovery).
 
-`groups = ["Smart TVs"]` in `[aliases]` does the same with a UniFi client group (not a bandwidth profile, which older
-UniFi pages call "Client Group"): its devices go into `unifi_smart_tvs`, together with those tagged `#smart_tvs`. The
-alias has the group's name in small letters, without accents, apostrophes and letters that have no a-z form (`ß`, `ø`),
-with one `_` between words, cut to 31 characters with the prefix. When two groups' names give the same alias, only the
-first fills it, and a note says so. Groups you don't name there are left out. A group without devices, or one you take
-out of `groups`, empties its alias unless a tag fills it. `--setup` run again writes `groups = []`: put yours back from
-the old config (it says where it kept it) before the next `--apply`. For a group UniFi doesn't have (renamed or deleted)
-a note says so, and its alias is neither made nor changed. UniFi 11.1.61 has these groups, older ones may not: when they
-can't be read, no alias is changed and the run fails.
+`groups = ["Smart TVs"]` in `[aliases]` fills an alias from a UniFi client group too (not a bandwidth profile, which
+older UniFi pages call "Client Group"): its devices go into `unifi_smart_tvs`, together with those tagged `#smart_tvs`.
+The alias has the group's name in small letters, without accents, apostrophes, long dashes (`–`) and letters that have
+no a-z form (`ß`, `ø`), with one `_` between words, cut to 31 characters with the prefix. When two different names give
+the same alias, only the first in `groups` fills it (a group before a `#tag`), and a note says so; UniFi groups of one
+name (capitals don't count) fill it together. Groups you don't name there are left out. A group without devices, or one
+you take out of `groups`, empties its alias unless a tag fills it. `--setup` run again puts back the default of each
+setting it doesn't ask about (`groups`, `prefix`, `exclude_tags`, `dhcp_guard` …): take yours from the old config (it
+says where it kept it) before the next `--apply`. For a group UniFi doesn't have (renamed or deleted) a note says so,
+and its alias is neither made nor changed. UniFi 11.1.61 has these groups; older ones may not, nor UniFi's page without
+a UniFi gateway. When they can't be read, no alias is changed and the run fails.
 
 An alias is the script's when its description is exactly `managed by unifi-sync`: keep it. An alias with the wanted name
 and another description is left alone, with a note. When a tag is no longer used, its alias is emptied, never deleted
@@ -52,11 +54,11 @@ in the code as `names.direction = "unifi_to_opnsense"`, kept for a future two-wa
 | Used for | networks (`vlans` job), Wi-Fi names (`wifi`) | client names and notes (`names`, `aliases`, `joins`), client groups (`aliases`), a network's new name or DHCP Guarding |
 | Sign-in | API key | the same API key; if refused, a local admin username + password |
 
-A new name or DHCP Guarding goes over the classic API because it changes only that. Where it can't (the key is
-refused and no local admin works, UniFi answers the change with an error, or more than three DHCP servers), the
-official one does it, and also puts settings it doesn't know back to their defaults, such as the network's own IGMP
-snooping. A list UniFi answers with HTTP 502 or 503 is asked for twice more. If UniFi answers the sign-in or the list of
-networks with HTTP 429 or 5xx, the run stops, and the next one tries again.
+A new name or DHCP Guarding goes over the classic API because it changes only that. Where it can't (the key is refused
+and no local admin works, UniFi answers the change with an error, or more than three DHCP servers), the official one
+does it, and also puts settings it doesn't know back to their defaults, such as the network's own IGMP snooping. If
+UniFi answers the sign-in or the list of networks for that change with HTTP 429 or 5xx, the run stops instead, and the
+next one tries again. A list UniFi answers with HTTP 502 or 503 is asked for twice more.
 
 Without an API key everything goes through the classic API with a username + password
 (DHCP Guarding, `delete_unused` and the `wifi` job are then not available).
@@ -86,7 +88,7 @@ Without an API key everything goes through the classic API with a username + pas
   `delete_unused`): a local-only admin (Site Admin, no two-step login; a UniFi Fabric member takes API
   keys only). The `vlans` job alone then signs in with it too: in each run while UniFi has a network OPNsense lacks
   (to say which clients use it), and to change a network's name or DHCP Guarding. An old password is one failed
-  sign-in each time.
+  sign-in each time, and UniFi limits sign-ins (next point).
 - Self-hosted Network Application (`https://<address>:8443`; its last version is 10.6, UniFi OS
   Server replaces it): no API key; a local admin (username + password). DHCP Guarding,
   `delete_unused` and the `wifi` job are not available. UniFi refuses more than some 5 sign-ins in a few minutes, and an
@@ -119,12 +121,12 @@ every alias emptied, no network in UniFi), `64` wrong option, `130` `--setup` st
 stopped by SIGTERM (time limit or stop). Use `--force` only after reading the list of changes.
 When UniFi refuses a VLAN's network or a client's name, or OPNsense an alias, or UniFi lists no client at all (`names`,
 `aliases`, `joins`), or its client groups can't be read (`aliases`), or the `joins` or `wifi` job can't do its check,
-the other changes are made first, then the run ends with `1`. Only a note: a list the sign-in may not read (`joins`,
-`wifi`), OPNsense's leases or VLANs that can't be read to tell a device's address or network (`names`, `joins`), UniFi's
-networks or own devices that can't be read (`names`), a client group UniFi doesn't have (`aliases`), and a UniFi Network
-before 10.0 (`wifi`). When UniFi lists exactly 3,000 clients, the list may be cut short: each such run adds no client,
-changes no alias and deletes nothing, with a note (the alerts still say `ok`), and `joins` doesn't tell of a connected
-device missing from the list. Remove old clients in UniFi to end it.
+the other changes are made first, then the run ends with `1`. Only a note, for example: a list the sign-in may not read
+(`joins`, `wifi`), OPNsense's leases or VLANs that can't be read to tell a device's address or network (`names`,
+`joins`), UniFi's networks or own devices that can't be read (`names`), a client group UniFi doesn't have (`aliases`),
+and a UniFi Network before 10.0 (`wifi`). When UniFi lists exactly 3,000 clients, the list may be cut short: each such
+run adds no client, changes no alias and deletes nothing, with a note (the alerts still say `ok`), and `joins` doesn't
+tell of a connected device missing from the list. Remove old clients in UniFi to end it.
 
 ### First real run
 
