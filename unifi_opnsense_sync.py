@@ -80,7 +80,7 @@ from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from typing import Any, NoReturn
 
-__version__ = "0.5.0-rc.1"                 # set by each release commit
+__version__ = "0.5.0"                 # set by each release commit
 
 HOST_MARK = "unifi-sync:"          # dnsmasq host descr = "unifi-sync:<mac>": written by unifi_to_opnsense;
                                    # the default direction skips those entries
