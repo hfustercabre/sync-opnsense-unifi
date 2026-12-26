@@ -20,15 +20,15 @@ another device takes it, or for the time set in Interfaces → Hostwatch (none b
 Interfaces → Neighbors → Automatic Discovery).
 
 `groups = ["Smart TVs"]` in `[aliases]` fills an alias from a UniFi client group too (not a bandwidth profile, which
-older UniFi pages call "Client Group"): its devices go into `unifi_smart_tvs`, together with those tagged `#smart_tvs`.
-The alias has the group's name in small letters, without accents, apostrophes, long dashes (`–`) and letters that have
-no a-z form (`ß`, `ø`), with one `_` between words, cut to 31 characters with the prefix. When two different names give
-the same alias, only the first in `groups` fills it (a group goes before a `#tag` that is the same only once cut), and a
-note says so; UniFi groups of one name (capitals don't count) fill it together. Groups you don't name there are left
-out. A group without devices, or one you take out of `groups`, empties its alias unless a tag fills it. For a group
-UniFi doesn't have (renamed or deleted) a note says so, and its alias is neither made nor changed. UniFi 11.1.61 has
-these groups; older ones may not, nor UniFi's page without a UniFi gateway. When they can't be read, no alias is changed
-and the run fails.
+older UniFi pages call "Client Group"): its devices go into `unifi_smart_tvs`, together with those tagged `#smart_tvs`
+(`#nodns` and `ignore_tag` never count). The alias has the group's name in small letters, without accents, apostrophes,
+long dashes (`–`) and letters that have no a-z form (`ß`, `ø`), with one `_` between words, cut to 31 characters with
+the prefix. When two different names give the same alias, only the first in `groups` fills it (a group goes before a
+`#tag` that is the same only once cut), and a note says so; UniFi groups of one name (capitals don't count) fill it
+together. Groups you don't name there are left out. A group without devices, or one you take out of `groups`, empties
+its alias unless a tag fills it. For a group UniFi doesn't have (renamed or deleted) a note says so, and its alias is
+neither made nor changed. UniFi 11.1.61 has these groups; older versions may not, and without a UniFi gateway UniFi's
+web page may not offer them. When they can't be read, no alias is changed and the run fails.
 
 An alias is the script's when its description is exactly `managed by unifi-sync`: keep it. An alias with the wanted name
 and another description is left alone, with a note. When a tag is no longer used, its alias is emptied, never deleted
@@ -111,8 +111,8 @@ Or by hand: `cp config.example.toml config.toml`, edit it, and set `OPN_KEY`, `O
 
 `--setup` run again puts back the default of each setting it doesn't ask about (`groups`, `prefix`, `exclude_tags`,
 `dhcp_guard` …). First take `--apply` out of `SYNC_ARGS` in `sync.env`, if it is there (Docker: then run
-`docker compose up -d --force-recreate`); afterwards take your settings from the old config (`--setup` says where it
-kept it).
+`docker compose up -d --force-recreate`); afterwards take your settings from the old config, and `NTFY_TOKEN` from the
+old `sync.env` (`--setup` says where it kept them).
 
 `-c FILE` picks the config file (default: `$UNIFI_OPN_SYNC_CONFIG`, else `config.toml` in the
 current folder).
@@ -338,8 +338,8 @@ there.
 **DHCP Guarding.** `dhcp_guard` in `[vlans]` is OPNsense's own IPv4 address in each VLAN, `{vlan}` standing for its
 number: `"192.168.{vlan}.1"`, or a list when it has several (with two OPNsense in a cluster, each one's own). A wrong
 address there stops DHCP in that VLAN. The value is for all VLANs: leave it empty if one's addresses don't follow its
-number. Empty changes nothing: a guard UniFi has stays until you take it out there. UniFi's default network isn't
-covered.
+number. Empty changes nothing: a guard UniFi has stays until you take it out there, and a new network gets none. UniFi's
+default network isn't covered.
 
 **Another number for a VLAN.** Change it in UniFi's network too, before the next run: its Wi-Fi names and port profiles stay
 on it. Otherwise the sync makes a new network, and they stay on the old one.

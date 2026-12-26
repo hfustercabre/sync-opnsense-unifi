@@ -21,14 +21,15 @@ versions: [Semantic Versioning](https://semver.org/).
   and `list_unreserved` no longer tell of its device, and the `names` job gives it the entry's name, in place of one it has
   in UniFi, or adds the device. One that also has an entry by MAC address with another name now has two names: see README, Day to day. To
   keep a name typed in UniFi, also in the case of several entries above, put it in each entry as `#name=…`, or add
-  `#nounifi`. Do a dry run first.
+  `#nounifi` to each. Do a dry run first.
 - With `exclude_networks`, devices that waited for their network are now told of when a DHCP lease in OPNsense tells it.
   Unless UniFi's default network is on the only card in `parents`, set `default_card` first (README, New devices).
 - Without an API key, VLANs 4001 to 4009 are now made in UniFi (before: skipped with a note), and a network you made
   there for one gets OPNsense's name: do a dry run first. Put one to leave out in `exclude_tags`, also one an older
   UniFi refuses: each run would fail.
 - With UniFi Network before 10.0 too, `--check` now fails for an API key whose admin may only read (there it was a note).
-  It also fails for a Hosts or alias list that OPNsense 26.7 cuts off, as the runs did already.
+  It also fails for a Hosts or alias list, or in the old names direction the leases, that OPNsense 26.7 cuts off, as the
+  runs did already.
 - Without an API key, a run now stops when UniFi's first page answers HTTP 502 or 503 three times; before, it took the
   server for the self-hosted Network Application. If a proxy in front of yours always answers so, set
   `unifi_os = false`; `--setup` can't go on there: write `config.toml` by hand (README, Run).
@@ -48,8 +49,8 @@ versions: [Semantic Versioning](https://semver.org/).
 - `names`, in its default direction, notes a Hosts entry whose MAC address has no colons: OPNsense makes no reservation of
   it.
 - `--check` reads the whole Hosts and alias lists, as a run does, and says when the API user lacks **Interfaces: VLAN**,
-  which `names`, `joins` and `wifi` can need, when no Hosts entry has a MAC address, and, for `joins`, when OPNsense's
-  leases can't be read, when there are some but none on the card it goes by (`default_card`; else the only one in
+  which `names`, `joins` and `wifi` can need, when no Hosts entry has a MAC address, when OPNsense's leases can't be read,
+  and, for `joins`, when there are IPv4 ones but none on the card it goes by (`default_card`; else the only one in
   `parents`, if another card has one), or when it knows no card and leases are on several.
 - `--setup` goes on with the https address when a server redirects an `http://` one there, before it asks for a key;
   else it says that the key goes unencrypted. It also says when `joins` knows no card for UniFi's default network.
@@ -77,8 +78,9 @@ versions: [Semantic Versioning](https://semver.org/).
   to another page of the same server.
 - A run no longer fails when UniFi says "Configured network does not exist" while networks are being made: it asks again.
 - A network's change that UniFi shows a moment late no longer counts as not made.
-- Where a network can only be written whole, a run no longer puts back a name, VLAN, DHCP Guarding or on/off state that
-  someone changed in UniFi meanwhile, nor turns one given to a UniFi gateway back into a Third-party Gateway network.
+- Where a network can only be written whole, a run no longer puts back a name, VLAN, on/off state or (with `dhcp_guard`
+  empty) DHCP Guarding that someone changed in UniFi meanwhile, nor turns one given to a UniFi gateway back into a
+  Third-party Gateway network.
 - When two UniFi networks have the same name and a run renames one of them, no other network gets that name any more.
 - A client UniFi has but doesn't list no longer makes each run fail: it gets its name, and `joins` tells of it only once.
 - A new client gets only UniFi's Default bandwidth profile. When none was called so, it got the first of the list, with

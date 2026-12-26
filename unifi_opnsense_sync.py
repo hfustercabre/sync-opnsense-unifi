@@ -38,7 +38,7 @@ UniFi has two APIs and the script uses both:
 
 Safe by default: without --apply it only prints what it would change. It only
 edits objects it created or that it is told to own, deletes no UniFi network
-unless vlans.delete_unused is on, and stops when UniFi returns no networks.
+unless vlans.delete_unused is on, and stops when the vlans job finds no network in UniFi.
 Optional alerts: an ntfy message when a run fails (and the joins job's), a
 healthchecks.io ping after every run.
 
@@ -800,8 +800,8 @@ class OPNsense:
         off = "note: Dnsmasq is switched off in OPNsense: the Hosts entries are saved"
         try:
             self._reconfigure("dnsmasq/service/reconfigure")
-        except ReloadFailed:                # switched off and stopped before: nothing for it to stop
-            if not self.dnsmasq_is("disabled"):
+        except ApiError as err:             # switched off: "failed" when stopped before, or no answer in time
+            if not (isinstance(err, ReloadFailed) or timed_out(err)) or not self.dnsmasq_is("disabled"):
                 raise
             return off
         # The reload is a stop and a start; the answer is "ok" also when the start failed, or there was none.
@@ -959,13 +959,18 @@ class UniFiClassic:
 
         def signed_in() -> bool:
             return any(c.name in ("unifises", "TOKEN", "UOS_TOKEN") and c.value for c in self.http.cookies)
-        moved = None
+        moved: ApiError | None = None
         try:
             status, headers, data, meta = ask("/api/auth/login" if self.unifi_os else "/api/login")
-        except Redirected as err:
+        except (Redirected, Unreachable) as err:
+            if isinstance(err, Unreachable) and not isinstance(err.__cause__, ConnectionError):
+                raise                       # not reached; a proxy can also close the connection on this path alone
             status, headers, data, meta, moved = 0, {}, None, None, err
+        # UniFi OS took it: a session or a token, whatever its body says; a web page is another server's.
+        taken = 0 < status < 400 and not isinstance(data, str) and (
+            signed_in() or bool(headers.keys() & {"x-csrf-token", "x-updated-csrf-token"}))
         if self.guessed and self.unifi_os and (status == 404 or (meta and meta.get("msg") == "api.err.LoginRequired") or not (
-                isinstance(data, dict) and (signed_in() or meta or isinstance(data.get("code"), str)))):
+                taken or meta or (isinstance(data, dict) and isinstance(data.get("code"), str)))):
             # The self-hosted app itself, which has no such path (or the proxy before it answers that one with something
             # of its own, neither UniFi OS's nor the app's): the proxy redirects / to another page, or has one there.
             # UniFi OS can answer 404 too, while it starts; what it says to the other path has no meta. Nor has an answer
@@ -984,7 +989,7 @@ class UniFiClassic:
         if status >= 400 or (meta and meta.get("rc") == "error"):       # the self-hosted app can refuse with a 200
             raise LoginError(f"UniFi login failed: HTTP {status}: {server_text(data)}", max(status, 400), login_code(data, meta))
         token = headers.get("x-csrf-token") or headers.get("x-updated-csrf-token")
-        if not token:
+        if not token and signed_in():       # without a session: another server's
             token = next((c.value for c in self.http.cookies if c.name == "csrf_token"), None)
         if not token:                    # some UniFi OS builds send it only inside the session cookie
             token = next((t for c in self.http.cookies
@@ -1970,7 +1975,7 @@ def plan_vlans(opn_vlans: list[dict], unifi_nets: list[dict], cfg: dict,
     for v in rows:
         tag = int(v.get("tag") or 0)
         wanted_tags.add(tag)
-        if not 2 <= tag <= vlan_max:
+        if tag not in wanted_name:
             plan.notes.append(f"VLAN {tag}: UniFi takes VLAN 2-{vlan_max}; skipped (add it to vlans.exclude_tags)")
             continue
         name = wanted_name[tag]
@@ -2495,7 +2500,7 @@ def plan_names_to_unifi(hosts: list[dict], clients: list[dict], groups: list[dic
         return []
 
     def by_name(what: str, err: ApiError) -> None:
-        plan.notes.append(f"{what} not read, so OPNsense's leases go by the interfaces' names: {err}")
+        plan.notes.append(f"{what} not read, so for wired devices with several names OPNsense's interface names tell the network: {err}")
 
     wanted: dict[str, str] = {}
     for mac, its_entries in sorted(named.items()):
@@ -2798,7 +2803,7 @@ def plan_names_to_opnsense(clients: list[dict], leases: list[dict], hosts: list[
     domain = setting(cfg, "names", "domain")
     reserve = setting(cfg, "names", "reserve_ip")
     require_tag = (setting(cfg, "names", "require_tag") or "").lstrip("#").lower()
-    cut = bool(cut_short(clients))
+    cut = cut_short(clients)
     prune = setting(cfg, "names", "prune") and not cut
 
     # Several leases for one MAC (two VLANs, an old and a new one): the entry's address while its
@@ -3686,18 +3691,23 @@ def check(cfg: dict, jobs: list[str], explicit_jobs: bool = False) -> int:
         check_vlans_for_names(opn, rep)
     vlans = cfg.get("vlans", {})
     card = default_card(vlans)
-    if opn and "joins" in jobs:
-        try:
-            leased = {row["if"] for row in opn.leases() if row.get("if")}
+    if opn and ("names" in jobs or "joins" in jobs):
+        leased: set[str] = set()
+        try:                                        # those joins can use: IPv4 ones
+            leased = {row["if"] for row in opn.leases() if row.get("if") and mac_and_ip(row)[1]}
+        except ApiError as err:                     # 403: the Hosts entries' right, which has its FAIL line
+            if err.status != 403 and "names" in jobs and not names_to_unifi(cfg, jobs):     # that direction's runs need them
+                rep.fail(f"OPNsense: leases not read ({err})", opn_list_todo(err))
+            elif err.status != 403:                 # few runs need them: a note, as for the VLANs
+                rep.note(f"OPNsense: leases not read ({err}): the names and joins jobs can need them")
+        if leased and "joins" in jobs:
             on_no_vlan = [device for device in leased if not VLAN_DEVICE_RE.fullmatch(device)]
             if not card:
                 if len(on_no_vlan) > 1:             # with one there is nothing to mix up
                     rep.note(NO_CARD)
             # The only one in parents can carry just VLANs: no note unless another card has a lease on no VLAN.
-            elif card not in leased and (on_no_vlan or (leased and setting(vlans, "vlans", "default_card"))):
-                rep.note(f"vlans.default_card: no DHCP lease in OPNsense is on {card}; check it: joins goes by that card")
-        except ApiError as err:                     # few runs need them: a note, as for the VLANs
-            rep.note(f"OPNsense: leases not read ({err}): the names and joins jobs can need them")
+            elif card not in leased and (on_no_vlan or setting(vlans, "vlans", "default_card")):
+                rep.note(f"vlans.default_card: no IPv4 lease in OPNsense is on {card}; check it: joins goes by that card")
     check_unifi(cfg, jobs, rep, opn)
     alerts = cfg.get("alerts", {})                  # a table: check_config
     ntfy_on = False
@@ -3744,6 +3754,11 @@ def connect_todo(err: ApiError, section: str) -> str:
     if cert:
         return f"set {section}.verify_tls to its CA file, or false (README, TLS)"
     return unless_busy(err.status, f"check {section}.url")
+
+
+def opn_list_todo(err: ApiError) -> str:
+    """What to do about a list OPNsense doesn't give, or gives cut off."""
+    return "see README, Requirements" if str(err).endswith("(README, Requirements)") else unless_busy(err.status, "try again")
 
 
 def opn_answer(opn: OPNsense, method: str, path: str, body: Any = None) -> tuple[int, Any]:
@@ -3793,8 +3808,7 @@ def check_opnsense(cfg: dict, jobs: list[str], rep: Report) -> OPNsense | None:
         try:
             check_opnsense_job(cfg, opn, job, first if job == jobs[0] else None, rep)
         except ApiError as err:                        # one job's failure; the others still get a line
-            rep.fail(f"OPNsense: {err}", "see README, Requirements" if str(err).endswith("(README, Requirements)")
-                     else unless_busy(err.status, "try again"))
+            rep.fail(f"OPNsense: {err}", opn_list_todo(err))
     return opn
 
 
@@ -3805,6 +3819,9 @@ def check_vlans_for_names(opn: OPNsense, rep: Report) -> None:
     try:
         opn.vlans()
     except ApiError as err:
+        if err.status == 401:                       # the wifi job alone: with another one check_opnsense has said it
+            rep.note("OPNsense: wrong key or secret (check OPN_KEY and OPN_SECRET): the wifi job can need the VLANs")
+            return
         rep.note(f'OPNsense: the API user lacks "{OPN_PROBES["vlans"][1]}": the names, joins and wifi jobs can need it'
                  if err.status == 403 else f"OPNsense: VLANs not read ({err}): the names, joins and wifi jobs can need them")
 
@@ -4554,7 +4571,7 @@ def setup_parents(opn: OPNsense) -> list[str]:
     if not cards:
         while True:                         # none at all would mean every card
             answer = ask("OPNsense card(s) carrying the VLANs, e.g. igb1")
-            if typed := [p.strip() for p in answer.split(",") if p.strip()]:
+            if typed := list(dict.fromkeys(p.strip() for p in answer.split(",") if p.strip())):
                 return typed
     try:
         leased = {card_of.get(row["if"]) for row in opn.leases() if row.get("if")}
@@ -5378,7 +5395,7 @@ def run(cfg: dict, jobs: list[str], *, do_apply: bool, force: bool,
     say(f"{len(total.actions)} change(s):")
     for a in total.actions:
         say(f"  - {printable(a.summary)}")
-        for line in a.payload.get("lines", ()):         # the joins job's message, whole
+        for line in a.payload.get("lines", ()):         # the joins job's devices, all of them, with their whole names
             say(f"      {printable(line)}")
 
     # Emptying a managed alias, or taking more than half its devices, counts as a delete: its rules
