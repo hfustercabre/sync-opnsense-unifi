@@ -25,12 +25,10 @@ The alias has the group's name in small letters, without accents, apostrophes, l
 no a-z form (`ß`, `ø`), with one `_` between words, cut to 31 characters with the prefix. When two different names give
 the same alias, only the first in `groups` fills it (a group goes before a `#tag` that is the same only once cut), and a
 note says so; UniFi groups of one name (capitals don't count) fill it together. Groups you don't name there are left
-out. A group without devices, or one you take out of `groups`, empties its alias unless a tag fills it. Before you run
-`--setup` again, take `--apply` out of `SYNC_ARGS` in `sync.env`, if it is there: it puts back the default of each
-setting it doesn't ask about (`groups`, `prefix`, `exclude_tags`, `dhcp_guard` …). Then take yours from the old config
-(it says where it kept it). For a group UniFi doesn't have (renamed or deleted) a note says so, and its alias is neither
-made nor changed. UniFi 11.1.61 has these groups; older ones may not, nor UniFi's page without a UniFi gateway. When
-they can't be read, no alias is changed and the run fails.
+out. A group without devices, or one you take out of `groups`, empties its alias unless a tag fills it. For a group
+UniFi doesn't have (renamed or deleted) a note says so, and its alias is neither made nor changed. UniFi 11.1.61 has
+these groups; older ones may not, nor UniFi's page without a UniFi gateway. When they can't be read, no alias is changed
+and the run fails.
 
 An alias is the script's when its description is exactly `managed by unifi-sync`: keep it. An alias with the wanted name
 and another description is left alone, with a note. When a tag is no longer used, its alias is emptied, never deleted
@@ -90,11 +88,12 @@ Without an API key everything goes through the classic API with a username + pas
   keys only). The `vlans` job alone then signs in with it too: in each run while UniFi has a network OPNsense lacks
   (to say which clients use it), and to change a network's name or DHCP Guarding. An old password is one failed
   sign-in each time, and UniFi limits sign-ins (next point).
-- Self-hosted Network Application (`https://<address>:8443`; its last version is 10.6, UniFi OS
-  Server replaces it): no API key; a local admin (username + password). DHCP Guarding,
-  `delete_unused` and the `wifi` job are not available. UniFi refuses more than some 5 sign-ins in a few minutes, and an
-  install alone can need that many: wait a few minutes before you run it again. If the login takes it for UniFi OS (or the
-  reverse), set `unifi_os = false` (or `true`) in `[unifi]`; the default `"auto"` asks the server.
+- Self-hosted Network Application (`https://<address>:8443`; its last version is 10.6, UniFi OS Server replaces it): no
+  API key; a local admin (username + password). DHCP Guarding, `delete_unused` and the `wifi` job are not available.
+  UniFi refuses more than some 5 sign-ins in a few minutes, and an install alone can need that many: wait a few minutes
+  before you run it again. If the login takes it for UniFi OS (or the reverse), set `unifi_os = false` (or `true`) in
+  `[unifi]`; the default `"auto"` asks the server. Behind a proxy that always answers the first page with HTTP 502 or
+  503, set `false` too; `--setup` can't go on there: write `config.toml` by hand (Run).
 
 ## Run
 
@@ -109,6 +108,11 @@ python3 unifi_opnsense_sync.py --version        # which release this is
 
 Or by hand: `cp config.example.toml config.toml`, edit it, and set `OPN_KEY`, `OPN_SECRET`,
 `UNIFI_API_KEY` in the environment instead of `--env-file`.
+
+`--setup` run again puts back the default of each setting it doesn't ask about (`groups`, `prefix`, `exclude_tags`,
+`dhcp_guard` …). First take `--apply` out of `SYNC_ARGS` in `sync.env`, if it is there (Docker: then run
+`docker compose up -d --force-recreate`); afterwards take your settings from the old config (`--setup` says where it
+kept it).
 
 `-c FILE` picks the config file (default: `$UNIFI_OPN_SYNC_CONFIG`, else `config.toml` in the
 current folder).
@@ -324,17 +328,18 @@ uv run --no-project --with "$(grep -o '^hypothesis==[0-9.]*' requirements-ci.txt
 ## Networks and Wi-Fi
 
 **Names.** A network is called like the VLAN's description in OPNsense; without one, like the interface the VLAN is
-assigned to (not if that is only "OPT" and a number, or if the VLAN's device is `default_card`); else "VLAN201". Each
-run gives it that name again; with `rename = false` in `[vlans]` only a new network gets it. One that UniFi Fabric
-manages keeps its name and DHCP Guarding, with a note: change it there.
+assigned to (not if that is only "OPT" and a number, or if the VLAN's device is `default_card`); else "VLAN" and its
+number, like "VLAN201". Each run gives it that name again; with `rename = false` in `[vlans]` only a new network gets
+it. One that UniFi Fabric manages keeps its name and DHCP Guarding, with a note: change it there.
 
 **New networks and switch ports.** A port or port profile set to custom VLANs doesn't carry a new network until you add it
 there.
 
-**DHCP Guarding.** `dhcp_guard` in `[vlans]` is OPNsense's own address in each VLAN, `{vlan}` standing for its number:
-`"192.168.{vlan}.1"`, or a list when it has several (with two OPNsense in a cluster, each one's own). A wrong address
-there stops DHCP in that VLAN. The value is for all VLANs: leave it empty if one's addresses don't follow its number.
-Empty changes nothing: a guard UniFi has stays until you take it out there. UniFi's default network isn't covered.
+**DHCP Guarding.** `dhcp_guard` in `[vlans]` is OPNsense's own IPv4 address in each VLAN, `{vlan}` standing for its
+number: `"192.168.{vlan}.1"`, or a list when it has several (with two OPNsense in a cluster, each one's own). A wrong
+address there stops DHCP in that VLAN. The value is for all VLANs: leave it empty if one's addresses don't follow its
+number. Empty changes nothing: a guard UniFi has stays until you take it out there. UniFi's default network isn't
+covered.
 
 **Another number for a VLAN.** Change it in UniFi's network too, before the next run: its Wi-Fi names and port profiles stay
 on it. Otherwise the sync makes a new network, and they stay on the old one.

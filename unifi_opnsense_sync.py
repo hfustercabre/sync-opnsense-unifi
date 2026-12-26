@@ -956,18 +956,21 @@ class UniFiClassic:
                 status, headers, data = err.status, {}, str(err)            # cut off: an answer without a meta
             meta = data.get("meta") if isinstance(data, dict) else None
             return status, headers, data, meta if isinstance(meta, dict) else None
+
+        def signed_in() -> bool:
+            return any(c.name in ("unifises", "TOKEN", "UOS_TOKEN") and c.value for c in self.http.cookies)
         moved = None
         try:
             status, headers, data, meta = ask("/api/auth/login" if self.unifi_os else "/api/login")
         except Redirected as err:
             status, headers, data, meta, moved = 0, {}, None, None, err
-        session = status < 400 and "set-cookie" in headers
         if self.guessed and self.unifi_os and (status == 404 or (meta and meta.get("msg") == "api.err.LoginRequired") or not (
-                isinstance(data, dict) and (session or meta or isinstance(data.get("code"), str)))):
+                isinstance(data, dict) and (signed_in() or meta or isinstance(data.get("code"), str)))):
             # The self-hosted app itself, which has no such path (or the proxy before it answers that one with something
             # of its own, neither UniFi OS's nor the app's): the proxy redirects / to another page, or has one there.
             # UniFi OS can answer 404 too, while it starts; what it says to the other path has no meta. Nor has an answer
             # that the app is busy or starting, which counts too.
+            self.http.cookies.clear()       # the proxy's: one called csrf_token would count as the app's
             try:
                 other = ask("/api/login")
                 if meta or other[3] or other[0] in (429, *BUSY) or SELF_HOSTED_MARK.search(str(other[2])):
@@ -988,7 +991,7 @@ class UniFiClassic:
                           if c.name in ("TOKEN", "UOS_TOKEN") and c.value and (t := jwt_csrf(c.value))), None)
         if token:
             self.http.headers["X-CSRF-Token"] = token
-        elif not any(c.name in ("unifises", "TOKEN", "UOS_TOKEN") and c.value for c in self.http.cookies):
+        elif not signed_in():
             if isinstance(data, str) and SELF_HOSTED_MARK.search(data):     # its page for every path (_detect_unifi_os)
                 raise ApiError("UniFi is still starting", 503)
             if isinstance(data, str):                                   # a web page: another server
@@ -1458,8 +1461,8 @@ class UniFiOfficial:
             raise ApiError(f"UniFi official API DELETE {path}: unexpected answer {server_text(data)}")
 
     def networks(self, guards: bool = True) -> list[dict[str, Any]]:
-        """guards: with the DHCP Guarding of the networks we may manage, which the list leaves out: one call for each
-        of them. False: every dhcp_guard is None, not read."""
+        """guards: read the DHCP Guarding too, which the list leaves out: a call for each Third-party Gateway network
+        (the others' stays [], not read). False: every dhcp_guard is None, not read."""
         path = f"sites/{self.site_id()}/networks"
         where = f"UniFi official API GET {path}"
         nets = [self._record(n["id"]) if guards and n.get("management") == "UNMANAGED" else self._normalized(n, where)
@@ -1897,7 +1900,7 @@ def vlan_of_devices(opn_vlans: list[dict], nets: list[dict], vlans: dict) -> dic
         same = {d for d in tags if tags[d] == tag}
         ours = {d for d in same if rows[d].get("if") in setting(vlans, "vlans", "parents")}
         names = {name for n in nets if n["vlan"] == tag for name in plain_names(n, {})}
-        ours = {d for d in ours or same if (vlan_name(rows[d], default_card(vlans)) or f"VLAN{tag}").casefold() in names} or ours
+        ours = {d for d in ours or same if network_name(rows[d], vlans).casefold() in names} or ours
         if ours:
             tags.update(dict.fromkeys(same - ours, -1))
     return tags
@@ -1908,6 +1911,11 @@ def vlan_name(v: dict, card: str = "") -> str:
     card: default_card, whose interface has the default network's name, not that VLAN's."""
     device, label = vlan_device(v)
     return (v.get("descr") or "").strip() or ("" if device == card or OPT_NAME_RE.fullmatch(label) else label)
+
+
+def network_name(v: dict, vlans: dict) -> str:
+    """What the vlans job calls a VLAN's network. vlans: that section."""
+    return vlan_name(v, default_card(vlans)) or f"VLAN{int(v['tag'])}"
 
 
 def plan_vlans(opn_vlans: list[dict], unifi_nets: list[dict], cfg: dict,
@@ -1957,8 +1965,7 @@ def plan_vlans(opn_vlans: list[dict], unifi_nets: list[dict], cfg: dict,
             if (tag := int(v.get("tag") or 0)) and tag not in exclude and (not parents or v.get("if") in parents)
             and tag not in shared]
     # The name each VLAN wants: two networks that swap names wait for each other for ever.
-    wanted_name = {tag: vlan_name(v, default_card(cfg)) or f"VLAN{tag}"
-                   for v in rows if 2 <= (tag := int(v["tag"])) <= vlan_max}
+    wanted_name = {tag: network_name(v, cfg) for v in rows if 2 <= (tag := int(v["tag"])) <= vlan_max}
     swaps: set[tuple[int, int]] = set()
     for v in rows:
         tag = int(v.get("tag") or 0)
@@ -2487,6 +2494,9 @@ def plan_names_to_unifi(hosts: list[dict], clients: list[dict], groups: list[dic
         plan.notes.append(f"{what} not read, so wired devices with several names{where} are skipped: {err}")
         return []
 
+    def by_name(what: str, err: ApiError) -> None:
+        plan.notes.append(f"{what} not read, so OPNsense's leases go by the interfaces' names: {err}")
+
     wanted: dict[str, str] = {}
     for mac, its_entries in sorted(named.items()):
         its = seen.get(mac, {})
@@ -2500,7 +2510,9 @@ def plan_names_to_unifi(hosts: list[dict], clients: list[dict], groups: list[dic
                 try:
                     unifi_nets = nets() if leased else []
                 except ApiError as err:                 # no right: the interfaces' names tell, as without a VLAN
-                    if not may_not_read(err):
+                    if may_not_read(err):
+                        by_name("UniFi networks", err)
+                    else:
                         leased = unread("UniFi networks", err)
             net = network_seen(its, unifi_nets) or network_seen(its, made)
             vlan = net["vlan"] if net else None
@@ -2511,7 +2523,9 @@ def plan_names_to_unifi(hosts: list[dict], clients: list[dict], groups: list[dic
                     # Still one on two cards: their interfaces' names tell.
                     vlan_on = {d: tag for d, tag in tags.items() if tag == -1 or list(tags.values()).count(tag) == 1}
                 except ApiError as err:                 # the same (the names job's API user may lack this right)
-                    if not may_not_read(err):
+                    if may_not_read(err):
+                        by_name("OPNsense VLANs", err)
+                    else:
                         on_vlans = unread("OPNsense VLANs", err, " on a VLAN")
             # The record's name can be an old one.
             its_net = name_to_be(net, new_names) if net else its.get("last_connection_network_name") or ""
@@ -2742,13 +2756,13 @@ def plan_joins(hosts: list[dict], clients: list[dict], not_stored: list[dict], n
             here = c.get("ip_now", ip)                  # not connected: the record's, maybe an old one
             if network:
                 # A lease on another network is from before it moved.
-                if leased_net and c.get("vlan_now") in (None, leased_net["vlan"]) and its_own(leased_net, net, network):
+                if leased_net and c.get("vlan_now") in (None, vlan, leased_net["vlan"]) and its_own(leased_net, net, network):
                     ip, network = its_ip, name_to_be(leased_net, new_names)     # two can have that name: the lease's
                     if left_out(leased_net, network):
                         continue
             elif c.get("vlan_now") in (None, vlan) and here in ("", its_ip) and (leased_net or vlan or not exclude):
                 # Not found by VLAN or name: only by its card, which can be a guess.
-                by_card = leased_net and not vlan and label.casefold() not in names_of(leased_net, new_names)
+                by_card = leased_net and (not vlan or device == card) and label.casefold() not in names_of(leased_net, new_names)
                 ip, network = its_ip, name_to_be(leased_net, new_names) if leased_net and (
                     card or not label or not by_card) else label
                 if left_out(leased_net, network) or (by_card and left_out(None, label)):        # by the interface's name too
@@ -3358,7 +3372,7 @@ def apply(plan: Plan, opn: OPNsense, classic: UniFiClassic, nets_api: Any, direc
                     touched.discard(fresh)          # nothing saved yet: no reload
     except BaseException as exc:
         first = exc
-        if isinstance(exc, (Refused, NotSent)):      # nothing of that job saved: no reload
+        if isinstance(exc, (Refused, NotSent)):      # nothing saved yet: no reload
             touched.discard(fresh)
         raise
     finally:
@@ -3673,7 +3687,7 @@ def check(cfg: dict, jobs: list[str], explicit_jobs: bool = False) -> int:
     vlans = cfg.get("vlans", {})
     card = default_card(vlans)
     if opn and "joins" in jobs:
-        with contextlib.suppress(ApiError):         # a run that needs them says so
+        try:
             leased = {row["if"] for row in opn.leases() if row.get("if")}
             on_no_vlan = [device for device in leased if not VLAN_DEVICE_RE.fullmatch(device)]
             if not card:
@@ -3682,6 +3696,8 @@ def check(cfg: dict, jobs: list[str], explicit_jobs: bool = False) -> int:
             # The only one in parents can carry just VLANs: no note unless another card has a lease on no VLAN.
             elif card not in leased and (on_no_vlan or (leased and setting(vlans, "vlans", "default_card"))):
                 rep.note(f"vlans.default_card: no DHCP lease in OPNsense is on {card}; check it: joins goes by that card")
+        except ApiError as err:                     # few runs need them: a note, as for the VLANs
+            rep.note(f"OPNsense: leases not read ({err}): the names and joins jobs can need them")
     check_unifi(cfg, jobs, rep, opn)
     alerts = cfg.get("alerts", {})                  # a table: check_config
     ntfy_on = False
@@ -3817,8 +3833,6 @@ def check_opnsense_job(cfg: dict, opn: OPNsense, job: str, answer: tuple[int, An
         return
     rows = opn.aliases() if job == "aliases" else opn.hosts()       # whole, as a run: one that comes cut shows
     rep.ok(f"OPNsense: {OPN_WHAT[job]} readable")
-    if job != "aliases" and not reserved_macs(rows):
-        rep.note("OPNsense: no Dnsmasq Hosts entry has a MAC address; Kea's and ISC's reservations aren't read")
     if job == "aliases":
         rep.aliases = rows
         # Saves nothing: OPNsense refuses an add without an alias (HTTP 200, result failed).
@@ -3831,6 +3845,8 @@ def check_opnsense_job(cfg: dict, opn: OPNsense, job: str, answer: tuple[int, An
             rep.fail(f'OPNsense: the API user lacks "{ALIAS_EDIT}"', OPN_RIGHT_TODO)
         else:
             rep.fail(f"OPNsense: alias edit check answered HTTP {code}", unless_busy(code, "needs OPNsense 25.7+"))
+    elif not reserved_macs(rows):
+        rep.note("OPNsense: no Dnsmasq Hosts entry has a MAC address; Kea's and ISC's reservations aren't read")
 
 
 def check_default_card(cfg: dict, opn: OPNsense, rep: Report) -> None:
@@ -4329,7 +4345,9 @@ def certificate_ok(server: str, url: str) -> bool:
 
 def not_reached(url: str, err: ApiError) -> str:
     """What the setup says of an address that gave an error in place of an answer."""
-    return f"{url}: {err}; try again in a few minutes" if err.status in BUSY else f"Cannot connect to {url}: {err}"
+    if err.status in BUSY:
+        return f"{url}: {err}; try again in a few minutes"
+    return f"{url}: {err}" if timed_out(err) else f"Cannot connect to {url}: {err}"
 
 
 def setup_opnsense() -> tuple[str, str, str, OPNsense, bool]:
@@ -5379,7 +5397,7 @@ def run(cfg: dict, jobs: list[str], *, do_apply: bool, force: bool,
     max_changes = int(setting(cfg, "", "max_changes"))
     over = []                                   # the limits --force lets through
     # An alias of aliases.groups that isn't emptied says nothing of the tags.
-    of_groups = {alias_of(aliases_cfg, group_tag(g)) for g in setting(aliases_cfg, "aliases", "groups")}
+    of_groups = {alias_of(aliases_cfg, tag) for g in setting(aliases_cfg, "aliases", "groups") if (tag := group_tag(g))}
     filled = members.keys() - emptied
     if filled:                                  # nor does one that is emptied while another stays filled
         emptied -= of_groups

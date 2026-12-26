@@ -30,7 +30,8 @@ versions: [Semantic Versioning](https://semver.org/).
 - With UniFi Network before 10.0 too, `--check` now fails for an API key whose admin may only read (there it was a note).
   It also fails for a Hosts or alias list that OPNsense 26.7 cuts off, as the runs did already.
 - Without an API key, a run now stops when UniFi's first page answers HTTP 502 or 503 three times; before, it took the
-  server for the self-hosted Network Application. If a proxy in front of yours always answers so, set `unifi_os = false`.
+  server for the self-hosted Network Application. If a proxy in front of yours always answers so, set
+  `unifi_os = false`; `--setup` can't go on there: write `config.toml` by hand (README, Run).
 - When a network is made, changed or deleted over the official API and the answer isn't UniFi's, such as a proxy's web
   page, the run now stops; before, the change counted as done.
 - When UniFi lists exactly 3,000 clients, its list may be cut short: that run adds no client, changes no alias and
@@ -47,11 +48,11 @@ versions: [Semantic Versioning](https://semver.org/).
 - `names`, in its default direction, notes a Hosts entry whose MAC address has no colons: OPNsense makes no reservation of
   it.
 - `--check` reads the whole Hosts and alias lists, as a run does, and says when the API user lacks **Interfaces: VLAN**,
-  which `names`, `joins` and `wifi` can need, when no Hosts entry has a MAC address, and, for `joins`, when no DHCP
-  lease is on the card it goes by (`default_card`; else the only one in `parents`, if another card has one), or when it
-  knows no card and leases are on several.
-- `--setup` goes on with the https address when a server redirects an `http://` one there, before it asks for a key; else
-  it says that the key goes unencrypted.
+  which `names`, `joins` and `wifi` can need, when no Hosts entry has a MAC address, and, for `joins`, when OPNsense's
+  leases can't be read, when there are some but none on the card it goes by (`default_card`; else the only one in
+  `parents`, if another card has one), or when it knows no card and leases are on several.
+- `--setup` goes on with the https address when a server redirects an `http://` one there, before it asks for a key;
+  else it says that the key goes unencrypted. It also says when `joins` knows no card for UniFi's default network.
 
 ### Changed
 
@@ -65,8 +66,8 @@ versions: [Semantic Versioning](https://semver.org/).
 - DHCP Guarding is read network by network only when `dhcp_guard` is set: fewer calls.
 - `--check` and `--setup` say UniFi's reason for a refused sign-in, for example that the account is locked, no longer only
   that the username or password is wrong.
-- When `--check` fails or `--setup` can't go on because a server is only busy (HTTP 502 or 503), they say to try again in a
-  few minutes.
+- When `--check` fails or `--setup` can't go on because a server is only busy (HTTP 502 or 503) or a self-hosted UniFi
+  is still starting, they say to try again in a few minutes.
 - `--check` without an API key says that `dhcp_guard` does nothing there, as a run does.
 
 ### Fixed
