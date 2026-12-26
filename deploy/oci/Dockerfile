@@ -12,8 +12,8 @@ LABEL org.opencontainers.image.title="unifi-opnsense-sync" \
 
 ENV PYTHONUNBUFFERED=1
 
-COPY --chmod=0644 unifi_opnsense_sync.py /app/
-COPY --chmod=0755 deploy/oci/entrypoint.sh /app/
+# The mode is the folder's too: without x nobody could open it.
+COPY --chmod=0755 unifi_opnsense_sync.py deploy/oci/entrypoint.sh /app/
 
 # nobody, by number: some platforms can't look a name up. WORKDIR after it: the folder is its.
 USER 65534:65534

@@ -245,10 +245,9 @@ class FilesTest(unittest.TestCase):
         # Settings and keys can lie in the folder: the build doesn't get to see them.
         ignore = DOCKERFILE.with_name("Dockerfile.dockerignore").read_text().splitlines()
         rules = [line for line in ignore if not line.startswith("#")]
-        copied = re.findall(r"^COPY --chmod=\d+ (\S+) /app/$", DOCKERFILE.read_text(), re.MULTILINE)
-        self.assertEqual(copied, ["unifi_opnsense_sync.py", "deploy/oci/entrypoint.sh"])
-        self.assertEqual(rules, ["*"] + [f"!{path}" for path in copied])
-        self.assertEqual(DOCKERFILE.read_text().count("\nCOPY "), len(copied))
+        copies = re.findall(r"^COPY (.*)$", DOCKERFILE.read_text(), re.MULTILINE)
+        self.assertEqual(copies, ["--chmod=0755 unifi_opnsense_sync.py deploy/oci/entrypoint.sh /app/"])
+        self.assertEqual(rules, ["*", *(f"!{path}" for path in copies[0].split()[1:-1])])
         self.assertNotRegex(DOCKERFILE.read_text(), r"(?m)^(RUN|ADD) ")     # RUN: emulation for the other processor
 
 
@@ -371,8 +370,9 @@ class ImageTest(test_sync.FakeServers):
     def test_the_loop(self) -> None:
         # As locked down as compose.yaml's: nothing but /config is written.
         locked = ["--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true"]
-        box = self.docker("run", "-d", *self.network, "-v", f"{self.volume}:/config", *locked, IMAGE)
-        self.addCleanup(self.docker, "rm", "-f", box)
+        box = f"box-{self.volume[:12]}"
+        self.addCleanup(self.docker, "rm", "-f", box)               # also one that was made but didn't start
+        self.docker("run", "-d", "--name", box, *self.network, "-v", f"{self.volume}:/config", *locked, IMAGE)
 
         def wait_for(text: str) -> None:
             deadline = time.monotonic() + 60
@@ -385,17 +385,20 @@ class ImageTest(test_sync.FakeServers):
         wait_for("Everything is in sync")                           # the second run
         self.assertIn("Displays", [n["name"] for n in test_sync.FakeUniFi.state["onets"]])
         self.assertIn("Dry run", self.docker("exec", box, "/app/entrypoint.sh", "--only", "names"))
-        self.assertNotIn("FAIL", self.docker("exec", "-u", "0", box, "/app/entrypoint.sh", "--check", "--only", "vlans"))
+        self.assertNotIn("FAIL", self.docker("exec", box, "/app/entrypoint.sh", "--check", "--only", "vlans"))
         started = time.monotonic()
         self.docker("stop", "-t", "60", box)
         self.assertLess(time.monotonic() - started, 30)
         self.assertEqual(self.docker("inspect", "-f", "{{.State.ExitCode}}", box), "143")
 
-    def test_setup_as_root(self) -> None:
+    def test_as_root(self) -> None:
         # A host's console can be root's, and a new volume too: the files are written as the runs' user.
         self.once("root:root", "/config", options=("--user", "0", "--entrypoint", "chown"))
         self.once("--setup", options=("--user", "0"), rc=130)
         self.assertEqual(self.once("-c", "%u:%g", "/config", options=("--entrypoint", "stat")), "65534:65534")
+        self.write("sync.env", "OPN_KEY=k\nOPN_SECRET=s\nUNIFI_API_KEY=key\n")
+        self.write("config.toml", self.toml)
+        self.assertNotIn("FAIL", self.once("--check", "--only", "vlans", options=("--user", "0")))
 
 
 if __name__ == "__main__":
