@@ -2,18 +2,20 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [dev, stg, main]
+    tags: ["v*"]
   pull_request:
 
 # The token reads the code only; a job that needs more asks for it itself.
 permissions:
   contents: read
 
-# A newer push to the same pull request cancels its older run; a push to the
-# default branch gets a group of its own, so no commit's run is cancelled, even
-# a pending one (a release waits on that run).
+# A newer push to the same pull request cancels its older run; a push to a branch
+# or tag gets a group of its own, so no commit's run is cancelled, even a pending
+# one (a release waits on that run). By ref too: dev, stg, main and a tag can be
+# at the same commit.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'pull_request' && 'pr' || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 defaults:
@@ -46,12 +48,13 @@ jobs:
           --only-binary=:all: -r requirements-ci.txt
 
       - name: Test
-        run: python -m unittest -v test_sync.py test_install.py test_properties.py
+        run: python -m unittest -v test_sync.py test_install.py test_image.py test_properties.py
 
       - name: Shell scripts
         # Both preinstalled on ubuntu-24.04.
         run: |
-          scripts="deploy/install.sh deploy/opnsense/run.sh tools/release-assets/make.sh"
+          scripts="deploy/install.sh deploy/opnsense/run.sh deploy/oci/entrypoint.sh
+            tools/release-assets/make.sh tools/oci-image/tags.sh"
           shellcheck -s sh $scripts
           for f in $scripts; do dash -n "$f"; done
 
@@ -71,3 +74,62 @@ jobs:
 
       - name: Types
         run: mypy --no-incremental --cache-dir=/dev/null unifi_opnsense_sync.py
+
+  image:
+    name: Container image
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build
+        run: docker build --pull --file deploy/oci/Dockerfile --tag unifi-opnsense-sync:test .
+
+      - name: Test
+        # The runner's own Python: the tests need no package.
+        env:
+          UNIFISYNC_TEST_IMAGE: unifi-opnsense-sync:test
+        run: python3 -m unittest -v test_image.ImageTest
+
+  publish:
+    name: Publish the image
+    # dev, stg and version tags; main's commits are released by their tag.
+    if: github.event_name == 'push' && github.ref != 'refs/heads/main'
+    needs: image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write                     # the image, to this repository's packages on ghcr.io
+    # One at a time for each branch, in order: an older commit never replaces a newer one's image.
+    concurrency:
+      group: publish-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0                  # tags.sh looks at the branches and tags
+
+      - name: Build and push
+        env:
+          TOKEN: ${{ github.token }}
+          # What buildx builds with; for two processors it needs one of its own. Pinned by hand.
+          BUILDKIT: moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+        run: |
+          tags=$(sh tools/oci-image/tags.sh "$GITHUB_REF")
+          if [ -z "$tags" ]; then exit 0; fi       # said why
+          image=ghcr.io/${GITHUB_REPOSITORY,,}
+          args=()
+          while read -r tag; do args+=(--tag "$image:$tag"); done <<< "$tags"
+          docker buildx create --name publish --driver-opt "image=$BUILDKIT" --use
+          docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<< "$TOKEN"
+          trap 'docker logout ghcr.io' EXIT
+          docker buildx build --platform linux/amd64,linux/arm64 --provenance=false --pull \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.version=$(head -n 1 <<< "$tags")" \
+            --file deploy/oci/Dockerfile "${args[@]}" --push .
+          docker buildx imagetools inspect "$image:$(head -n 1 <<< "$tags")"
