@@ -8103,6 +8103,9 @@ class UniFiTrouble(Shapes):
         self.before_its_own([({}, 200)], **login)
         self.assertIn("error: UniFi login failed: HTTP 200 without a session: UniFi limits sign-ins; wait a few minutes, then "
                       "try again\n", self.go(rc=1))
+        # A cookie called csrf_token alone is no session.
+        self.before_its_own([({}, 200, [("Set-Cookie", "csrf_token=x; Path=/")])] * 2, **login)
+        self.assertIn("UniFi limits sign-ins -> ", self.go("--check", rc=1))
         # Another server's page, whatever it sets.
         for header in ("Set-Cookie", "csrf_token=x; Path=/"), ("X-CSRF-Token", "x"), cookie:
             with self.subTest(header=header):
