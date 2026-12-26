@@ -5,6 +5,11 @@ versions: [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- A container image, `ghcr.io/hfustercabre/sync-opnsense-unifi`, for Docker and other hosts of OCI images (README,
+  Container image). It is built and tested for each release; candidates and betas have their own tags.
+
 ## [0.4.1] - 2026-12-25
 
 ### Updating

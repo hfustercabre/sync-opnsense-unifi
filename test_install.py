@@ -1601,7 +1601,8 @@ class InstallTest(unittest.TestCase):
     def start_compose_loop(self, shell: str, interval: str, limit: str = "300") -> subprocess.Popen[bytes]:
         """compose.yaml's command under shell, with a stub python that logs to out: start; on
         TERM, TERM and (a second later) done; end when it ends by itself (STUB_FAST). timeout
-        logs its arguments to timeout_args and runs the system's timeout, limit seconds."""
+        logs its arguments to timeout_args and runs the system's timeout, limit seconds: that sends
+        TERM to the run and to its group, so twice; the stub ignores the second, as the script does."""
         real_timeout = shutil.which("timeout", path=SYS_PATH)
         if real_timeout is None:
             self.skipTest("no timeout command")
@@ -1610,7 +1611,7 @@ class InstallTest(unittest.TestCase):
                   f'[ "$1 $2 $3" = "-k 90 300" ] || exit 99\nshift 3\nexec {real_timeout} -k 5 {limit} "$@"\n')
         (self.tmp / "timeout_args").unlink(missing_ok=True)
         write_exe(self.bin / "python", '#!/bin/sh\n'
-                  'trap \'echo TERM >> out; kill $! 2>/dev/null; sleep 1; echo done >> out; exit 143\' TERM\n'
+                  'trap \'trap "" TERM; echo TERM >> out; kill $! 2>/dev/null; sleep 1; echo done >> out; exit 143\' TERM\n'
                   'echo start >> out\n'
                   'if [ -n "$STUB_FAST" ]; then echo end >> out; exit 0; fi\n'
                   'sleep 20 & wait $!\n')

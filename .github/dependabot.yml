@@ -1,16 +1,28 @@
-# Pull requests that update the pinned actions in the workflows (weekly) and
-# the hashed packages in requirements-ci.txt (monthly: the checkers, Hypothesis
+# Pull requests into dev that update the pinned actions in the workflows (weekly),
+# the container image's Python image (weekly: the same version, rebuilt with fixes)
+# and the hashed packages in requirements-ci.txt (monthly: the checkers, Hypothesis
 # and what they need). ruff and mypy are bumped by hand (ignored below).
-# Technologies: github, python.
+# Technologies: github, python, docker.
 version: 2
 updates:
   - package-ecosystem: github-actions
     directory: /
+    target-branch: dev
     schedule:
       interval: weekly
 
+  - package-ecosystem: docker
+    directory: /deploy/oci
+    target-branch: dev
+    schedule:
+      interval: weekly
+    ignore:                               # a newer Python goes with compose.yaml's and install.sh's, by hand
+      - dependency-name: python
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+
   - package-ecosystem: pip
     directory: /
+    target-branch: dev
     schedule:
       interval: monthly                 # Hypothesis releases most weeks
     ignore:

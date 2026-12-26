@@ -9420,7 +9420,7 @@ class Version(unittest.TestCase):
             s.main(["--version"])
         self.assertEqual(stop.exception.code, 0)
         self.assertEqual(out.getvalue().strip(), f"unifi-opnsense-sync {s.__version__}")
-        self.assertRegex(s.__version__, r"^\d+\.\d+\.\d+(-rc\.\d+)?$")
+        self.assertRegex(s.__version__, r"^\d+\.\d+\.\d+(-(rc|beta)\.\d+)?$")
 
     def test_version_without_docstrings(self):
         # python -OO (PYTHONOPTIMIZE=2 in sync.env reaches the runs) drops __doc__.
