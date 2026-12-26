@@ -16,16 +16,17 @@ server. Writing changes is not tested there yet.
 Alias members are whoever UniFi admins tag or put in a client group that fills one, and MAC addresses can be spoofed: use
 these aliases to block or group devices, not to grant access. OPNsense turns the MAC addresses into IP addresses once a minute: a
 device that has just joined is matched up to a minute later, and an address it had before can stay in the alias until
-another device takes it, or for the time set in Interfaces → Hostwatch (before OPNsense 26.7.9:
+another device takes it, or for the time set in Interfaces → Hostwatch (none by default; before OPNsense 26.7.9:
 Interfaces → Neighbors → Automatic Discovery).
 
 `groups = ["Smart TVs"]` in `[aliases]` does the same with a UniFi client group (not a bandwidth profile, which older
 UniFi pages call "Client Group"): its devices go into `unifi_smart_tvs`, together with those tagged `#smart_tvs`. The alias
-has the group's name in small letters, without accents and apostrophes, with one `_` between words, cut to 31 characters
-with the prefix. Other groups are left out. A group without devices, or one you take out of `groups`, empties its alias
-unless a tag fills it. For a group UniFi doesn't have (renamed or deleted) a note says so, and its alias is neither made
-nor changed. UniFi 11.1.61 has these groups, older ones may not: when they can't be read, no alias is changed and the run
-fails.
+has the group's name in small letters, without accents, apostrophes and letters that have no a-z form (`ß`, `ø`), with
+one `_` between words, cut to 31 characters with the prefix. When two groups' names give the same alias, only the first
+fills it, and a note says so. Other groups are left out. A group without devices, or one you take out of `groups`, empties
+its alias unless a tag fills it. `--setup` run again writes `groups = []`: put yours back from `config.toml.bak` before the
+next `--apply`. For a group UniFi doesn't have (renamed or deleted) a note says so, and its alias is neither made nor
+changed. UniFi 11.1.61 has these groups, older ones may not: when they can't be read, no alias is changed and the run fails.
 
 An alias is the script's when its description is exactly `managed by unifi-sync`: keep it. An
 alias with the wanted name and another description is left alone, with a note. When a tag is
@@ -77,11 +78,11 @@ Without an API key everything goes through the classic API with a username + pas
   Integrations) → Create API Key. Only a Super Admin can make one, and it has its admin's rights at most. With an
   end date, the runs fail from that day on. A key made at unifi.ui.com doesn't work here. For fewer rights, give its
   admin a lower role afterwards: Site Admin is enough. With View Only the key can only read, and `--check` fails if a job
-  needs it to write; a local admin in the config still writes. UniFi can take 5 minutes to apply a new role: then run
-  `--check` again before you make another key.
+  needs it to write; a local admin in the config still writes, but can't make or delete networks. UniFi can take 5
+  minutes to apply a new role: then run `--check` again before you make another key.
   With a key you need UniFi Network 9.1.119 or later, for the `vlans` and `wifi` jobs 10.0; before that, use a
   username and password.
-  Only if the key is refused on the classic API (client names and notes, `default_name = "rename"`,
+  Only if the key is refused on the classic API (client names, notes and groups, `default_name = "rename"`,
   `delete_unused`): a local-only admin (Site Admin, no two-step login; a UniFi Fabric member takes API
   keys only). The `vlans` job alone then signs in with it too: in each run while UniFi has a network OPNsense lacks
   (to say which clients use it), and to change a network's name or DHCP Guarding. An old password is one failed
@@ -118,8 +119,9 @@ every alias emptied, no network in UniFi), `64` wrong option, `130` `--setup` st
 stopped by SIGTERM (time limit or stop). Use `--force` only after reading the list of changes.
 When UniFi refuses a VLAN's network or a client's name, or OPNsense an alias, or UniFi lists no client at all (`names`,
 `aliases`, `joins`), or its client groups can't be read (`aliases`), or the `joins` or `wifi` job can't do its check, the
-other changes are made first, then the run ends with `1`. Only a note, for `joins` and `wifi`: a list the sign-in may not
-read, OPNsense's leases or VLANs that can't be read (`joins`), and a UniFi Network before 10.0 (`wifi`).
+other changes are made first, then the run ends with `1`. Only a note: a list the sign-in may not read (`joins`, `wifi`),
+OPNsense's leases or VLANs that can't be read to tell a device's address or network (`names`, `joins`), and a UniFi Network
+before 10.0 (`wifi`).
 When UniFi lists exactly 3,000 clients, the list may be cut short: each such run adds no client, changes no alias and
 deletes nothing, with a note (the alerts still say `ok`), and `joins` doesn't tell of a connected device missing from the
 list. Remove old clients in UniFi to end it.
@@ -245,9 +247,9 @@ takes `SYNC_ARGS` (on a later run of the installer, it checks again first). Its 
 now, read the logs and switch to `--apply` (or that it is on).
 
 Runs stay dry runs (they only log the plan) until `SYNC_ARGS=--apply` is set in `sync.env`.
-To update, read the release's Updating notes first. If they ask for a dry run, take `--apply` out of `SYNC_ARGS`. Then
-download `install.sh` again (as above) and run it: `config.toml` and `sync.env` are kept. After the dry run put `--apply`
-back (Docker: then run `docker compose up -d --force-recreate`).
+To update, first read the Updating notes of each release since yours in [CHANGELOG.md](CHANGELOG.md). If they ask for a
+dry run, take `--apply` out of `SYNC_ARGS`. Then download `install.sh` again (as above) and run it: `config.toml` and
+`sync.env` are kept. After the dry run put `--apply` back (Docker: then run `docker compose up -d --force-recreate`).
 
 Installer options: `--release vX.Y.Z` (default: the latest release; `--version` also works), `--dir DIR` (Docker; default
 `./unifi-opnsense-sync`), `--dry-run` (show the steps, change nothing), `--no-setup`.
@@ -401,7 +403,7 @@ only the networks in it, and never shows or saves the rest.
   in (UniFi's default network has none: in the OPNsense interface of the same name). If that doesn't leave one name, it is
   skipped with a note: add `#nounifi` to one entry, or the same `#name=…` to both.
 - `list_unreserved = true` in `[names]` lists, in each run, the UniFi clients without a Hosts entry:
-  last address, network and day. It changes nothing.
+  last address, network and day, as UniFi has them. It changes nothing.
 - `clear_names = true` in `[names]` clears a name the script gave once its Hosts entry is gone (one
   with `#nounifi` still counts as there), and removes a device it added that never connected. Both
   count toward `max_deletes`. To know its names, it puts a code after the client's note, like

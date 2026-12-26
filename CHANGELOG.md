@@ -17,11 +17,12 @@ versions: [Semantic Versioning](https://semver.org/).
 - On a UniFi without any client the `names`, `aliases` and `joins` jobs fail and the others go on: the run ends with `1`.
   Before, with `names` or `aliases` on, it ended with `2` before anything was done.
 - A Hosts entry with a client ID like `01:02:00:5e:00:53:01` now counts as one for the MAC address after the `01:`: `joins`
-  no longer tells of its device, and the `names` job gives it the entry's name, in place of one it has in UniFi, or adds
-  the device. One that also has an entry by MAC address with another name now has two names: see README, Day to day. To
+  and `list_unreserved` no longer tell of its device, and the `names` job gives it the entry's name, in place of one it has
+  in UniFi, or adds the device. One that also has an entry by MAC address with another name now has two names: see README, Day to day. To
   keep a name typed in UniFi, also in the case of several entries above, put it in each entry as `#name=…`, or add
   `#nounifi`. Do a dry run first.
 - With `exclude_networks`, devices that waited for their network are now told of when a DHCP lease in OPNsense tells it.
+  Unless UniFi's default network is on the only card in `parents`, set `default_card` first (README, New devices).
 - Without an API key, VLANs 4001 to 4009 are now made in UniFi (before: skipped with a note). Put one to leave out in
   `exclude_tags`, also one an older UniFi refuses: each run would fail.
 - With UniFi Network before 10.0 too, `--check` now fails for an API key whose admin may only read (there it was a note).
@@ -39,8 +40,8 @@ versions: [Semantic Versioning](https://semver.org/).
 - `joins` takes an address or network UniFi doesn't know from the device's IPv4 lease in OPNsense, if it has exactly one.
 - `names`, in its default direction, notes a Hosts entry whose MAC address has no colons: OPNsense makes no reservation of
   it.
-- `--check` reads the whole Hosts and alias lists, as a run does, and says when `names`, `joins` or `wifi` may
-  need **Interfaces: VLAN** and when no Hosts entry has a MAC address.
+- `--check` reads the whole Hosts and alias lists, as a run does, and says when the API user lacks **Interfaces: VLAN**,
+  which `names`, `joins` and `wifi` can need, and when no Hosts entry has a MAC address.
 - `--setup` goes on with the https address when a server redirects an `http://` one there, before it asks for a key; else
   it says that the key goes unencrypted.
 
@@ -70,7 +71,8 @@ versions: [Semantic Versioning](https://semver.org/).
 - A network's change that UniFi shows a moment late no longer counts as not made.
 - Where a network can only be written whole, a run no longer puts back a name, VLAN, DHCP Guarding or on/off state that
   someone changed in UniFi meanwhile, nor turns one given to a UniFi gateway back into a Third-party Gateway network.
-- A client UniFi has but doesn't list no longer makes each run fail: it gets its name.
+- When two UniFi networks have the same name and a run renames one of them, no other network gets that name any more.
+- A client UniFi has but doesn't list no longer makes each run fail: it gets its name, and `joins` tells of it only once.
 - A new client gets only UniFi's Default bandwidth profile. When none was called so, it got the first of the list, with
   its speed limit; without any it wasn't added, and when they couldn't be read, a `names` run and `--check` failed. In
   either of these last two cases `joins` didn't tell of it. A client added with the first of the list keeps that profile:

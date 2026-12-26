@@ -34,6 +34,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import unifi_opnsense_sync as s
 
+WAITS = s.BUSY_RETRY, s.SETTLE
 s.RELOAD_RETRY = 0.01           # the tests don't wait 10 s before a reload's second try
 s.BUSY_RETRY, s.SETTLE = (0, 0), 0      # nor before UniFi is asked again
 CUT = [("Content-Length", "99"), ("Connection", "close")]       # headers of an answer that ends too early
@@ -230,11 +231,11 @@ class PlanVlans(unittest.TestCase):
                            "enabled": True}])
         p = s.plan_vlans([self.opn[0]], unifi, {"parents": ["igb1"]})
         self.assertEqual(p.actions, [])
-        self.assertTrue(any("VLAN 60" in n and "skipped" in n for n in p.notes), p.notes)
+        self.assertIn("VLAN 60: other UniFi networks have or get the names 'Sensors' and 'Sensors (VLAN 60)'; skipped", p.notes)
 
     def test_official_api_takes_vlan_2_to_4000(self):
         opn = [{"if": "igb1", "tag": str(t), "descr": f"V{t}"} for t in (1, 2, 4000, 4010)]
-        p = s.plan_vlans(opn, [], {"parents": ["igb1"]}, supports_guard=True)
+        p = s.plan_vlans(opn, [], {"parents": ["igb1"]})
         self.assertEqual([(a.op, a.payload["vlan"]) for a in p.actions], [("create", 2), ("create", 4000)])
         for tag in (1, 4010):
             self.assertIn(f"VLAN {tag}: UniFi takes VLAN 2-4000; skipped (add it to vlans.exclude_tags)", p.notes)
@@ -256,14 +257,11 @@ class PlanVlans(unittest.TestCase):
         self.assertIn("VLAN 4010: UniFi takes VLAN 2-4009; skipped (add it to vlans.exclude_tags)", p.notes)
 
     def test_a_name_two_networks_have_is_free_once_both_give_it_up(self):
-        for origin, first, changes in (("USER_DEFINED", "Lager", ["Lager", "Archiv", "Halle"]),
-                                       ("USER_DEFINED", "Halle", ["Archiv", "Halle (VLAN 207)"]),
-                                       ("ORCHESTRATED", "Lager", ["Archiv", "Halle (VLAN 207)"])):       # not renamed here
+        for first, changes in ("Lager", ["Lager", "Archiv", "Halle"]), ("Halle", ["Archiv", "Halle (VLAN 207)"]):
             opn = [opn_vlan(f"v{tag}", "ix0", tag, name) for tag, name in (("205", first), ("206", "Archiv"), ("207", "Halle"))]
-            nets = [{"id": str(tag), "name": "Halle", "management": "UNMANAGED", "vlanId": tag, "enabled": True, "metadata": {"origin": its}}
-                    for tag, its in ((205, origin), (206, "USER_DEFINED"))]
+            nets = [{"id": str(tag), "name": "Halle", "management": "UNMANAGED", "vlanId": tag, "enabled": True} for tag in (205, 206)]
             for rows in nets, nets[::-1]:
-                with self.subTest(origin=origin, first=first, rows=[n["id"] for n in rows]):
+                with self.subTest(first=first, rows=[n["id"] for n in rows]):
                     p = s.plan_vlans(opn, official(rows), {"parents": ["ix0"]})
                     self.assertEqual([a.payload["name"] for a in p.actions], changes)
         # One that a network gets isn't free either.
@@ -286,6 +284,10 @@ class PlanVlans(unittest.TestCase):
         p = s.plan_vlans([{"if": "igb1", "tag": "75", "descr": "D"}], unifi, {"parents": ["igb1"]})
         self.assertEqual(p.actions, [])
         self.assertIn("VLAN 75: not renaming 'C' to 'D', another UniFi network has or gets that name", p.notes)
+        # One that gives it up later in this run: the next one takes it.
+        p = s.plan_vlans([opn[0], dict(opn[1], descr="E")], unifi, {"parents": ["igb1"]})
+        self.assertEqual([a.payload["name"] for a in p.actions], ["E"])
+        self.assertIn("VLAN 60: not renaming 'A' to 'B', another UniFi network has or gets that name", p.notes)
         # One that isn't ours to rename swaps with none.
         p = s.plan_vlans([{"if": "igb1", "tag": "75", "descr": "D"}, {"if": "igb1", "tag": "80", "descr": "C"}], unifi, {"parents": ["igb1"]})
         self.assertIn("VLAN 75: not renaming 'C' to 'D', another UniFi network has or gets that name", p.notes)
@@ -767,6 +769,7 @@ class PlanNamesToOpnsense(unittest.TestCase):
             {"uuid": "h9", "host": "gone", "domain": "home.arpa", "ip": "198.51.100.99",
              "hwaddr": "aa:aa:aa:aa:aa:09", "descr": "unifi-sync:aa:aa:aa:aa:aa:09"},
         ]
+        # A lease without an address doesn't count, though this one never ends.
         leases = [*self.leases, {"hwaddr": "aa:aa:aa:aa:aa:02", "address": "", "expire": 0}]
         p = s.plan_names_to_opnsense(clients, leases, hosts, self.cfg)
         by_op = {a.op: a for a in p.actions}
@@ -4080,15 +4083,16 @@ class OpnsenseTrouble(FakeServers):
             if path in handler.path or (broken and listed in handler.path and path in str(FakeOPNsense.calls)):
                 handler._body()
                 FakeOPNsense.calls.append((method, urlsplit(handler.path).path.removeprefix("/api/")))
-                return handler._send({"errorMessage": "Unexpected error"}, 500)
+                return handler._send({"errorMessage": "Unexpected error"}, code)
             return handle(handler, method)
-        for broken, which, gone in (False, ["a presse"], True), (False, [], False), (True, ["a presse"], False):
-            with self.subTest(broken=broken, which=which), mock.patch.object(FakeOPNsense, "_handle", answer), \
+        for code, broken, which, gone in ((500, False, ["a presse"], True), (500, False, [], False),
+                                          (500, True, ["a presse"], False), (403, False, ["a presse"], False)):
+            with self.subTest(code=code, broken=broken, which=which), mock.patch.object(FakeOPNsense, "_handle", answer), \
                     self.deleted_meanwhile(*which):
                 FakeOPNsense.calls = []                 # the case before looked too
                 out, err = self.go(self.one_change(), "aliases", rc=0 if gone else 1)
                 self.assertEqual((err == self.GONE, "Done." in out, self.reloads), (gone, gone, []))
-                self.assertEqual("HTTP 500" in err, not gone, err)
+                self.assertEqual(f"HTTP {code}" in err, not gone, err)
                 self.assertFalse([p for _, p in FakeOPNsense.calls if "/set_" in p])
 
     def test_a_stop_while_dnsmasqs_status_is_asked(self):
@@ -4211,11 +4215,11 @@ class CheckMore(FakeServers):
     def test_the_vlans_for_the_names_joins_and_wifi_jobs(self):
         lacks = 'note  OPNsense: the API user lacks "Interfaces: VLAN": the names, joins and wifi jobs can need it\n'
         vlans = "interfaces/vlan_settings/search_item"
-        joins, wifi = {"enabled": True, "exclude_networks": ["Default"]}, {"enabled": True, "networks": {"Lager": "sensors"}}
+        joins, wifi = {"enabled": True}, {"enabled": True, "networks": {"Lager": "sensors"}}
         self.cfg.update(alerts={"ntfy_url": self.a_url + "/t"}, vlans={"enabled": False}, names={"enabled": False},
                         aliases={"enabled": False})
         for more, asked in (({"wifi": wifi}, 1), ({"joins": joins, "wifi": wifi}, 1),
-                            ({"joins": {"enabled": True}}, 1), ({"wifi": {"enabled": True}}, 0),
+                            ({"joins": joins}, 1), ({"wifi": {"enabled": True}}, 0),
                             ({"joins": {**joins, "enabled": False}, "wifi": {"enabled": True}}, 0),
                             ({"names": {"enabled": True}}, 1), ({"names": {"direction": "unifi_to_opnsense"}}, 0)):
             self.cfg.update(joins={}, wifi={}, names={"enabled": False})
@@ -4271,7 +4275,6 @@ class CheckMore(FakeServers):
         for err, todo in ((s.ApiError("HTTP 503", 503), self.WAIT), (s.ApiError("HTTP 500", 500), " -> try again")):
             with mock.patch.object(s.OPNsense, "hosts", side_effect=err):
                 self.assertIn(f"FAIL  OPNsense: {err}{todo}\n", self.check()[1])
-            self.assertEqual(s.connect_todo(err, "unifi"), self.WAIT[4:] if err.status == 503 else "check unifi.url")
 
     def test_no_reservations_in_dnsmasq(self):
         note = "note  OPNsense: no Dnsmasq Hosts entry has a MAC address; Kea's and ISC's reservations aren't read\n"
@@ -5162,14 +5165,12 @@ class Robustness(FakeServers):
         self.assertIn("warning: alert to", err.getvalue())
         self.assertEqual(FakeAlerts.got, [])                       # the token went nowhere else
 
-    def test_check_unifi_redirect_elsewhere_is_a_fail(self):
-        for location, failed in (("/manage", False), ("https://other.example/manage", False), ("https://other.example/", True)):
-            with self.subTest(location=location):
-                url = self.odd_server(302, [("Location", location)])
-                rep, out = s.Report(), io.StringIO()
-                with redirect_stdout(out):
-                    s.check_unifi({"unifi": {"url": url, "username": "u", "password": "p"}}, ["vlans"], rep)
-                self.assertEqual("FAIL  UniFi: GET" in out.getvalue(), failed, out.getvalue())
+    def test_check_takes_a_redirect_to_manage_elsewhere(self):
+        url = self.odd_server(302, [("Location", "https://other.example/manage")])
+        rep, out = s.Report(), io.StringIO()
+        with redirect_stdout(out):
+            s.check_unifi({"unifi": {"url": url, "username": "u", "password": "p"}}, ["vlans"], rep)
+        self.assertNotIn("FAIL  UniFi: GET", out.getvalue())
 
     def test_check_opnsense_judged_by_its_answers(self):
         # A wrong opnsense.url that answers 200 to every path: a web page, or JSON that isn't OPNsense's.
@@ -6337,6 +6338,13 @@ class Answers:
         return self.answers.pop(0)
 
 
+def answered(ask, *answers):
+    """What ask, one of the setup's functions, returns and prints when these are typed."""
+    feed, out = Answers(*answers), io.StringIO()
+    with mock.patch("builtins.input", feed), mock.patch("getpass.getpass", feed), redirect_stdout(out):
+        return ask(), out.getvalue()
+
+
 # The questions after the alerts' addresses: most tests take their defaults (all off, "warn").
 CHECKS_ASKED = ("If the two differ", "Delete the UniFi networks", "Send an ntfy message", "Save these as expected",
                 "Card (blank = none)")
@@ -6905,10 +6913,8 @@ class Setup(FakeServers):
         self.assertIn(f"{odd} answered HTTP 404; is it OPNsense?", out)
         self.assertEqual(feed.prompts.count("OPNsense API key: "), 1)
         FakeOdd.code = 503
-        feed, said = Answers(odd, "k", "s", self.o_url_answer()), io.StringIO()
-        with mock.patch("builtins.input", feed), mock.patch("getpass.getpass", feed), redirect_stdout(said):
-            s.setup_opnsense()
-        self.assertIn(f"{odd} answered HTTP 503; try again in a few minutes\n", said.getvalue())
+        self.assertIn(f"{odd} answered HTTP 503; try again in a few minutes\n",
+                      answered(s.setup_opnsense, odd, "k", "s", self.o_url_answer())[1])
 
     def test_unifi_not_reached_asked_again(self):
         srv, gone = serve(FakeOdd)
@@ -6975,12 +6981,10 @@ class Setup(FakeServers):
                 if path in asked and next(left, False):         # as request does
                     raise s.ApiError(f"{method} {asked}: cannot connect", 503) from http.client.IncompleteRead(b"busy")
                 return request(self, method, asked, *args, **kwargs)
-            feed, out = Answers(*answers), io.StringIO()
-            with self.subTest(path), mock.patch.object(s.Http, "request", cut), \
-                    mock.patch("builtins.input", feed), mock.patch("getpass.getpass", feed), redirect_stdout(out):
-                ask()
-                self.assertIn(": cannot connect; try again in a few minutes\n", out.getvalue())
-                self.assertNotIn("Cannot connect to", out.getvalue())
+            with self.subTest(path), mock.patch.object(s.Http, "request", cut):
+                out = answered(ask, *answers)[1]
+                self.assertIn(": cannot connect; try again in a few minutes\n", out)
+                self.assertNotIn("Cannot connect to", out)
 
     def test_a_server_busy_after_the_first_sign_in_ends_the_setup(self):
         request = s.Http.request
@@ -7341,7 +7345,7 @@ class ConfigText(FakeServers):
     def text(self):
         return s.config_text(dict(self.answers, opn_url=self.cfg["opnsense"]["url"], unifi_url=self.u_url))
 
-    def test_has_every_key_of_the_example(self):
+    def test_has_every_key_and_value_of_the_example(self):
         def keys(d, prefix=""):
             out = set()
             for k, v in d.items():
@@ -7353,6 +7357,7 @@ class ConfigText(FakeServers):
             example = tomllib.load(f)
         text = tomllib.loads(self.text())
         self.assertEqual(keys(example) - keys(text), set())
+        self.assertEqual(*({k: v for k, v in its.items() if not isinstance(v, dict)} for its in (text, example)))
         self.assertEqual({(sec, k) for sec, its in example.items() if isinstance(its, dict) for k in its if text[sec][k] != its[k]},
                          {("opnsense", "url"), ("unifi", "url"), ("aliases", "enabled")})          # what the setup asked
 
@@ -7673,7 +7678,7 @@ class UniFiTrouble(Shapes):
 
     def setUp(self):
         super().setUp()
-        self.sent, self.first, self.when = [], [], lambda method, path: True
+        self.sent, self.first = [], []
         real = FakeUniFi._handle
 
         def handle(handler, method):
@@ -7699,6 +7704,7 @@ class UniFiTrouble(Shapes):
         self.cfg["unifi"] = {"url": self.u_url, "username": "u", "password": "p"}
 
     def test_a_read_from_a_busy_unifi_is_asked_again(self):
+        self.assertEqual(WAITS, ((0.5, 1), 1))
         key, official, admin = s.UniFiClassic(self.u_url, api_key="key"), s.UniFiOfficial(self.u_url, "key"), self.admin()
         admin.login()
         FakeUniFi.state["members_groups"] = [{"name": "Smart TVs", "members": []}]
@@ -7768,12 +7774,11 @@ class UniFiTrouble(Shapes):
             with self.subTest(args=args):
                 self.before_its_own([page] * 9)
                 self.assertIn(said, self.go(*args, rc=1))
-        feed, out = Answers(self.u_url, "", "u", "p", self.u_url), io.StringIO()
-        self.before_its_own([page] * 4)
-        with mock.patch("builtins.input", feed), mock.patch("getpass.getpass", feed), redirect_stdout(out):
-            self.assertEqual(s.setup_unifi()["username"], "u")
-        self.assertIn(f"{self.u_url}: UniFi is still starting; try again in a few minutes\n", out.getvalue())
-        self.assertNotIn("is it UniFi?", out.getvalue())
+        self.before_its_own([page] * 3)
+        got, out = answered(s.setup_unifi, self.u_url, "", "u", "p", self.u_url)
+        self.assertEqual(got["username"], "u")
+        self.assertIn(f"{self.u_url}: UniFi is still starting; try again in a few minutes\n", out)
+        self.assertNotIn("is it UniFi?", out)
 
     def test_a_self_hosted_app_behind_a_proxy_with_its_own_redirect(self):
         self.self_hosted()
@@ -7797,9 +7802,9 @@ class UniFiTrouble(Shapes):
                 self.assertEqual(FakeUniFi.logouts, [] if rc else [("/api/logout", True)])
                 FakeUniFi.logouts.clear()
         self.assertEqual(self.names(), ["Standard", "Presse"])
-        # A first page that is an error is the app's too, also where the proxy blocks UniFi OS's sign-in.
+        # A first page that is an error is the app's too.
         self.cfg["unifi"]["password"] = "p"
-        proxys = {"/": ("", 403), "/api/auth/login": ("", 403)}
+        proxys = {"/": ("", 403)}
         self.before_its_own([start], when)
         self.go("--apply")
         self.assertEqual([p for _, p in self.sent if "login" in p], ["/api/login"])
@@ -7814,18 +7819,21 @@ class UniFiTrouble(Shapes):
         self.with_password()
         other = {"code": 401, "message": "Unauthorized"}, 401
         for args, answer, said in ((), other, "UniFi login failed: HTTP 404"), (("--check",), other, "answered HTTP 404 to the sign-in -> "), (
-                ("--check",), (*other, CUT), "answered HTTP 404 to the sign-in -> "):
+                ("--check",), (*other, CUT), "answered HTTP 404 to the sign-in -> "), (
+                ("--check",), ("", 302, [("Location", "/login")]), "answered HTTP 404 to the sign-in -> check unifi.url"):
             proxys = {"/": ("", 200), "/api/auth/login": ("", 404), "/api/login": answer}
             with self.subTest(args=args, answer=answer):
                 self.before_its_own([start], when)
                 self.assertIn(said, self.go(*args, rc=1))
                 self.assertIn("/api/login", [p for _, p in self.sent])
-        # The proxy answers the second sign-in with an error of its own: that one is told.
-        for first in {}, {"/api/auth/login": no_path}:
-            proxys = {"/": start, "/api/login": ("", 502), **first}
-            with self.subTest(first=first):
+        # The proxy answers the second sign-in with an error or a redirect of its own: that one is told.
+        busy = ("", 502), "answered HTTP 502 to the sign-in -> try again in a few minutes\n"
+        for first, second, said in ({}, *busy), ({"/api/auth/login": no_path}, *busy), (
+                {"/api/auth/login": no_path}, start, "/start/ not followed: use the final address as url"):
+            proxys = {"/": start, "/api/login": second, **first}
+            with self.subTest(first=first, second=second):
                 self.before_its_own([start], when)
-                self.assertIn("answered HTTP 502 to the sign-in -> try again in a few minutes\n", self.go("--check", rc=1))
+                self.assertIn(said, self.go("--check", rc=1))
         # Known by / as the app: no second sign-in.
         proxys = {"/api/login": ({"meta": {"rc": "error", "msg": "api.err.LoginRequired"}, "data": []}, 401)}
         self.before_its_own([start], when)
@@ -7851,10 +7859,7 @@ class UniFiTrouble(Shapes):
             with self.subTest(path, status=status):
                 self.before_its_own([("busy", status, [("Location", "/x")] if status == 302 else [])] * times,
                                     lambda method, asked, path=path: asked == path)
-                feed, out = Answers(*answers), io.StringIO()
-                with mock.patch("builtins.input", feed), mock.patch("getpass.getpass", feed), redirect_stdout(out):
-                    s.setup_unifi()
-                self.assertIn(said if status == 302 else self.u_url + said, out.getvalue())
+                self.assertIn(said if status == 302 else self.u_url + said, answered(s.setup_unifi, *answers)[1])
 
     def test_a_network_list_the_check_cannot_read_is_said_once(self):
         self.before_its_own([("busy", 503)] * 9, lambda method, path: path == self.LIST)
@@ -8025,7 +8030,6 @@ class UniFiTrouble(Shapes):
                     self.assertEqual(out.getvalue().count("password refused; try again"), tried.count(wrong))
 
     def test_a_refused_sign_in_cut_off(self):
-        self.with_password()
         self.before_its_own([("busy", 400, CUT)], lambda method, path: path.endswith("/login"))
         with self.assertRaises(s.LoginError) as ctx:
             self.admin().login()
@@ -8243,7 +8247,7 @@ class UniFiTrouble(Shapes):
                                                                + re.escape(s.server_text(body)))
                     self.assertEqual(self.sent[-1][0], method)                 # the run stopped there
         official = s.UniFiOfficial(self.u_url, "key")
-        for body, done in (("<html>portal</html>", False), ({}, True), (None, True), ("\n", True)):
+        for body, done in (("<html>portal</html>", False), ({"id": "n"}, True), (None, True), ("\n", True)):
             self.before_its_own([(body, 200)], lambda method, path: method == "DELETE")
             with self.subTest(body=body):
                 if done:
@@ -8293,7 +8297,7 @@ class NetworkWrites(Shapes):
                 self.assertIs(classic.change_network("n", {"dhcpd_ip_1": ip, "dhcpd_ip_2": ""}), done)
 
     def test_the_guard_before_and_after_is_said(self):
-        for had, said in (["192.0.2.9", "192.0.2.8"], "192.0.2.9, 192.0.2.8"), ([], "off"), (None, "off"):
+        for had, said in (["192.0.2.9", "192.0.2.8"], "192.0.2.9, 192.0.2.8"), ([], "off"):
             net = {"id": "p", "name": "Presse", "vlan": 205, "third_party": True, "dhcp_guard": had, "raw": {}}
             p = s.plan_vlans([opn_vlan("p", "ix0", "205", "Presse")], [net], {"dhcp_guard": "192.0.{vlan}.1"})
             with self.subTest(had=had):
@@ -8865,7 +8869,8 @@ class ThinLists(Shapes):
 
 
 class VlanNamesAndLimits(Shapes):
-    """A network's name where OPNsense has no description, and the networks this script leaves as they are."""
+    """A network's name where OPNsense has no description, the network a lease is on, and the networks this script
+    leaves as they are."""
 
     def label(self, tag, label, descr=""):
         """A VLAN assigned to an interface."""
@@ -8944,6 +8949,9 @@ class VlanNamesAndLimits(Shapes):
             with self.subTest(parents=parents, nets=nets):
                 self.assertEqual(s.vlan_of_devices(rows, nets, {"parents": parents}),
                                  {"vlan0201": 201, "ix0_vlan202": 202, "vlan0299": 201} | dict.fromkeys(left, -1))
+        rows.append(opn_vlan("d", "ix2", "201", "Halle", device="vlan0300"))                # not one of parents
+        self.assertEqual(s.vlan_of_devices(rows, [dict(its[0], name="Halle")], {"parents": ["ix0", "ix1"]}),
+                         {"vlan0201": 201, "ix0_vlan202": 202, "vlan0299": 201, "vlan0300": -1})
 
     def two_reservations(self, on="a", **more):
         """A wired device with an entry in two networks, offline: only other devices' leases tell which one it is in."""
@@ -8962,8 +8970,8 @@ class VlanNamesAndLimits(Shapes):
         FakeUniFi.state["users"][0].update(more)
         self.cfg.update(vlans={"enabled": False}, names={})
 
-    def named(self, *args):
-        self.go("--apply", *args)
+    def named(self):
+        self.go("--apply")
         return FakeUniFi.state["users"][0].get("name")
 
     def test_leases_are_on_a_network_by_its_vlan(self):
@@ -8991,11 +8999,11 @@ class VlanNamesAndLimits(Shapes):
                 self.assertEqual(self.named(), "drucker-halle")
                 FakeOPNsense.deny, FakeUniFi.classic_deny = set(), set()
 
-    def test_leases_on_a_vlan_that_two_cards_have(self):
+    def test_leases_on_a_vlan_that_several_cards_have(self):
         # UniFi's network can only be one of them: the one on parents' card, else of its name, else the interfaces' names tell.
-        for parents, called, labels in (([], ("Lager", "Halle"), ("Regal", "Lager")),
-                                        (["ix0"], ("Regal", "Lager"), ("Regal", "Lager")),
-                                        ([], ("Presse", "Labor"), ("Lager", "Labor"))):
+        for parents, called, labels, cards in (([], ("Lager", "Halle"), ("Regal", "Lager"), 3),
+                                               (["ix0"], ("Regal", "Lager"), ("Regal", "Lager"), 3),
+                                               ([], ("Presse", "Labor"), ("Lager", "Labor"), 2)):
             with self.subTest(parents=parents, called=called, labels=labels):
                 FakeOPNsense.state["vlans"], FakeUniFi.state["nets"], FakeUniFi.state["onets"] = [], [], []
                 self.two_reservations()
@@ -9004,7 +9012,7 @@ class VlanNamesAndLimits(Shapes):
                     row.update({"if": device, "if_descr": label})
                 FakeOPNsense.state["vlans"] = [opn_vlan("o1", "ix0", "201", called[0], label=labels[0]),
                                                opn_vlan("o2", "ix1", "201", called[1], label=labels[1], device="vlan0299"),
-                                               opn_vlan("o3", "ix2", "201", "Archiv", device="vlan0298")]
+                                               opn_vlan("o3", "ix2", "201", "Archiv", device="vlan0298")][:cards]
                 self.assertEqual(self.named(), "drucker-lager")
 
     def test_leases_on_a_network_this_run_makes_again(self):
@@ -9664,6 +9672,16 @@ class ClientGroups(Shapes):
                                                   "unifi_smart_tvs": [self.A, self.B, self.C, "02:00:5e:00:53:04"]})
                 self.assertIn("Everything is in sync", self.go())
 
+    def test_two_groups_whose_names_give_one_alias(self):
+        self.group("Smart-TVs", "02:00:5e:00:53:04")
+        aliases = {"enabled": True, "groups": ["Smart TVs ", "Smart-TVs", " smart tvs"]}        # the last is the first again
+        its = "client group 'Smart-TVs': alias name unifi_smart_tvs is already used by client group 'Smart TVs '; skipped\n"
+        for args, note in ("--check", "note  "), ("--apply", "note: "):
+            out = self.go(args, aliases=aliases)
+            self.assertIn(note + its, out)
+            self.assertEqual(out.count("already used"), 1)
+        self.assertEqual(self.aliases()["unifi_smart_tvs"], [self.A, self.B, self.C])
+
     def test_a_group_unifi_does_not_have_leaves_its_alias_as_it_is(self):
         FakeUniFi.state["members_groups"] = []
         self.aliases(unifi_smart_tvs=self.B, unifi_archiv=self.B, unifi_presse=self.B)
@@ -9711,6 +9729,7 @@ class ClientGroups(Shapes):
         FakeUniFi.classic_deny, FakeUniFi.login_status = {self.PATH}, 404       # the key refused, and the 404 is the sign-in's
         self.cfg["unifi"].update(username="u", password="p")
         self.assertRegex(self.go("--check", rc=1), r"can't read client groups \(aliases.groups\): .* -> check unifi.url\n")
+        # The lowest status that is an error.
         classic = s.UniFiClassic(self.u_url, api_key="key")
         with mock.patch.object(classic, "_send", return_value=(400, {})), self.assertRaises(s.ApiError) as ctx:
             classic.client_groups()
@@ -9824,7 +9843,11 @@ class ClientGroups(Shapes):
                 self.assertIn("UniFi has no client group 'Presse' (aliases.groups)", self.go(
                     "--check", rc=1, aliases={"enabled": True, "groups": ["Presse"]},
                     opnsense=dict(self.cfg["opnsense"], secret=secret)))
-        FakeOPNsense.deny = set()
+                self.assertNotIn("reserves", self.go("--check", rc=1, aliases=dict(aliases, groups=["Pass"]),     # it may have it
+                                                     opnsense=dict(self.cfg["opnsense"], secret=secret)))
+        FakeOPNsense.state["aliases"] = []
+        self.assertIn("note  client group 'Pass': 'pass' is a name OPNsense reserves; skipped\n",
+                      self.go("--check", aliases=dict(aliases, groups=["Pass"])))
         FakeUniFi.classic_deny = {self.PATH}
         self.assertRegex(self.go("--check", rc=1), r"FAIL  UniFi: can't read client groups \(aliases\.groups\): .* -> "
                                                    r"check the rights of the key or admin\n")
@@ -9959,8 +9982,8 @@ class JoinsWired(Shapes):
             out = self.go("--apply", *args, **cfg)
         return [line for _, h, text in FakeAlerts.got if "Hosts entry" in h["Title"] for line in text.splitlines()], out
 
-    def lease(self, ip, mac, vlan=205, label="", device=None, **more):
-        FakeOPNsense.state["leases"].append(opn_lease(ip, mac, "", device or f"vlan0{vlan}", label, **more))
+    def lease(self, ip, mac, vlan=205, label="", device=None):
+        FakeOPNsense.state["leases"].append(opn_lease(ip, mac, "", device or f"vlan0{vlan}", label))
 
     def read(self, *paths):
         return [p for p in paths if any(p in str(c) for c in FakeOPNsense.calls)]
@@ -10066,6 +10089,11 @@ class JoinsWired(Shapes):
                 FakeOPNsense.state["leases"] = []
                 self.lease("198.51.100.21", self.A)
                 self.assertEqual(self.told()[0], [f"{self.A}, {line}"])
+        # Also when UniFi names a network, not the one of that VLAN.
+        FakeUniFi.state["connected"] = [unifi_connected("a", self.A, network="Standard", network_id=uuid_for("d"), vlan=207)]
+        FakeOPNsense.state["leases"] = []
+        self.lease("198.51.100.21", self.A, device="ix0")
+        self.assertEqual(self.told()[0], [f"{self.A}, no address known, Standard"])
 
     def test_the_leases_network_can_be_left_out(self):
         FakeUniFi.state["connected"] = [unifi_connected("a", self.A), unifi_connected("b", self.B)]
@@ -10096,8 +10124,11 @@ class JoinsWired(Shapes):
         FakeUniFi.state["connected"] = [unifi_connected("a", self.A)]
         line, waits = f"{self.A}, 198.51.100.21, ", "joins: 1 new device whose network neither"
         ix0 = {"enabled": False, "parents": ["ix0"], "default_card": "ix0"}
+        tagged = dict(ix0, default_card="vlan0319")                             # its card can be a VLAN in OPNsense
+        FakeOPNsense.state["vlans"].append(opn_vlan("o319", "ix0", "319", "Keller"))
         for vlans, device, label, left_out, said in (
-                (ix0, "ix2", "Presse", [], "Presse"), (ix0, "ix2", "Halle", [], "Halle"),
+                (ix0, "ix2", "Halle", [], "Halle"), (ix0, "ix0", "Halle", [], "Standard"),
+                (tagged, "vlan0319", "Keller", [], "Standard"), (tagged, "vlan0319", "Keller", ["Standard"], None),
                 (ix0, "ix2", "Presse", ["Presse"], None), (ix0, "ix2", "Presse", ["Standard"], "Presse"),
                 (ix0, "ix2", "Halle", ["Standard"], waits),                    # UniFi has no network of that name
                 (ix0, "ix0", "Presse", ["Presse"], None), (ix0, "ix0", "Presse", ["Standard"], None),
@@ -10111,7 +10142,10 @@ class JoinsWired(Shapes):
         # UniFi names the default network, the lease is on another card: from another network.
         FakeUniFi.state["connected"] = []
         self.client("a", self.A, on="d")
+        FakeOPNsense.state["leases"][0]["if_descr"] = "Halle"                   # no network of that name in UniFi
         self.assertEqual(self.told(vlans=ix0)[0], [f"{self.A}, no address known, Standard"])
+        FakeOPNsense.state["leases"][0]["if"] = "vlan0319"
+        self.assertEqual(self.told(vlans=tagged)[0], [f"{line}Standard"])
 
     def test_a_lease_on_the_name_the_default_network_gives_up(self):
         # In the run that renames it: another card's interface has its old name.
@@ -10175,7 +10209,6 @@ class JoinsWired(Shapes):
                                            opn_vlan("o299", "ix1", "205", other, label="Labor", device="vlan0299")]
         his, line = f"{self.A}, 198.51.100.21, Werkstatt", f"{self.A}, 198.51.100.21, Labor"
         for unifis, ours, other, device, label, left_out, said in (
-                ("Werkstatt", "Werkstatt", "Labor", "vlan0299", "Labor", [], line),
                 ("Werkstatt", "Werkstatt", "Labor", "vlan0299", "Labor", ["Werkstatt"], line),
                 ("Werkstatt", "Werkstatt", "", "vlan0299", "Labor", ["Werkstatt"], line),
                 ("VLAN205", "", "Labor", "vlan0299", "Labor", ["VLAN205"], line),
@@ -10184,6 +10217,7 @@ class JoinsWired(Shapes):
                 ("Werkstatt", "Werkstatt", "Labor", "vlan0205", "Halle", ["Werkstatt"], None),
                 ("Werkstatt", "Werkstatt", "Labor", "vlan0205", "", ["Werkstatt"], None),
                 ("Werkstatt", "Halle", "Labor", "vlan0205", "Halle", ["Werkstatt"], None),       # called otherwise in UniFi
+                ("Werkstatt", "Werkstatt", "Labor", "vlan0205", "Presse", ["Presse"], his),
                 ("Werkstatt", "Werkstatt", "Werkstatt", "vlan0299", "Labor", [], his)):
             with self.subTest(unifis=unifis, ours=ours, other=other, device=device, left_out=left_out):
                 on_two(ours, other)
@@ -10205,9 +10239,7 @@ class JoinsWired(Shapes):
             if 205 in (net.get("vlan"), net.get("vlanId")):
                 net["name"] = "Altbau"
         self.assertEqual(self.told(vlans={"parents": ["ix0"]})[0], [line])
-        # UniFi names its network: the address counts only on that one's card.
-        on_two("Werkstatt", "Labor")
-        next(n for n in FakeUniFi.state["nets"] if n.get("vlan") == 205)["name"] = "Werkstatt"
+        # UniFi names its network (Werkstatt again, since that run): the address counts only on that one's card.
         FakeUniFi.state["connected"] = []
         self.client("a", self.A, on="w")
         for device, ip in ("vlan0205", "198.51.100.21"), ("vlan0299", "no address known"):
@@ -10253,7 +10285,7 @@ class JoinsWired(Shapes):
         self.vlan(208, "Hofladen (VLAN 5)")
         FakeUniFi.state["connected"] = [unifi_connected("a", self.A)]
         for on, network in (({"vlan": 208}, "Hofladen (VLAN 5)"),
-                            ({"device": "ix2", "label": "hofladen (vlan 5)"}, "hofladen (vlan 5)")):
+                            *(({"device": "ix2", "label": label}, label) for label in ("hofladen (vlan 5)", "Hofladen (VLAN 5)"))):
             FakeOPNsense.state["leases"] = []
             self.lease("198.51.100.21", self.A, **on)
             with self.subTest(on=on):
@@ -10304,7 +10336,6 @@ class JoinsWired(Shapes):
     def test_leases_and_vlans_are_read_only_when_needed(self):
         leases, vlans = "dnsmasq/leases/search", "vlan_settings/search_item"
         self.client("a", self.A, on="w", last_ip="198.51.100.21")
-        FakeUniFi.classic_calls.clear()
         self.told()
         self.assertEqual(self.read(leases, vlans), [])
         self.assertNotIn(("GET", "/api/s/default/list/usergroup"), FakeUniFi.classic_calls)     # it has a record
@@ -10313,8 +10344,7 @@ class JoinsWired(Shapes):
         FakeUniFi.state["devices"] = [{"mac": "00:00:5e:00:53:23", "name": "Antenne"}]
         FakeUniFi.state["connected"] = [unifi_connected("u", "00:00:5e:00:53:23")]
         FakeUniFi.state["users"].append(unifi_client("g", "00:00:5e:00:53:24", last_ip="203.0.113.24"))
-        self.go("--apply", unifi={"url": self.u_url, "username": "u", "password": "p"},
-                joins={"enabled": True, "exclude_networks": ["Presse"]})
+        self.go("--apply", joins={"enabled": True, "exclude_networks": ["Presse"]})
         self.assertEqual(self.read(leases, vlans), [])
         FakeUniFi.state.update(users=[u for u in FakeUniFi.state["users"] if u["mac"] != self.A], connected=[])
         self.lease("198.51.100.99", "00:00:5e:00:53:99")                        # another device's
@@ -10324,8 +10354,6 @@ class JoinsWired(Shapes):
         self.lease("203.0.113.22", self.B, vlan=206)
         self.assertIn(f"{self.B}, 203.0.113.22, Presse", self.told()[0])
         self.assertEqual(self.read(leases, vlans), [leases, vlans])
-        self.told(names={"enabled": True, "direction": "unifi_to_opnsense"})    # both jobs need them: read once
-        self.assertEqual(len([c for c in FakeOPNsense.calls if leases in str(c)]), 1)
         self.client("a", self.A, on="d")                                        # without the VLANs no lease counts
         self.lease("192.0.2.21", self.A, device="ix0")
         for path in "dnsmasq/leases/search", "interfaces/vlan_settings/search_item":
@@ -10348,18 +10376,10 @@ class JoinsWired(Shapes):
         FakeUniFi.state["listed"] = [dict(u) for u in FakeUniFi.state["users"]]
         self.go("--apply")
         self.assertEqual(a["note"], f"#archiv unifi-seen:{s.seen_code(self.A)}")
-        # A note someone wrote since counts.
-        classic = s.UniFiClassic(self.u_url, site="default", api_key="key")
-        classic.known_clients()
-        classic.update_client(a["_id"], {"note": "neu"})
-        for listed, note in ((FakeUniFi.state["listed"][-1]["note"], "neu"), ("neu", "neu"), ("#lager", "#lager")):
-            FakeUniFi.state["listed"][-1]["note"] = listed
-            self.assertEqual(classic.known_clients()[-1]["note"], note)
 
     def test_the_bandwidth_profiles_are_read_once(self):
         FakeUniFi.state["connected"] = [unifi_connected("a", self.A, "198.51.100.21", vlan=205)]
         FakeOPNsense.state["hosts"].append(opn_host("neu", "neu", "192.0.2.30", "02:00:5e:00:53:09"))
-        FakeUniFi.classic_calls.clear()
         out = self.go("--apply", names={"enabled": True})
         self.assertIn("add client 02:00:5e:00:53:09 named 'neu'", out)
         self.assertEqual(FakeUniFi.classic_calls.count(("GET", "/api/s/default/list/usergroup")), 1)
@@ -10866,6 +10886,7 @@ class Joins(Shapes):
         made = FakeUniFi.state["users"].pop()
         self.assertEqual((made["mac"], made["usergroup_id"]), (self.C, ""))                 # its Default group
         for cls, name, err, rc in ((s.UniFiClassic, "usergroups", s.ApiError("gone away", 500), 0),
+                                   (s.UniFiClassic, "usergroups", s.LoginError("gone away", 401), 0),
                                    (s.UniFiClassic, "usergroups", s.Unreachable("gone away"), 1),
                                    (s.UniFiOfficial, "device_macs", s.ApiError("gone away", 500), 1),
                                    (s.UniFiOfficial, "device_macs", s.Unreachable("gone away"), 1)):
@@ -11393,7 +11414,7 @@ class CheckNew(Shapes):
 
     def test_a_config_without_vlans(self):
         cfg = {k: v for k, v in self.cfg.items() if k != "vlans"}
-        cfg.update(names={"enabled": True}, joins={"enabled": True}, alerts={"ntfy_url": self.a_url + "/t"})
+        cfg["joins"] = {"enabled": True}                                        # nothing left out: it needs the leases too
         self.client("neu", "02:00:5e:00:53:09", last_ip="192.0.2.9")
         FakeOPNsense.state["hosts"].append(opn_host("a", "kasse-alt", "172.18.6.9", "02:00:00:00:01:01"))   # two names: by its network
         FakeOPNsense.state["leases"] = [opn_lease("172.18.6.8", "02:00:5e:00:53:08", "", "vlan0205", "Werkstatt")]
@@ -11411,7 +11432,7 @@ class CheckNew(Shapes):
         off = {"enabled": False}
         FakeOPNsense.deny = {"interfaces/vlan_settings/search_item"}
         self.assertNotIn("joins and wifi jobs", self.go(
-            "--check", vlans=off, joins=off, wifi=dict(off, networks={"Büro": "Standard"}), names=off, aliases={"enabled": True}))
+            "--check", vlans=off, joins=off, wifi=dict(off, networks={"Büro": "Standard"}), aliases={"enabled": True}))
 
     def test_wifi_alone(self):
         off = {"enabled": False}

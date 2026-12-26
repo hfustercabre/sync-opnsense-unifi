@@ -376,7 +376,7 @@ class ApiError(RuntimeError):
     def __init__(self, msg: str, status: int | None = None):
         # It goes to the log and the alerts; the server's text in it is server_text (short secrets hidden).
         super().__init__(printable(hide_sent(str(msg), short=False)))
-        self.status = status      # HTTP status of the answer, or the one it amounts to; None = neither
+        self.status = status      # HTTP status, or the one it amounts to; None: no answer, or one whose status says nothing
 
 
 class Unreachable(ApiError):
@@ -961,7 +961,12 @@ class UniFiClassic:
             # The self-hosted app itself, which has no such path (or the proxy before it blocks that one with a page
             # of its own): the proxy redirects / to another page.
             # UniFi OS can answer 404 too, while it starts; what it says to the other path has no meta.
-            other = ask("/api/login")
+            try:
+                other = ask("/api/login")
+            except Redirected:                              # not the app: the first answer counts
+                if meta:
+                    raise
+                other = status, headers, data, meta
             if meta or other[3]:
                 self.unifi_os, self.prefix = False, ""
                 status, headers, data, meta = other
@@ -1149,7 +1154,7 @@ class UniFiClassic:
 
     # Clients (Client Devices)
     def known_clients(self) -> list[dict[str, Any]]:
-        # Every client the server has ever seen, with the name/note you set.
+        # The clients the server has ever seen, with the name/note you set; a long list may be cut (cut_short).
         rows = checked_rows(self._call("GET", "rest/user"), "UniFi GET rest/user",
                             ("mac", "name", "note", "fixed_ip", "hostname", "last_ip", "last_connection_network_name",
                              "last_connection_network_id"))
@@ -1171,8 +1176,9 @@ class UniFiClassic:
         return {**c, "note": had[-1]}
 
     def client_groups(self) -> list[dict[str, Any]]:
-        """UniFi's groups of clients: each with its name and members (MAC addresses). In the web page's newer (v2)
-        API: a plain list, without the classic answer around it. Not list/usergroup, which holds the speed limits."""
+        """UniFi's groups of clients: each with its name, type (CLIENTS or USERS: group_members) and members (MAC
+        addresses). In the web page's newer (v2) API: a plain list, without the classic answer around it. Not
+        list/usergroup, which holds the speed limits."""
         path = f"v2/api/site/{path_part(self.site)}/network-members-groups"
         status, data = self._send("GET", path)
         if status >= 400:
@@ -1877,7 +1883,7 @@ def vlan_of_devices(opn_vlans: list[dict], nets: list[dict], vlans: dict) -> dic
         ours = {d for d in same if rows[d].get("if") in setting(vlans, "vlans", "parents")}
         if len(ours) != 1:
             names = {name for n in nets if n["vlan"] == tag for name in plain_names(n, {})}
-            ours = {d for d in same if (vlan_name(rows[d]) or f"VLAN{tag}").casefold() in names}
+            ours = {d for d in ours or same if (vlan_name(rows[d]) or f"VLAN{tag}").casefold() in names} or ours
         if ours:
             tags.update(dict.fromkeys(same - ours, -1))
     return tags
@@ -1955,7 +1961,7 @@ def plan_vlans(opn_vlans: list[dict], unifi_nets: list[dict], cfg: dict,
         if existing is None:
             if taken.get(name.lower()):
                 if taken.get(f"{name} (VLAN {tag})".lower()):
-                    plan.notes.append(f"VLAN {tag}: UniFi already has networks named '{name}' and "
+                    plan.notes.append(f"VLAN {tag}: other UniFi networks have or get the names '{name}' and "
                                       f"'{name} (VLAN {tag})'; skipped")
                     continue
                 name = f"{name} (VLAN {tag})"
@@ -1966,24 +1972,23 @@ def plan_vlans(opn_vlans: list[dict], unifi_nets: list[dict], cfg: dict,
                                        {"name": name, "vlan": tag, "dhcp_guard": guard}))
             continue
         if not existing.get("third_party"):
-            plan.notes.append(f"VLAN {tag}: UniFi network '{existing.get('name')}' uses this VLAN but is not a "
+            plan.notes.append(f"VLAN {tag}: UniFi network '{existing['name']}' uses this VLAN but is not a "
                               "Third-party Gateway network; left alone")
             continue
-        new_name = existing.get("name", "")
+        new_name = existing["name"]
         elsewhere = origin_of(existing) == "ORCHESTRATED"       # a change here wouldn't last
         changes = []
-        if rename and existing.get("name") != name:
+        if rename and existing["name"] != name:
             holders = taken.get(name.lower(), set()) - {existing["id"]}
             other = next((t for t, n in by_tag.items() if n["id"] in holders and n.get("third_party")), 0)
-            if (other in wanted_name
-                    and wanted_name[other].lower() == existing.get("name", "").lower()):
+            if other in wanted_name and wanted_name[other].lower() == existing["name"].lower():
                 pair = (min(tag, other), max(tag, other))
                 if pair not in swaps:
                     swaps.add(pair)
                     fabric = " Fabric" * (elsewhere or origin_of(by_tag[other]) == "ORCHESTRATED")
                     plan.notes.append(f"VLAN {pair[0]} and {pair[1]} swap names: rename one in UniFi{fabric} by hand")
             elif holders:
-                plan.notes.append(f"VLAN {tag}: not renaming '{existing.get('name')}' to '{name}', "
+                plan.notes.append(f"VLAN {tag}: not renaming '{existing['name']}' to '{name}', "
                                   "another UniFi network has or gets that name")
             elif elsewhere:                                     # it keeps its name: that stays taken, and so is the new one
                 taken.setdefault(name.lower(), set()).add(existing["id"])
@@ -1993,17 +1998,17 @@ def plan_vlans(opn_vlans: list[dict], unifi_nets: list[dict], cfg: dict,
                 taken[existing["name"].lower()].discard(existing["id"])     # the rename goes first: a later create may take it
                 taken.setdefault(name.lower(), set()).add(existing["id"])
                 new_name = name
-                changes.append(f"rename '{existing.get('name')}' -> '{name}'")
+                changes.append(f"rename '{existing['name']}' -> '{name}'")
         if guard is not None and existing.get("dhcp_guard") != guard:
             changes.append(f"set DHCP Guarding to {', '.join(guard)}" if elsewhere else
-                           f"DHCP Guarding {', '.join(existing.get('dhcp_guard') or []) or 'off'} -> {', '.join(guard)}")
+                           f"DHCP Guarding {', '.join(existing['dhcp_guard']) or 'off'} -> {', '.join(guard)}")
         if changes and elsewhere:
-            plan.notes.append(f"VLAN {tag}: UniFi network '{existing.get('name')}' is managed elsewhere (UniFi Fabric): "
+            plan.notes.append(f"VLAN {tag}: UniFi network '{existing['name']}' is managed elsewhere (UniFi Fabric): "
                               f"{' and '.join(changes)} there")
         elif changes:
             plan.actions.append(Action("vlans", "update", f"UniFi: network VLAN {tag}: {'; '.join(changes)}",
                                        {"name": new_name, "vlan": tag, "dhcp_guard": guard, "net": existing},
-                                       ref=existing.get("id")))
+                                       ref=existing["id"]))
 
     delete = setting(cfg, "vlans", "delete_unused")
     if delete and not supports_guard:
@@ -2202,12 +2207,12 @@ def default_usergroup(groups: list[dict] | None) -> str | None:
 
 
 def usergroups_if_told(classic: UniFiClassic) -> list[dict] | None:
-    """The bandwidth profiles default_usergroup looks in; None: they can't be read."""
+    """The bandwidth profiles default_usergroup looks in; None: they can't be read (no answer at all is raised)."""
     try:
         return classic.usergroups()
-    except ApiError as err:
-        if no_sign_in(err):
-            raise
+    except Unreachable:
+        raise
+    except ApiError:
         return None
 
 
@@ -2409,7 +2414,8 @@ def plan_names_to_unifi(hosts: list[dict], clients: list[dict], groups: list[dic
     connected clients UniFi has no record of (seen_now); only their address and network are used. leases
     reads OPNsense's: called once, for the devices with several names and no address, old or new, in UniFi.
     nets (the classic API's networks), opn_vlans: for the leases' networks, each called once, when needed too.
-    vlans: that section. earlier: the plan so far, for the networks it makes and the names it gives."""
+    groups: usergroups_if_told's. vlans: that section. earlier: the plan so far, for the networks it makes and the
+    names it gives."""
     plan, made, new_names = Plan(), created(earlier or Plan()), renamed(earlier or Plan())
     name_from = setting(cfg, "names", "name_from")
     if name_from not in CONFIG_KEYS["names", "name_from"].allowed:
@@ -2689,11 +2695,11 @@ def plan_joins(hosts: list[dict], clients: list[dict], not_stored: list[dict], n
         if lease := leased.get(mac):
             device, label = lease.get("if") or "", (lease.get("if_descr") or "").strip()
             its_ip, vlan = lease["address"], tags.get(device)
-            # That interface's network in UniFi: its VLAN's (maybe one this run makes), or on no VLAN the default one;
-            # on another card than that one's, UniFi can have it as a VLAN of the interface's name.
+            # That interface's network in UniFi: its VLAN's (maybe one this run makes), or on no VLAN or on that one's
+            # card the default one; on another card, UniFi can have it as a VLAN of the interface's name.
             leased_net = None
             if vlan:                                    # -1, one that UniFi's network isn't: none
-                leased_net = by_vlan.get(vlan)
+                leased_net = by_vlan.get(vlan) or (default_network(nets) if device == card else None)
             elif device and not VLAN_DEVICE_RE.fullmatch(device):
                 if device != card:
                     leased_net = next((n for n in sorted(nets, key=lambda n: n is not net)      # two can have that name: its own
@@ -2703,14 +2709,17 @@ def plan_joins(hosts: list[dict], clients: list[dict], not_stored: list[dict], n
             here = c.get("ip_now", ip)                  # not connected: the record's, maybe an old one
             if network:
                 # Another network's: a lease from before it moved. Only its name fits a network made again.
-                if leased_net and (net is leased_net if net else names_of(leased_net, {}) == {network.casefold()}):
+                if leased_net and c.get("vlan_now") in (None, leased_net["vlan"]) and (
+                        net is leased_net if net else names_of(leased_net, {}) == {network.casefold()}):
                     ip, network = its_ip, name_to_be(leased_net, new_names)     # two can have that name: the lease's
                     if left_out(leased_net, network):
                         continue
             elif c.get("vlan_now") in (None, vlan) and here in ("", its_ip) and (leased_net or vlan or not exclude):
-                ip, network = its_ip, name_to_be(leased_net, new_names) if leased_net and (vlan or not label) else label
+                ip, network = its_ip, name_to_be(leased_net, new_names) if leased_net and (
+                    vlan or device == card or not label) else label
                 if left_out(leased_net, network) or (       # by the interface's name too
-                        leased_net and network.casefold() not in names_of(leased_net, new_names) and left_out(None, network)):
+                        leased_net and not vlan and label.casefold() not in names_of(leased_net, new_names)
+                        and left_out(None, label)):
                     continue
         if exclude and not network:
             waiting += 1
@@ -2953,8 +2962,8 @@ def group_tag(name: str) -> str:
 
 
 def group_members(name: str, groups: Collection[dict]) -> set[str] | None:
-    """The MAC addresses in UniFi's client groups of this name (two can share one). None: it has none; one of
-    users (type USERS) is another thing."""
+    """The MAC addresses in UniFi's client groups of this name (two can share one). None: UniFi has no such group;
+    one of users (type USERS) doesn't count."""
     its = [g for g in groups if g["name"].strip().casefold() == name.strip().casefold() and g.get("type") in (None, "", "CLIENTS")]
     return {norm_mac(m) for g in its for m in g["members"]} - {""} if its else None
 
@@ -2981,6 +2990,7 @@ def plan_aliases(clients: list[dict], aliases: list[dict], cfg: dict, groups: Co
     called = {t: f"#{t}" for t in members}          # what fills an alias, as a note calls it
     stay: set[str] = set()                          # the aliases of groups UniFi doesn't have
     empty: dict[str, str] = {}                      # alias -> its group, which has no members
+    fills: dict[str, str] = {}                      # tag -> the first group whose name gives it
     for group in dict.fromkeys(setting(cfg, "aliases", "groups")):
         tag, macs_of = group_tag(group), group_members(group, groups)
         if macs_of is None:                         # renamed or deleted in UniFi, or mistyped
@@ -2990,6 +3000,9 @@ def plan_aliases(clients: list[dict], aliases: list[dict], cfg: dict, groups: Co
             stay |= its
         elif not tag:
             plan.notes.append(f"client group '{group}': its name has no usable characters for an alias; skipped")
+        elif (first := fills.setdefault(tag, group)).strip().casefold() != group.strip().casefold():
+            plan.notes.append(f"client group '{group}': alias name {alias_of(cfg, tag)} is already used by "
+                              f"client group '{first}'; skipped")
         elif macs_of:
             members.setdefault(tag, set()).update(macs_of)
             called[tag] = f"client group '{group}'"
@@ -3598,7 +3611,7 @@ class Report:
 
     def __init__(self) -> None:
         self.failed = False
-        self.aliases: list[dict] = []           # OPNsense's, once read
+        self.aliases: list[dict] | None = None      # OPNsense's; None: not read
 
     def ok(self, text: str) -> None:
         say(f"ok    {printable(text)}")          # the lines can hold names and versions from the servers
@@ -3885,8 +3898,9 @@ def check_unifi_reads(cfg: dict, jobs: list[str], has_key: bool, official: UniFi
     for note in of_use + of_joins.notes:
         rep.note(note)
     if groups_read in found:                            # what each run says of them
-        for note in plan_aliases([], rep.aliases, aliases_cfg, found[groups_read]).notes:
-            rep.note(note)
+        for note in plan_aliases([], rep.aliases or [], aliases_cfg, found[groups_read]).notes:
+            if rep.aliases is not None or not note.endswith("reserves; skipped"):       # OPNsense may have that alias
+                rep.note(note)
     nets = found.get("networks")
     check_names(cfg, jobs, opn, official, nets, found.get("networks (classic API)", None if has_key else nets), rep)
 
@@ -4505,23 +4519,23 @@ def setup_default_name(opn: OPNsense, parents: list[str], nets: list[dict]) -> t
         say(f"{what}: can't tell which one it is: its name is left alone.")
         return "off", ""
     if len(parents) == 1:
-        card = parents[0]
+        card, saved = parents[0], ""
     else:
         say(f"The card {what} ('{printable(net['name'])}') goes with:")
         picked = pick("Card (blank = none)", [texts.get(p, p) for p in parents], [], False, none_ok=True)
         if not picked:
             say(f"{what}: its name is left alone.")
             return "off", ""
-        card = parents[picked[0]]
+        card = saved = parents[picked[0]]       # joins needs it, also with "off"
     label = card_label(card, texts.get(card, ""))
     if why := no_card_name(card, label):
         say(f"{what}: its name is left alone: {printable(why)}{', then run --setup again' if label else ''}.")
-        return "off", card if len(parents) > 1 else ""      # joins needs it all the same
+        return "off", saved
     say(f"{what} is called '{printable(net['name'])}', OPNsense's interface on {printable(card)} '{printable(label)}'.")
     modes = ("off", "warn", "rename")
     mode = modes[pick("If the two differ", ["do nothing", "warn: a note in each run",
                                             "rename: give UniFi's network OPNsense's name"], [1], False)[0]]
-    return mode, card if len(parents) > 1 else ""
+    return mode, saved
 
 
 def setup_checks(opn: OPNsense, uni: dict[str, Any], on: dict[str, Any], ntfy: str) -> dict[str, Any]:
@@ -5105,7 +5119,8 @@ def run(cfg: dict, jobs: list[str], *, do_apply: bool, force: bool,
         stops: list[str] | None = None, explicit_jobs: bool = False, ok_text: list[str] | None = None,
         not_done: list[str] | None = None) -> int:
     """Returns 0 (done or dry run; the ok alert's text appended to ok_text), 2 (stopped by a safety
-    check; reason appended to stops). The jobs that failed go into not_done, each with its error."""
+    check; reason appended to stops). The jobs that failed go into not_done, each with its error: the reason
+    for 2 names them too, else the run ends with an ApiError that does."""
     stops = stops if stops is not None else []
     ok_text = ok_text if ok_text is not None else []
     not_done = not_done if not_done is not None else []
@@ -5203,7 +5218,7 @@ def run(cfg: dict, jobs: list[str], *, do_apply: bool, force: bool,
                 raise ApiError(f"UniFi Network {old}: the vlans job needs 10.0 or later")
             nets = nets_now()
             if not nets:
-                # A real site always has its default network: as with clients, a bad answer.
+                # Any site has its default network, a new one too: a bad answer.
                 for n in total.notes:               # this stop comes before they are said below
                     say(f"note: {printable(n)}")
                 return stop("UniFi returned no networks at all; refusing to continue. Check unifi.site.")
