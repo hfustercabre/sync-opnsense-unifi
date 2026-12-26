@@ -42,6 +42,8 @@ versions: [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- A container image, `ghcr.io/hfustercabre/sync-opnsense-unifi`, for Docker and other hosts of OCI images (README,
+  Container image). It is built and tested for each release; candidates and betas have their own tags.
 - `groups` in `[aliases]`: UniFi client groups fill MAC aliases too, beside the `#tags`. `groups = ["Smart TVs"]` makes
   `unifi_smart_tvs`.
 - The message about new devices names each one's maker, or says "private address" when its MAC address is a made-up one

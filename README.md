@@ -234,6 +234,7 @@ Every 10 minutes is plenty. Wherever it runs, it must reach the OPNsense and Uni
 |---|---|---|
 | LXC (systemd timer) | a Linux container or machine is always on | one more small system to update |
 | Docker | a Docker host is always on | a stopped loop is only noticed through healthchecks.io |
+| Container image | something else runs OCI images, for example as LXC containers | as Docker; no installer, and an update is a new container |
 | OPNsense (cron job) | no other always-on machine | not a supported OPNsense setup: puts UniFi secrets on the firewall; a reinstall loses it, and a configuration backup doesn't hold it (run the installer again) |
 
 ### Install
@@ -296,26 +297,55 @@ Notes:
 - `sync.env`: one `KEY=value` per line (no `export`), UTF-8 without a byte-order mark; values
   can't hold spaces (but `SYNC_ARGS=--apply --only vlans` works), control characters, quotes or
   `` \ $ ` ; & | < > ( ) ``, or start with `~` (`--check --env-file`, the LXC and OPNsense
-  installers' checks and OPNsense's runs refuse a `\`).
+  installers' checks, OPNsense's runs and the container image's refuse a `\`).
 
-To remove it:
+### Container image
+
+`ghcr.io/hfustercabre/sync-opnsense-unifi`, for amd64 and arm64: the official Python image with the script, as user
+65534 (`nobody`). It needs no port and no privileges, only the volume `/config`.
+
+| Tag | What |
+|---|---|
+| `latest`, `X.Y`, `X.Y.Z` | the newest release, the newest one of X.Y, that release |
+| `X.Y.Z-rc.N`, `X.Y.Z-beta.N` | a candidate or a beta of the next release |
+| `stg`, `dev` | what is being tested, what is being worked on |
+
+Start a container with it and a volume or folder at `/config` that user 65534 can write to; the volume keeps the
+settings when a new image replaces the container. Then run the guided setup in it:
+
+```sh
+docker exec -it NAME /app/entrypoint.sh --setup      # elsewhere: the same command in the container's console
+```
+
+Or put `config.toml` and `sync.env` in `/config` yourself, readable by user 65534. The container waits for them, runs
+every 600 seconds (`SYNC_INTERVAL` in `sync.env`) and reads both again for each run: a change needs no restart. Runs only
+log the plan until `SYNC_ARGS=--apply` is set in `sync.env`. The same command with `--check`, or `--only names`, is one
+run with these options.
+
+- A variable set on the container (`OPN_KEY`, `SYNC_ARGS` ...) wins over its line in `sync.env`. The host's pages can
+  show such variables: keep keys in `sync.env`.
+- A `verify_tls` CA file goes into `/config` too: `verify_tls = "/config/ca.pem"`.
+
+### Remove it
 
 - LXC: `systemctl disable --now unifi-opnsense-sync.timer`, delete the two units in
   `/etc/systemd/system/` and run `systemctl daemon-reload`; delete `/opt/unifi-opnsense-sync/` and
   `/etc/unifi-opnsense-sync/`; `userdel unifisync`.
 - Docker: `docker compose down` in the folder, then delete the folder.
+- Container image: delete the container and its volume.
 
 The setup files are in [`deploy/`](deploy/) for installing by hand.
 
 ## Tests
 
 ```sh
-python3 -m unittest -v test_sync.py test_install.py
+python3 -m unittest -v test_sync.py test_install.py test_image.py
 ```
 
 The tests check the planning logic and do full runs against fake OPNsense, UniFi (UniFi OS with
 API key, UniFi OS with password, legacy self-hosted) and alert servers. `test_install.py` runs the installer
-under `sh` and `dash` against a fake GitHub, into a temporary folder.
+under `sh` and `dash` against a fake GitHub, into a temporary folder. `test_image.py` tests the container image's
+start script the same way, and the image itself when `UNIFISYNC_TEST_IMAGE` names one (its first lines say how).
 
 `test_properties.py` checks the name and MAC address helpers with generated input. It needs
 [Hypothesis](https://hypothesis.readthedocs.io/), which [uv](https://docs.astral.sh/uv/) fetches for
