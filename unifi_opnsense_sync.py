@@ -2989,7 +2989,6 @@ def plan_names_to_opnsense(clients: list[dict], leases: list[dict], hosts: list[
     return plan
 
 
-
 def alias_name_reserved(name: str) -> bool:
     """A pf keyword, or a service or protocol name (this machine's list, close to OPNsense's)."""
     if name in PF_RESERVED:
