@@ -220,6 +220,18 @@ class EntrypointTest(unittest.TestCase):
                     self.assertEqual((r.returncode, r.stdout.endswith(note), bool(r.stdout), r.stderr), (rc, said, said, ""))
                     self.assertEqual(self.read("out"), run)
 
+    def test_a_setup_that_fails_does_not_say_the_runs_stopped(self) -> None:
+        # The setup's own last line can be "the runs are not started": true for the installer only.
+        note = "The container's runs go on with the settings now in /config.\n"
+        for shell in SHELLS:
+            for config, rc, said in (True, 1, note), (False, 1, ""), (True, 130, ""):
+                with self.subTest(shell=shell, config=config, rc=rc):
+                    (self.config / "config.toml").unlink(missing_ok=True)
+                    if config:
+                        (self.config / "config.toml").touch()
+                    r = self.once(shell, "--setup", STUB_RC=str(rc))
+                    self.assertEqual((r.returncode, r.stdout, r.stderr), (rc, said, ""))
+
     def test_setup_as_root_writes_as_the_runs_user(self) -> None:
         write_exe(self.bin / "id", "#!/bin/sh\necho 0\n")
         write_exe(self.bin / "chown", '#!/bin/sh\necho "chown $*" >> out\n')
@@ -343,6 +355,7 @@ class ImageTest(test_sync.FakeServers):
         for server in "opnsense", "unifi":
             if not linux:
                 cfg[server]["url"] = cfg[server]["url"].replace("127.0.0.1", "host.docker.internal")
+        self.urls = cfg["opnsense"]["url"], cfg["unifi"]["url"]
         cfg["opnsense"] |= {"key": "env:OPN_KEY", "secret": "env:OPN_SECRET"}
         cfg["unifi"]["api_key"] = "env:UNIFI_API_KEY"
         self.toml = test_sync.to_toml(cfg)
@@ -396,9 +409,14 @@ class ImageTest(test_sync.FakeServers):
         self.once("root:root", "/config", options=("--user", "0", "--entrypoint", "chown"))
         self.once("--setup", options=("--user", "0"), rc=130)
         self.assertEqual(self.once("-c", "%u:%g", "/config", options=("--entrypoint", "stat")), "65534:65534")
-        self.write("sync.env", "OPN_KEY=k\nOPN_SECRET=s\nUNIFI_API_KEY=key\n")
-        self.write("config.toml", self.toml)
-        self.assertNotIn("FAIL", self.once("--check", "--only", "vlans", options=("--user", "0")))
+        # The guided setup to its end: the addresses and keys, Enter for the rest.
+        answers = "\n".join([self.urls[0], "k", "s", self.urls[1], "key"]) + "\n" * 40
+        out = self.once("--setup", options=("--user", "0"), given=answers)
+        self.assertIn("Dry run", out)
+        self.assertTrue(out.endswith("until SYNC_ARGS=--apply is set in sync.env."), out)
+        self.assertEqual(self.once("-c", "%u:%g %a", "/config/sync.env", "/config/config.toml",
+                                   options=("--entrypoint", "stat")).split("\n"), ["65534:65534 600", "65534:65534 644"])
+        self.assertNotIn("FAIL", self.once("--check", options=("--user", "0")))
 
 
 if __name__ == "__main__":

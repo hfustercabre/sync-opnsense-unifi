@@ -250,7 +250,7 @@ Notes:
 - `sync.env`: one `KEY=value` per line (no `export`), UTF-8 without a byte-order mark; values
   can't hold spaces (but `SYNC_ARGS=--apply --only vlans` works), control characters, quotes or
   `` \ $ ` ; & | < > ( ) ``, or start with `~` (`--check --env-file`, the LXC and OPNsense
-  installers' checks and OPNsense's runs refuse a `\`).
+  installers' checks, OPNsense's runs and the container image's refuse a `\`).
 
 ### Container image
 

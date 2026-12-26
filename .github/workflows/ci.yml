@@ -113,6 +113,7 @@ jobs:
       contents: read
       packages: write                     # the image, to this repository's packages on ghcr.io
     # One at a time for each branch, in order: an older commit never replaces a newer one's image.
+    # A third push cancels the waiting one: its image would be replaced at once.
     concurrency:
       group: publish-${{ github.ref }}
       cancel-in-progress: false

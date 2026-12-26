@@ -29,7 +29,15 @@ setup() {
         set -- setpriv --reuid=65534 --regid=65534 --clear-groups "$@"
         "$1" "$2" "$3" "$4" test -w "$DIR" || chown 65534:65534 "$DIR"
     fi
-    UNIFISYNC_INSTALLER=1 "$@" || return    # it leaves the next steps to us
+    rc=0
+    UNIFISYNC_INSTALLER=1 "$@" || rc=$?     # it leaves the next steps to us
+    if [ "$rc" != 0 ]; then
+        # It can end with "the runs are not started", which is the installer's: here they go on.
+        if [ "$rc" != 130 ] && [ -f "$DIR/config.toml" ]; then
+            echo "The container's runs go on with the settings now in /config."
+        fi
+        return "$rc"
+    fi
     if [ -z "$(setting SYNC_ARGS)" ]; then
         echo "
 The container's runs use these settings from now on. They only log the plan
