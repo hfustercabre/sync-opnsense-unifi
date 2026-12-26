@@ -26,11 +26,12 @@ verify_tls = false
 enabled = true
 parents = ["igb1"]                   # OPNsense card(s) carrying the VLANs. Keeps a provider's VLANs out.
 exclude_tags = []                    # e.g. [99] for a VLAN UniFi should never see
-rename = true                        # keep UniFi network names equal to the OPNsense VLAN description
-dhcp_guard = ""                      # e.g. "192.168.{vlan}.1": only OPNsense may hand out addresses (IPv4, official API only)
+rename = true                        # keep UniFi network names equal to OPNsense's: the VLAN's description, else its interface's name
+dhcp_guard = ""                      # OPNsense's own address in each VLAN, e.g. "192.168.{vlan}.1" (IPv4; several: a list):
+                                     # only it may hand out addresses there; "" = change nothing (official API only)
 default_name = "off"                 # UniFi's default network (no VLAN) named unlike OPNsense's interface:
                                      # "off" = do nothing, "warn" = a note, "rename" = change it in UniFi
-default_card = ""                    # the OPNsense card it goes with; "" = the only one in parents
+default_card = ""                    # the OPNsense card of UniFi's default network, also for joins; "" = the only one in parents
 delete_unused = false                # true: delete a UniFi network OPNsense no longer has when nothing uses it;
                                      # also an unused one made by hand in UniFi (official API only)
 
@@ -54,7 +55,8 @@ prune = true
 [aliases]                            # UniFi client note #tags -> OPNsense MAC aliases (optional)
 enabled = false
 prefix = "unifi_"                    # #printer -> alias unifi_printer
-ignore_tag = "#dns"                  # one more tag that is a switch, not a group (#nodns always is)
+ignore_tag = "#dns"                  # one more tag that makes no alias (#nodns never does)
+groups = []                          # UniFi client groups that fill an alias too, e.g. ["Smart TVs"] -> unifi_smart_tvs
 
 [joins]                              # an ntfy message when UniFi sees a device without a Hosts entry (optional)
 enabled = false                      # needs alerts.ntfy_url
