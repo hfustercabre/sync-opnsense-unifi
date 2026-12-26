@@ -48,7 +48,8 @@ versions: [Semantic Versioning](https://semver.org/).
   it.
 - `--check` reads the whole Hosts and alias lists, as a run does, and says when the API user lacks **Interfaces: VLAN**,
   which `names`, `joins` and `wifi` can need, when no Hosts entry has a MAC address, and, for `joins`, when no DHCP
-  lease is on the card it goes by (`default_card`, else the only one in `parents`).
+  lease is on the card it goes by (`default_card`; else the only one in `parents`, if another card has one), or when it
+  knows no card and leases are on several.
 - `--setup` goes on with the https address when a server redirects an `http://` one there, before it asks for a key; else
   it says that the key goes unencrypted.
 

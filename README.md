@@ -23,13 +23,14 @@ Interfaces → Neighbors → Automatic Discovery).
 older UniFi pages call "Client Group"): its devices go into `unifi_smart_tvs`, together with those tagged `#smart_tvs`.
 The alias has the group's name in small letters, without accents, apostrophes, long dashes (`–`) and letters that have
 no a-z form (`ß`, `ø`), with one `_` between words, cut to 31 characters with the prefix. When two different names give
-the same alias, only the first in `groups` fills it (a group before a `#tag`), and a note says so; UniFi groups of one
-name (capitals don't count) fill it together. Groups you don't name there are left out. A group without devices, or one
-you take out of `groups`, empties its alias unless a tag fills it. `--setup` run again puts back the default of each
-setting it doesn't ask about (`groups`, `prefix`, `exclude_tags`, `dhcp_guard` …): take yours from the old config (it
-says where it kept it) before the next `--apply`. For a group UniFi doesn't have (renamed or deleted) a note says so,
-and its alias is neither made nor changed. UniFi 11.1.61 has these groups; older ones may not, nor UniFi's page without
-a UniFi gateway. When they can't be read, no alias is changed and the run fails.
+the same alias, only the first in `groups` fills it (a group goes before a `#tag` that is the same only once cut), and a
+note says so; UniFi groups of one name (capitals don't count) fill it together. Groups you don't name there are left
+out. A group without devices, or one you take out of `groups`, empties its alias unless a tag fills it. Before you run
+`--setup` again, take `--apply` out of `SYNC_ARGS` in `sync.env`, if it is there: it puts back the default of each
+setting it doesn't ask about (`groups`, `prefix`, `exclude_tags`, `dhcp_guard` …). Then take yours from the old config
+(it says where it kept it). For a group UniFi doesn't have (renamed or deleted) a note says so, and its alias is neither
+made nor changed. UniFi 11.1.61 has these groups; older ones may not, nor UniFi's page without a UniFi gateway. When
+they can't be read, no alias is changed and the run fails.
 
 An alias is the script's when its description is exactly `managed by unifi-sync`: keep it. An alias with the wanted name
 and another description is left alone, with a note. When a tag is no longer used, its alias is emptied, never deleted
@@ -131,9 +132,10 @@ tell of a connected device missing from the list. Remove old clients in UniFi to
 ### First real run
 
 Download a backup of both servers first (OPNsense: System → Configuration → Backups). UniFi keeps no old names, and
-OPNsense's own history keeps only its last saves (100 by default); each changed alias is one. Before you restore one server
-later, take `--apply` out of `SYNC_ARGS` (Docker: then run `docker compose up -d --force-recreate`), and do a dry run after
-it: an older OPNsense's VLANs and names go to UniFi, an older UniFi's tags and client groups to OPNsense's aliases.
+OPNsense's own history keeps only its last saves (100 by default); each changed alias is one. Before you restore one
+server later, take `--apply` out of `SYNC_ARGS` in `sync.env` (Docker: then run
+`docker compose up -d --force-recreate`), and do a dry run after it: an older OPNsense's VLANs and names go to UniFi, an
+older UniFi's tags and client groups to OPNsense's aliases.
 
 Before each `--apply`, run the same without it and read the list of changes:
 
@@ -322,8 +324,9 @@ uv run --no-project --with "$(grep -o '^hypothesis==[0-9.]*' requirements-ci.txt
 ## Networks and Wi-Fi
 
 **Names.** A network is called like the VLAN's description in OPNsense; without one, like the interface the VLAN is
-assigned to (not if that is only "OPT" and a number, or if the VLAN's device is `default_card`); else "VLAN201". One
-that UniFi Fabric manages keeps its name and DHCP Guarding, with a note: change it there.
+assigned to (not if that is only "OPT" and a number, or if the VLAN's device is `default_card`); else "VLAN201". Each
+run gives it that name again; with `rename = false` in `[vlans]` only a new network gets it. One that UniFi Fabric
+manages keeps its name and DHCP Guarding, with a note: change it there.
 
 **New networks and switch ports.** A port or port profile set to custom VLANs doesn't carry a new network until you add it
 there.
