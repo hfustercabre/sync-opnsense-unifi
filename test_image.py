@@ -33,11 +33,12 @@ SYS_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 IMAGE = os.environ.get("UNIFISYNC_TEST_IMAGE", "")
 
 # The start script's question about sync.env goes to the real Python; a run logs its options to
-# out, on TERM also TERM and (a second later) done. $STUB_RC: how it ends; $STUB_HANG: not by itself.
+# out, on TERM also TERM and (a second later) done; a second TERM is ignored, as the script does
+# (timeout sends it to the run and to its group). $STUB_RC: how it ends; $STUB_HANG: not by itself.
 PYTHON_STUB = f"""#!/bin/sh
 case $1 in -I) exec "{sys.executable}" "$@";; esac
 shift
-trap 'echo TERM >> out; kill $! 2>/dev/null; sleep 1; echo done >> out; exit 143' TERM
+trap 'trap "" TERM; echo TERM >> out; kill $! 2>/dev/null; sleep 1; echo done >> out; exit 143' TERM
 echo "run${{UNIFISYNC_INSTALLER:+ by the installer}} $*" >> out
 if [ -n "${{STUB_HANG:-}}" ]; then sleep 20 & wait $!; fi
 exit "${{STUB_RC:-0}}"
@@ -124,23 +125,26 @@ class EntrypointTest(unittest.TestCase):
         # The run's own message says which line is wrong; the loop goes on, every 10 minutes.
         (self.config / "config.toml").touch()
         (self.config / "sync.env").write_text("SYNC_ARGS=--apply\nexport OPN_KEY=x\n")
+        write_exe(self.bin / "sleep", '#!/bin/sh\necho "$1" >> slept\nexec /bin/sleep "$1"\n')
         for shell in SHELLS:
             with self.subTest(shell=shell):
+                (self.tmp / "slept").unlink(missing_ok=True)
                 proc = self.start(shell, STUB_RC="1")
                 self.wait_for("\n")
                 time.sleep(0.5)
-                self.assertEqual(self.read("out"), f"run {self.with_env_file}\n")
+                self.assertEqual([self.read(n) for n in ("out", "slept", "log")],
+                                 [f"run {self.with_env_file}\n", "600\n", "the time\n"])
                 self.assertIsNone(proc.poll())
 
     def test_waits_for_what_a_run_needs(self) -> None:
         # Said once: no container that ends and starts over, nor a log that fills up.
-        write_exe(self.bin / "sleep", '#!/bin/sh\nif [ "$1" = 10 ]; then set -- 0.1; fi\nexec /bin/sleep "$1"\n')
+        write_exe(self.bin / "sleep", '#!/bin/sh\nif [ "$1" = 10 ]; then echo 10 >> slept; set -- 0.1; fi\nexec /bin/sleep "$1"\n')
         no_config, wrong = "No config.toml in /config yet.", "SYNC_INTERVAL must be a number of seconds over 0"
         for shell in SHELLS:
             for interval in "10min", "5 m", "0":
                 with self.subTest(shell=shell, interval=interval):
-                    for name in "config.toml", "sync.env":
-                        (self.config / name).unlink(missing_ok=True)
+                    for path in self.config / "config.toml", self.config / "sync.env", self.tmp / "slept":
+                        path.unlink(missing_ok=True)
                     self.start(shell)
                     self.wait_for(no_config, "log")
                     (self.config / "sync.env").write_text(f"SYNC_INTERVAL={interval}\n")
@@ -149,10 +153,13 @@ class EntrypointTest(unittest.TestCase):
                     time.sleep(0.5)
                     self.assertEqual([self.read("log").count(t) for t in (no_config, wrong)], [1, 1])
                     self.assertEqual(self.read("out"), "")
+                    self.assertIn("10\n", self.read("slept"))           # not a loop without a pause
                     (self.config / "sync.env").write_text("SYNC_INTERVAL=01\n")
-                    self.wait_for("run ")
-                    (self.config / "config.toml").unlink()              # gone again: said again
-                    self.wait_for(no_config, "log", times=2)
+                    for n in 1, 2:                                      # gone again: said again
+                        (self.config / "config.toml").touch()
+                        self.wait_for("run ", times=self.read("out").count("run ") + 1)
+                        (self.config / "config.toml").unlink()
+                        self.wait_for(no_config, "log", times=n + 1)
 
     def test_a_stop_lets_a_run_finish(self) -> None:
         (self.config / "config.toml").touch()
@@ -315,6 +322,7 @@ class TagsTest(unittest.TestCase):
         self.assertEqual(self.tags("refs/tags/v1.10.0-beta.2"), (0, ["1.10.0-beta.2"], ""))
         # 1.10 is higher than 1.9; a candidate isn't a release.
         self.commit("1.10.0", "stg", "main")
+        self.git("tag", "-f", "-a", "-m", "annotated", "v1.10.0")
         self.commit("1.11.0-rc.1", "stg")
         self.git("checkout", "-q", "v1.10.0")
         self.assertEqual(self.tags("refs/tags/v1.10.0"), (0, ["1.10.0", "1.10", "latest"], ""))
@@ -333,7 +341,7 @@ class TagsTest(unittest.TestCase):
         self.assertEqual(self.tags("refs/tags/v1.1.0"), (1, [], "tags.sh: v1.1.0 is not on main."))
         self.commit("1.1.0", "stg", "main", tag="v1.2.0")
         self.assertEqual(self.tags("refs/tags/v1.2.0"), (1, [], "tags.sh: __version__ is 1.1.0, not 1.2.0."))
-        for tag in "v1.2", "v1.2.0-rc", "v1.2.0-rc.0", "v1.2.0-alpha.1", "v01.2.0", "v1.2.0.1", "v1x2.0":
+        for tag in "v1.2", "v1.2.0-RC.1", "v1.2.0-rc", "v1.2.0-rc.0", "v1.2.0-alpha.1", "v01.2.0", "v1.2.0.1", "v1x2.0":
             with self.subTest(tag=tag):
                 self.git("tag", tag)
                 self.assertEqual(self.tags(f"refs/tags/{tag}"),
