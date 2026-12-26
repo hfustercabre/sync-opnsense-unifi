@@ -801,7 +801,8 @@ class OPNsense:
         try:
             self._reconfigure("dnsmasq/service/reconfigure")
         except ApiError as err:             # switched off: "failed" when stopped before, or no answer in time
-            if not (isinstance(err, ReloadFailed) or timed_out(err)) or not self.dnsmasq_is("disabled"):
+            slow = timed_out(err) and _stop_at is None      # stopping: the time left is the aliases' reload's
+            if not (isinstance(err, ReloadFailed) or slow) or not self.dnsmasq_is("disabled"):
                 raise
             return off
         # The reload is a stop and a start; the answer is "ok" also when the start failed, or there was none.
@@ -968,7 +969,7 @@ class UniFiClassic:
             status, headers, data, meta, moved = 0, {}, None, None, err
         # UniFi OS took it: a session or a token, whatever its body says; a web page is another server's.
         taken = 0 < status < 400 and not isinstance(data, str) and (
-            signed_in() or bool(headers.keys() & {"x-csrf-token", "x-updated-csrf-token"}))
+            signed_in() or headers.keys() & {"x-csrf-token", "x-updated-csrf-token"})
         if self.guessed and self.unifi_os and (status == 404 or (meta and meta.get("msg") == "api.err.LoginRequired") or not (
                 taken or meta or (isinstance(data, dict) and isinstance(data.get("code"), str)))):
             # The self-hosted app itself, which has no such path (or the proxy before it answers that one with something
@@ -984,10 +985,17 @@ class UniFiClassic:
             except Redirected:              # not the app: the first answer counts, unless it was the app's
                 if meta:
                     raise
+            except Unreachable as err:      # closed by a proxy: the same, unless the first can be its own refusal
+                if meta or status in (0, *LOGIN_REFUSED) or not isinstance(err.__cause__, ConnectionError):
+                    raise
         if moved:
             raise moved
         if status >= 400 or (meta and meta.get("rc") == "error"):       # the self-hosted app can refuse with a 200
             raise LoginError(f"UniFi login failed: HTTP {status}: {server_text(data)}", max(status, 400), login_code(data, meta))
+        if isinstance(data, str) and SELF_HOSTED_MARK.search(data):     # its page for every path (_detect_unifi_os)
+            raise ApiError("UniFi is still starting", 503)
+        if isinstance(data, str):                                       # a web page: another server, whatever it sets
+            raise LoginError(f"UniFi login failed: HTTP {status}: {server_text(data)}", status)
         token = headers.get("x-csrf-token") or headers.get("x-updated-csrf-token")
         if not token and signed_in():       # without a session: another server's
             token = next((c.value for c in self.http.cookies if c.name == "csrf_token"), None)
@@ -997,10 +1005,6 @@ class UniFiClassic:
         if token:
             self.http.headers["X-CSRF-Token"] = token
         elif not signed_in():
-            if isinstance(data, str) and SELF_HOSTED_MARK.search(data):     # its page for every path (_detect_unifi_os)
-                raise ApiError("UniFi is still starting", 503)
-            if isinstance(data, str):                                   # a web page: another server
-                raise LoginError(f"UniFi login failed: HTTP {status}: {server_text(data)}", status)
             # As it is said to do after many sign-ins: every call would be refused.
             raise LoginError(f"UniFi login failed: HTTP {status} without a session: UniFi limits sign-ins; "
                              "wait a few minutes, then try again", 429)
@@ -1924,7 +1928,7 @@ def network_name(v: dict, vlans: dict) -> str:
 
 
 def plan_vlans(opn_vlans: list[dict], unifi_nets: list[dict], cfg: dict,
-               supports_guard: bool = True, vlan_max: int = 4000,
+               supports_guard: bool = True, vlan_max: int = CLASSIC_VLAN_MAX,
                use: Callable[[dict], tuple[list[str], list[str]]] | None = None) -> Plan:
     """unifi_nets are normalized networks (normalize_*_network); vlan_max: the highest VLAN of the API that
     makes them (UniFiOfficial.vlan_max, CLASSIC_VLAN_MAX).
@@ -3053,7 +3057,7 @@ def plan_aliases(clients: list[dict], aliases: list[dict], cfg: dict, groups: Co
                 stay.add(name)
         elif not tag:
             plan.notes.append(f"client group '{group}': its name has no usable characters for an alias; skipped")
-        elif macs_of:
+        else:
             members.setdefault(tag, set()).update(macs_of)
             called[tag] = f"client group '{group}'"
 
@@ -3071,6 +3075,8 @@ def plan_aliases(clients: list[dict], aliases: list[dict], cfg: dict, groups: Co
             continue
         if name not in by_name and alias_name_reserved(name):      # one it has is a name it took
             plan.notes.append(f"{called[tag]}: '{name}' is a name OPNsense reserves; skipped")
+            continue
+        if not macs:                                # an empty group: its alias is emptied below
             continue
         if name in desired_names:
             plan.notes.append(f"{called[tag]}: alias name {name} is already used by {desired_names[name]}; skipped")
@@ -3688,17 +3694,19 @@ def check(cfg: dict, jobs: list[str], explicit_jobs: bool = False) -> int:
         opn = opnsense_client(cfg["opnsense"])      # each run makes it: a missing variable or CA file fails there too
     if opn and "vlans" not in jobs and ("joins" in jobs or names_to_unifi(cfg, jobs) or (
             "wifi" in jobs and unifi_sign_in(cfg["unifi"])[0] and setting(cfg.get("wifi", {}), "wifi", "networks"))):
-        check_vlans_for_names(opn, rep)
+        check_vlans_readable(opn, rep)
     vlans = cfg.get("vlans", {})
     card = default_card(vlans)
     if opn and ("names" in jobs or "joins" in jobs):
         leased: set[str] = set()
         try:                                        # those joins can use: IPv4 ones
             leased = {row["if"] for row in opn.leases() if row.get("if") and mac_and_ip(row)[1]}
-        except ApiError as err:                     # 403: the Hosts entries' right, which has its FAIL line
-            if err.status != 403 and "names" in jobs and not names_to_unifi(cfg, jobs):     # that direction's runs need them
+        except ApiError as err:
+            if err.status == 403:                   # the Hosts entries' right, which has its FAIL line
+                pass
+            elif "names" in jobs and not names_to_unifi(cfg, jobs):     # that direction's runs need them
                 rep.fail(f"OPNsense: leases not read ({err})", opn_list_todo(err))
-            elif err.status != 403:                 # few runs need them: a note, as for the VLANs
+            else:                                   # few runs need them: a note, as for the VLANs
                 rep.note(f"OPNsense: leases not read ({err}): the names and joins jobs can need them")
         if leased and "joins" in jobs:
             on_no_vlan = [device for device in leased if not VLAN_DEVICE_RE.fullmatch(device)]
@@ -3758,7 +3766,9 @@ def connect_todo(err: ApiError, section: str) -> str:
 
 def opn_list_todo(err: ApiError) -> str:
     """What to do about a list OPNsense doesn't give, or gives cut off."""
-    return "see README, Requirements" if str(err).endswith("(README, Requirements)") else unless_busy(err.status, "try again")
+    if str(err).endswith("(README, Requirements)"):
+        return "see README, Requirements"
+    return "needs OPNsense 25.7+" if err.status == 404 else unless_busy(err.status, "try again")
 
 
 def opn_answer(opn: OPNsense, method: str, path: str, body: Any = None) -> tuple[int, Any]:
@@ -3812,7 +3822,7 @@ def check_opnsense(cfg: dict, jobs: list[str], rep: Report) -> OPNsense | None:
     return opn
 
 
-def check_vlans_for_names(opn: OPNsense, rep: Report) -> None:
+def check_vlans_readable(opn: OPNsense, rep: Report) -> None:
     """The VLANs for the names, joins and wifi jobs, when no vlans job has read them. Few runs need them (a wired
     device with several names, a "Name (VLAN n)" beside a "Name", a new device UniFi tells no address or no network
     of), so a note."""

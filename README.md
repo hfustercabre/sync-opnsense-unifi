@@ -21,14 +21,15 @@ Interfaces → Neighbors → Automatic Discovery).
 
 `groups = ["Smart TVs"]` in `[aliases]` fills an alias from a UniFi client group too (not a bandwidth profile, which
 older UniFi pages call "Client Group"): its devices go into `unifi_smart_tvs`, together with those tagged `#smart_tvs`
-(`#nodns` and `ignore_tag` never count). The alias has the group's name in small letters, without accents, apostrophes,
-long dashes (`–`) and letters that have no a-z form (`ß`, `ø`), with one `_` between words, cut to 31 characters with
-the prefix. When two different names give the same alias, only the first in `groups` fills it (a group goes before a
-`#tag` that is the same only once cut), and a note says so; UniFi groups of one name (capitals don't count) fill it
-together. Groups you don't name there are left out. A group without devices, or one you take out of `groups`, empties
-its alias unless a tag fills it. For a group UniFi doesn't have (renamed or deleted) a note says so, and its alias is
-neither made nor changed. UniFi 11.1.61 has these groups; older versions may not, and without a UniFi gateway UniFi's
-web page may not offer them. When they can't be read, no alias is changed and the run fails.
+(the tags `#nodns` and `ignore_tag` fill no alias, but don't keep a device of the group out). The alias has the group's
+name in small letters, without accents, apostrophes, long dashes (`–`) and letters that have no a-z form (`ß`, `ø`),
+with one `_` between words, cut to 31 characters with the prefix. When two different names give the same alias, only the
+first in `groups` fills it (a group goes before a `#tag` that is the same only once cut), and a note says so; UniFi
+groups of one name (capitals don't count) fill it together. Groups you don't name there are left out. A group without
+devices, or one you take out of `groups`, empties its alias unless a tag fills it. For a group UniFi doesn't have
+(renamed or deleted) a note says so, and its alias is neither made nor changed. UniFi 11.1.61 has these groups; older
+versions may not, and without a UniFi gateway UniFi's web page may not offer them. When they can't be read, no alias is
+changed and the run fails.
 
 An alias is the script's when its description is exactly `managed by unifi-sync`: keep it. An alias with the wanted name
 and another description is left alone, with a note. When a tag is no longer used, its alias is emptied, never deleted
@@ -138,8 +139,8 @@ tell of a connected device missing from the list. Remove old clients in UniFi to
 Download a backup of both servers first (OPNsense: System → Configuration → Backups). UniFi keeps no old names, and
 OPNsense's own history keeps only its last saves (100 by default); each changed alias is one. Before you restore one
 server later, take `--apply` out of `SYNC_ARGS` in `sync.env` (Docker: then run
-`docker compose up -d --force-recreate`), and do a dry run after it: an older OPNsense's VLANs and names go to UniFi, an
-older UniFi's tags and client groups to OPNsense's aliases.
+`docker compose up -d --force-recreate`), and do a dry run after it, before you put `--apply` back: an older OPNsense's
+VLANs and names go to UniFi, an older UniFi's tags and client groups to OPNsense's aliases.
 
 Before each `--apply`, run the same without it and read the list of changes:
 
@@ -195,8 +196,8 @@ character in the address.
 
 `enabled = true` in `[joins]` sends one ntfy message per run about the UniFi clients that have no Hosts entry with their
 MAC address and that it hasn't told of yet: name, MAC address, address, network, and the maker UniFi knows, or "private
-address" when its MAC address is a made-up one (a phone's random one, a virtual machine's). An address or network UniFi
-doesn't know comes from the device's IPv4 lease in OPNsense, if it has exactly one and that fits what UniFi knows.
+address" when its MAC address is a made-up one (a phone's random one, some virtual machines'). An address or network
+UniFi doesn't know comes from the device's IPv4 lease in OPNsense, if it has exactly one and that fits what UniFi knows.
 Unless UniFi's default network is on the only card in `parents`, put its card in `default_card` (`[vlans]`), or leases
 may be ignored or taken for the wrong network's. The first message lists all those already there; past ntfy's 4,096
 bytes it ends with how many more, and a name over 60 characters is cut. The run's output has them all, with their whole
@@ -344,13 +345,12 @@ default network isn't covered.
 **Another number for a VLAN.** Change it in UniFi's network too, before the next run: its Wi-Fi names and port profiles stay
 on it. Otherwise the sync makes a new network, and they stay on the old one.
 
-**The default network's name.** `default_name` in `[vlans]` compares UniFi's default network (the one
-without a VLAN) with OPNsense's interface on the card that carries the VLANs: `"warn"` adds a note when the
-names differ, `"rename"` gives UniFi's OPNsense's name, `"off"` (the default) does nothing. With several
-cards in `parents`, `default_card` says which one. It never takes a name another UniFi network has, nor one that is
-only "OPT" and a number (a note instead). After a rename it reads the network again, and stops with an error if anything
-but the name changed (or what UniFi changes itself the first time: `setting_preference` added, a `dhcpdv6_enabled` that
-is off left out).
+**The default network's name.** `default_name` in `[vlans]` compares UniFi's default network (the one without a VLAN)
+with OPNsense's interface on the card that carries the VLANs: `"warn"` adds a note when the names differ, `"rename"`
+gives UniFi's OPNsense's name, `"off"` (the default) does nothing. With several cards in `parents`, `default_card` says
+which one. It never takes a name another UniFi network has or gets, nor one that is only "OPT" and a number (a note
+instead). After a rename it reads the network again, and stops with an error if anything but the name changed (or what
+UniFi changes itself the first time: `setting_preference` added, a `dhcpdv6_enabled` that is off left out).
 
 **Short and long names.** With an API key, UniFi takes 2 to 32 characters for a new network's name, with the
 " (VLAN 60)" that a second one of the same name gets; without a key, and for the default network, 1 to 128 (seen on

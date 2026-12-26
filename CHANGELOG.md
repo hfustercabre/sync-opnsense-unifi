@@ -13,15 +13,16 @@ versions: [Semantic Versioning](https://semver.org/).
   `[wifi]` if the old one is there. To keep the old name, write it as the VLAN's description.
 - A wired device with several Hosts entries whose address UniFi doesn't know: OPNsense's leases are now matched to its
   UniFi network by VLAN, no longer by the interface's name (still so for UniFi's default network, which has no VLAN). It
-  can get another name, or its first one: do a dry run first.
+  can get another name, or one where it was skipped before: do a dry run first.
 - On a UniFi without any client the `names`, `aliases` and `joins` jobs fail and the others go on: the run ends with
   `1`. Before, with `names` or `aliases` on, it ended with `2` before anything was done: if yours does, check
   `unifi.site` first, as the `vlans` job now makes its networks in that site.
-- A Hosts entry with a client ID like `01:02:00:5e:00:53:01` now counts as one for the MAC address after the `01:`: `joins`
-  and `list_unreserved` no longer tell of its device, and the `names` job gives it the entry's name, in place of one it has
-  in UniFi, or adds the device. One that also has an entry by MAC address with another name now has two names: see README, Day to day. To
-  keep a name typed in UniFi, also in the case of several entries above, put it in each entry as `#name=…`, or add
-  `#nounifi` to each. Do a dry run first.
+- A Hosts entry with a client ID like `01:02:00:5e:00:53:01` now counts as one for the MAC address after the `01:`:
+  `joins` and `list_unreserved` no longer tell of its device, and the `names` job gives it the entry's name, in place of
+  one it has in UniFi, or adds the device. One that also has an entry by MAC address with another name now has two
+  names: see README, Day to day. To keep a name typed in UniFi, also in the case of several entries above, put it in
+  each entry as `#name=…`, or add `#nounifi` to each. If no entry had a MAC address of its own, `joins` now sends its
+  first message. Do a dry run first.
 - With `exclude_networks`, devices that waited for their network are now told of when a DHCP lease in OPNsense tells it.
   Unless UniFi's default network is on the only card in `parents`, set `default_card` first (README, New devices).
 - Without an API key, VLANs 4001 to 4009 are now made in UniFi (before: skipped with a note), and a network you made
@@ -44,7 +45,7 @@ versions: [Semantic Versioning](https://semver.org/).
 - `groups` in `[aliases]`: UniFi client groups fill MAC aliases too, beside the `#tags`. `groups = ["Smart TVs"]` makes
   `unifi_smart_tvs`.
 - The message about new devices names each one's maker, or says "private address" when its MAC address is a made-up one
-  (a phone's random one, a virtual machine's).
+  (a phone's random one, some virtual machines').
 - `joins` takes an address or network UniFi doesn't know from the device's IPv4 lease in OPNsense, if it has exactly one.
 - `names`, in its default direction, notes a Hosts entry whose MAC address has no colons: OPNsense makes no reservation of
   it.
