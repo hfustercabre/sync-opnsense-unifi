@@ -13,6 +13,7 @@ import http.cookies
 import io
 import json
 import os
+import random
 import re
 import shutil
 import signal
@@ -45,9 +46,12 @@ SECRETS = "key-for-the-test", "secret-for-the-test"
 
 
 def free_port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+    """Below those the system hands out: another test's server could take one of them before the panel does."""
+    while True:
+        port = random.randrange(20000, 32000)
+        with socket.socket() as sock, contextlib.suppress(OSError):
+            sock.bind(("127.0.0.1", port))
+            return port
 
 
 class Keys(unittest.TestCase):
@@ -2075,10 +2079,7 @@ class Start(Folder):
         self.assertEqual((half.exists(), folder.exists()), (False, False))
 
     def test_when_it_leaves_it_leaves_nothing_listening(self):
-        with socket.socket() as sock:
-            sock.bind(("127.0.0.1", 0))
-            port = sock.getsockname()[1]
-        answers, started = [], []
+        port, answers, started = free_port(), [], []
 
         def loop():
             started.extend(set(threading.enumerate()) - self.before)
