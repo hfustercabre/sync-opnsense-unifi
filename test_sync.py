@@ -7616,11 +7616,23 @@ class RefusedChanges(Shapes):
 
     def test_the_report_names_the_jobs_not_done(self):
         # Also those that don't fail the run: the panel would show them as in sync.
-        for given, rc, want in (({"wifi": {"enabled": True}}, 0, []), ({"joins": {"enabled": True}}, 0, []),
+        for given, rc, want in (({"wifi": {"enabled": True}}, 0, ["wifi"]), ({"joins": {"enabled": True}}, 0, []),
+                                ({"wifi": {"enabled": True, "networks": {"Haus": "Büro"}}}, 0, []),
+                                ({"joins": {"enabled": True, "exclude_networks": ["Halle"]}}, 0, ["joins"]),
                                 ({"joins": {"enabled": True}, "alerts": {}}, 0, ["joins"]),
                                 ({"joins": {"enabled": True}, "alerts": {"ntfy_url": "env:NTFY_NONE"}}, 0, ["joins"])):
             with self.subTest(given=given):
                 self.assertEqual(self.report(rc=rc, **given)["not_done"], want)
+        only_joins = {"joins": {"enabled": True}, "vlans": {"enabled": False}, "names": {"enabled": False}}
+        with mock.patch.object(s, "reserved_macs", return_value=set()):
+            self.assertEqual(self.report(**only_joins)["not_done"], ["joins"])
+        FakeUniFi.official_deny = {"devices"}
+        self.client("n", "02:00:00:00:01:77", name="Neu", last_seen=1, last_ip="172.18.5.77", last_connection_network_name="Standard")
+        self.assertEqual(self.report(**only_joins)["not_done"], ["joins"])
+        FakeOPNsense.state["hosts"].append(opn_host("p", "presse", "172.18.5.78", "02:00:00:00:01:78"))
+        self.assertEqual(self.report(names={"create_missing": True})["not_done"], ["names"])
+        FakeUniFi.official_deny = set()
+        self.assertEqual(self.report(names={"create_missing": True})["not_done"], [])
         with mock.patch.object(s, "CLIENTS_CUT", len(FakeUniFi.state["users"])):
             self.assertEqual(self.report(aliases={"enabled": True})["not_done"], ["aliases"])
         FakeUniFi.state["users"] = []

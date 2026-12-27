@@ -378,8 +378,8 @@ def sync_args(text: str) -> argparse.Namespace | None:
 
 
 def applies(text: str) -> bool:
-    its = sync_args(text)
-    return its is not None and bool(its.apply)
+    with PARSING:
+        return sync.sync_args_apply(text)
 
 
 def wanted() -> bool:
@@ -1140,7 +1140,8 @@ class Setup:
             if "SYNC_ARGS" in os.environ and applies(os.environ["SYNC_ARGS"]) != apply:
                 raise Bad(f"SYNC_ARGS is set on the container and wins: changes stay {'off' if apply else 'on'}. "
                           "Change it there first.")
-            env["SYNC_ARGS"] = Settings._sync_args(apply)
+            if "SYNC_ARGS" not in os.environ:       # else the container's wins, and says the same
+                env["SYNC_ARGS"] = Settings._sync_args(apply)
             old = env_checked()[0] or sync.env_text({})
             write_file(ENV_FILE, edit_env(old, env), keep=True)
             write_file(CONFIG, text, 0o644)

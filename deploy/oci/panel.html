@@ -173,7 +173,8 @@ async function load(){
 async function act(name,run){
  if(busy)return;busy=name;err={};said="";draw();
  try{await run()}
- catch(e){if(e.error===undefined)throw e;err=e;if(e.status===401){await load().catch(()=>{});err={}}
+ catch(e){if(e.error===undefined)throw e;err=e;if(e.status===401||st?.screen==="setup")await load().catch(()=>{});      // signed out, or the panel started again and forgot
+  if(e.status===401)err={};
   const i=sets?sets.findIndex(g=>g.fields.some(f=>f.key===e.field)):-1;if(tab==="adv"&&i>=0)group=i}
  finally{busy="";draw();const f=document.querySelector("[aria-invalid=true]");if(f)f.focus()}}
 
@@ -213,8 +214,8 @@ function bar(){
  <div class="ends"><span>${esc(when(from))}</span><span>Now</span></div></section>`}
 function over(){
  const r=st.last, k=r?.kind, off=!!st.running||!!st.problem, wait=k==="waiting"&&!r.applied;
- const undone=(r?.changes||[]).filter(c=>c.left).length, wrote=e=>e.kind==="changed"||e.made;
- const title=st.problem?["bad",Object.keys(st.jobs).length?"No runs":"config.toml can't be read"]:st.running?["","Running\u2026"]:!r?["","No run yet"]:k==="failed"?["bad",r.limit?"The last run stopped at a limit":"The last run failed"]:k==="waiting"?["warn",headOf(r)]:undone?["warn",`${n1(undone,"change")} not made`]:["ok","Everything is in sync"];
+ const undone=(r?.changes||[]).filter(c=>c.left).length, wrote=e=>e.kind==="changed"||e.made, tags=Object.keys(JOBS).map(j=>jobState(j,r)[1]);
+ const title=st.problem?["bad",Object.keys(st.jobs).length?"No runs":"config.toml can't be read"]:st.running?["","Running\u2026"]:!r?["","No run yet"]:k==="failed"?["bad",r.limit?"The last run stopped at a limit":"The last run failed"]:k==="waiting"?["warn",headOf(r)]:undone?["warn",`${n1(undone,"change")} not made`]:tags.some(t=>t.endsWith("to check"))?["warn","Wi-Fi to check"]:tags.includes("Not checked")?["","Not everything was checked"]:["ok","Everything is in sync"];
  const last=hist.find(wrote);
  const next=st.paused?"Paused: no runs on their own until you resume.":st.running?"":st.next<now()+5?"The next one starts now.":`Next at ${when(st.next)}.`;
  const sub=st.problem?esc(st.problem):[r?`Last run ${when(r.t)}, ${took(r.took)}.`:"",next,last&&k!=="failed"?`Last change ${when(last.t)}.`:""].filter(Boolean).join(" ");
@@ -227,14 +228,15 @@ function over(){
  <section class="card pad gap"><h2>Latest changes</h2>${rows.length?`<ul class="changes">${rows.map(([c,e])=>`<li><span>${esc(c.text)}</span><span class="mute num">${esc(when(e.t))}</span></li>`).join("")}</ul>`:`<p class="mute">None yet.</p>`}<button class="link" data-tab="runs">All runs</button></section>
  <section class="card">${Object.keys(JOBS).map(j=>jobRow(j,r)).join("")}</section>
  ${r?.notes?.length?`<details class="card" style="margin-top:14px" id="d-notes"><summary>Notes (${r.notes.length})</summary><div class="in"><ul class="changes">${r.notes.map(x=>`<li class="mute">${esc(x)}</li>`).join("")}</ul></div></details>`:""}`}
-function jobRow(j,r){
+function jobState(j,r){
  const its=(r?.changes||[]).filter(c=>c.job===j&&(!r.applied||c.left));
- const unknown=!r||!r.planned||(r.not_done||[]).includes(j)||!r.jobs.includes(j);
+ const unknown=!r||!r.planned||((r.not_done||[]).includes(j)&&!its.length)||!r.jobs.includes(j);
  const said=j==="wifi"?(r?.notes||[]).filter(x=>x.startsWith("Wi-Fi '")):[];      // it only tells
- const [cls,tag,what]=!(j in st.jobs)?["off","Not checked",""]:!st.jobs[j]?["off","Off","Switched off in Advanced"]:unknown?[r?.kind==="failed"?"bad":"off","Not checked",""]:
+ return !(j in st.jobs)?["off","Not checked",""]:!st.jobs[j]?["off","Off","Switched off in Advanced"]:unknown?[r?.kind==="failed"?"bad":"off","Not checked",""]:
   its.length?["warn",`${its.length} waiting`,its.slice(0,5).map(c=>`<div>${esc(c.text)}</div>`).join("")+(its.length>5?`<div class="mute">and ${its.length-5} more</div>`:"")]:
-  said.length?["warn",`${said.length} to check`,said.map(x=>`<div>${esc(x)}</div>`).join("")]:["ok","In sync",""];
- return `<div class="job"><div><b>${JOBS[j][0]}</b><div class="mute small">${JOBS[j][1]}</div></div><div class="what ${its.length||said.length?"":"mute"}">${what}</div><span class="tag ${cls}">${tag}</span></div>`}
+  said.length?["warn",`${said.length} to check`,said.map(x=>`<div>${esc(x)}</div>`).join("")]:["ok","In sync",""]}
+function jobRow(j,r){const [cls,tag,what]=jobState(j,r);
+ return `<div class="job"><div><b>${JOBS[j][0]}</b><div class="mute small">${JOBS[j][1]}</div></div><div class="what ${cls==="warn"?"":"mute"}">${what}</div><span class="tag ${cls}">${tag}</span></div>`}
 
 // ---- Runs
 function runs(){
@@ -334,8 +336,8 @@ function answer(i){const s=done();
 function wizard(){
  return `<p class="phase">Step ${step} of 5</p><div class="wiz"><ol class="steps" aria-label="Steps">${[1,2,3,4,5].map(i=>`<li class="${i<step?"done":i===step?"now":""}" ${i===step?'aria-current="step"':""}><span class="dot" aria-hidden="true">${i<step?"\u2713":i}</span><span><b>${STEPS[i]}</b>${i<step?`<small>${esc(answer(i))}</small>`:""}</span></li>`).join("")}</ol><form class="card pad" data-form="step">${PAGES[step]()}</form></div>`}
 function begin(){               // where the setup was: the server keeps the answers until its end
- const s=st.setup;step=!s.opnsense?1:!s.unifi?2:!s.jobs?3:!s.alerts?4:5;choose()}
-function choose(){const s=st.setup;if(!s.unifi)return;
+ const s=st.setup;step=!s.opnsense?1:!s.unifi?2:!s.jobs?3:!s.alerts?4:5;mode="key";open={};choose()}
+function choose(){const s=st.setup;if(!s.unifi||!s.opnsense)return;
  const j=s.jobs||{vlans:true,names:s.unifi.reads_names,aliases:false,parents:s.opnsense.cards.filter(c=>c.on).map(c=>c.id)};
  pick={vlans:j.vlans,names:j.names,aliases:j.aliases,parents:[...j.parents],joins:s.alerts?s.alerts.joins:s.unifi.reads_names};
  V.cards=s.opnsense.cards.length?"":j.parents.join(", ")}
@@ -378,7 +380,7 @@ const DO={
  overview:()=>act("overview",async()=>{await load();ended=""}),
 };
 const finish=apply=>act(apply?"finish":"finish-off",async()=>{await api("setup/finish",{apply,force:apply&&dry.limit});ended=apply?"on":"off";V={};dry=null;step=0;await load()});
-const end=()=>`<section class="card pad gate"><h1 class="${ended==="on"?"ok":""}">${ended==="on"?st.problem?"Setup done, no runs yet":"Setup done, first run started":"Setup done, changes are off"}</h1><p>${st.problem?esc(st.problem):ended==="on"?"Overview shows its changes when it finishes.":"Overview shows what each run would change. Turn changes on in Advanced when you're ready."}</p><div class="foot"><span></span>${button("Open Overview","overview",{main:1})}</div></section>`;
+const end=()=>`<section class="card pad gate"><h1 class="${ended==="on"?"ok":""}">${ended==="on"?st.problem?"Setup done, no runs yet":"Setup done, first run started":"Setup done, changes are off"}</h1><p>${st.problem?esc(st.problem):ended==="on"?"Overview shows its changes when it finishes.":"Overview shows what each run would change. Turn changes on in Advanced when you're ready."}</p>${rest()}<div class="foot"><span></span>${button("Open Overview","overview",{main:1})}</div></section>`;
 
 // ---- drawing: all of it each time, with the focus and the opened parts kept
 function draw(){

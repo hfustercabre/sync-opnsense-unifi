@@ -104,9 +104,45 @@ const CASES = {
     const page = await open(answers);
     assert.match(page.text, /Step 5 of 5/);
     answers.state = {...setup(), setup: {}};
-    answers["setup/dry"] = {status: 401, error: "Sign in"};
+    answers["setup/dry"] = {status: 400, error: "The setup isn't complete."};      // the sign-in lasts longer than the answers
     await page.click({do: "dry"});
+    assert.match(page.text, /Step 1 of 5.*The setup isn't complete/);
+  },
+  async "a panel that forgot OPNsense while UniFi was answered starts again"() {
+    const answers = {state: setup({unifi: undefined}), "setup/unifi"() { answers.state = setup({opnsense: undefined}); return {}; },
+      "setup/opnsense"() { answers.state = setup(); return {}; }};
+    const page = await open(answers);
+    assert.match(page.text, /Step 2 of 5/);
+    await page.click({do: "try-unifi"});
     assert.match(page.text, /Step 1 of 5/);
+    assert.ok(!/Trying/.test(page.text), page.text);
+    await page.click({do: "try-opn"});
+    await page.click({do: "next"});
+    await page.click({do: "next"});
+    assert.match(page.text, /Step 3 of 5/);
+  },
+  async "a setup that starts again asks for the UniFi address and key"() {
+    const answers = {state: setup(), "setup/unifi": {status: 400, error: "Fill this in.", field: "unifi.url"}};
+    const page = await open(answers);
+    await page.click({do: "add-admin"});
+    assert.match(page.text, /The API key stays/);
+    answers.state = {...setup(), setup: {}};
+    await page.click({do: "try-unifi"});
+    assert.match(page.text, /Step 1 of 5/);
+    answers.state = setup({unifi: undefined});
+    await page.click({do: "try-opn"});
+    await page.click({do: "next"});
+    assert.ok(page.find("f-unifi_url") && page.find("f-unifi_api_key"), page.text);
+  },
+  async "Open Overview says when the panel doesn't answer"() {
+    const answers = {state: setup({jobs, alerts: {}}), "setup/dry": run({applied: false}),
+      "setup/finish"() { answers.state = state(run()); return {}; }, history: entries};
+    const page = await open(answers);
+    await page.click({do: "dry"});
+    await page.click({do: "finish"});
+    answers.state = "down";
+    await page.click({do: "overview"});
+    assert.match(page.text, /Setup done.*The panel doesn't answer/);
   },
   async "a new ntfy address asks for the token again"() {
     const page = await open({state: setup({jobs, alerts: {ntfy: true, token: true, joins: false, hc: false}})});
@@ -201,6 +237,10 @@ const CASES = {
   async "each job's row"() {
     const said = "Wi-Fi 'Haus' is on 'Presse', not on 'Halle'";
     const page = await panelWith(run({not_done: ["names"], notes: [said, "Other"]}));
+    assert.match(page.text, /Wi-Fi to check/);
+    assert.match((await panelWith(run({not_done: ["names"]}))).text, /Not everything was checked/);
+    const part = await panelWith(run({kind: "waiting", applied: false, changes: [change], not_done: ["names"]}));
+    assert.match(part.card("Names"), /Halle.* 1 waiting/);          // what is held back doesn't hide it
     assert.match(page.card("Wi-Fi"), /Wi-Fi 'Haus' is on .* 1 to check/);
     assert.match(page.card("Names"), /Not checked/);
     assert.match(page.card("Networks"), /In sync/);

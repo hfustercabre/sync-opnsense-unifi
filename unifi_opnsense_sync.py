@@ -337,10 +337,12 @@ class Plan:
     actions: list[Action] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
     promised: set[str] = field(default_factory=set)     # the names that networks managed elsewhere are to get there
+    not_done: list[str] = field(default_factory=list)   # the jobs left out or held back, also those that don't fail the run
 
     def add(self, other: Plan) -> None:
         self.actions += other.actions
         self.notes += other.notes
+        self.not_done += other.not_done
 
 
 # The keys and passwords sent to OPNsense and UniFi (once sent): an error that quotes their answer
@@ -2206,6 +2208,7 @@ def plan_wifi(broadcasts: list[dict], nets: list[dict], cfg: dict, earlier: Plan
     expected = setting(cfg, "wifi", "networks")
     if not expected:
         plan.notes.append("wifi.networks is empty: no Wi-Fi name to check")
+        plan.not_done.append("wifi")
     by_id = {n["id"]: n for n in nets}
     default, after = default_network(nets), nets_after(nets, earlier)
     for ssid, want in expected.items():
@@ -2646,6 +2649,7 @@ def plan_joins(hosts: list[dict], clients: list[dict], not_stored: list[dict], n
     plan, card = Plan(), default_card(vlans)
     if not reserved_macs(hosts):
         plan.notes.append("joins: no Dnsmasq Hosts entry has a MAC address, so every device would be new: no message")
+        plan.not_done.append("joins")
         return plan
     reserved = reserved_macs([*hosts, *(a.payload for a in earlier.actions if a.job == "names" and a.op != "delete")])
     new_names = renamed(earlier)
@@ -2655,6 +2659,7 @@ def plan_joins(hosts: list[dict], clients: list[dict], not_stored: list[dict], n
     gone = excluded_gone(exclude, nets, earlier)
     if gone:
         plan.notes.append(gone)
+        plan.not_done.append("joins")
     writes = {a.ref: a for a in earlier.actions if a.job == "names" and a.ref}
     # (sort key, MAC, its line and the message's, how its code is kept)
     fresh: list[tuple[tuple, str, tuple[str, str], dict]] = []
@@ -2723,6 +2728,7 @@ def plan_joins(hosts: list[dict], clients: list[dict], not_stored: list[dict], n
             if not may_not_read(err):
                 raise
             plan.notes.append(f"joins: UniFi's own devices not read, so no message: {err}")
+            plan.not_done.append("joins")
             return plan
         fresh, unclear = [f for f in fresh if f[1] not in own], [u for u in unclear if u[0] not in own]
     leased: dict[str, dict] = {}
@@ -5217,6 +5223,7 @@ def skip_unifi_devices(plan: Plan, classic: UniFiClassic, official: UniFiOfficia
         devices = official.device_macs() if official else classic.device_macs()
     except ApiError as err:
         plan.notes.append(f"UniFi devices not read, so no clients added: {err}")
+        plan.not_done.append("names")
         plan.actions = [a for a in plan.actions if a.op != "create"]
         return
     for a in [a for a in plan.actions if a.op == "create" and a.payload["mac"] in devices]:
@@ -5273,9 +5280,8 @@ def run(cfg: dict, jobs: list[str], *, do_apply: bool, force: bool,
     opn, classic, official = build_clients(cfg)
     nets_api = official or classic
     total = Plan()
-    unchecked: list[str] = []                     # the jobs left out, also those that don't fail the run
     if report is not None:
-        report.update(jobs=list(jobs), plan=total, not_done=unchecked, planned=False)
+        report.update(jobs=list(jobs), plan=total, not_done=total.not_done, planned=False)
     ntfy = None
     if official:                                  # unifi.site may be the site's name or id; a wrong one stops here
         classic.site = official.short_name()
@@ -5320,7 +5326,7 @@ def run(cfg: dict, jobs: list[str], *, do_apply: bool, force: bool,
         """A job that can't be done: a note, and the other jobs go on. failed: once they are done, the
         run is an error, or it would say that all is well for as long as the job doesn't work."""
         total.notes.append(f"{job}: {why}")
-        unchecked.extend(job.split(" and "))
+        total.not_done.extend(job.split(" and "))
         if failed:
             not_done.append(f"{job}: {why}")
 
@@ -5394,7 +5400,7 @@ def run(cfg: dict, jobs: list[str], *, do_apply: bool, force: bool,
     aliases: list[dict] = []
     aliases_cfg = cfg.get("aliases", {})
     if "aliases" in jobs and cut_short(clients):
-        unchecked.append("aliases")
+        total.not_done.append("aliases")
     elif "aliases" in jobs:
         try:
             groups = classic.client_groups() if setting(aliases_cfg, "aliases", "groups") else []
@@ -5412,7 +5418,7 @@ def run(cfg: dict, jobs: list[str], *, do_apply: bool, force: bool,
         except ConfigError as err:
             total.notes.append(f"joins: no messages: {err}")
         if ntfy is None:
-            unchecked.append("joins")
+            total.not_done.append("joins")
     if ntfy:
         joins_cfg = cfg.get("joins", {})
         try:
@@ -5432,7 +5438,7 @@ def run(cfg: dict, jobs: list[str], *, do_apply: bool, force: bool,
     if "wifi" in jobs:
         if official is None:
             total.notes.append("wifi: the Wi-Fi names check needs the official API (unifi.api_key)")
-            unchecked.append("wifi")
+            total.not_done.append("wifi")
         else:
             broadcasts = None
             try:

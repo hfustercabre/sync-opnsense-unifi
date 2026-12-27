@@ -1542,6 +1542,14 @@ class Finish(Steps):
         self.setup.finish({"apply": True})
         self.assertEqual(s.read_env_file(str(panel.ENV_FILE))["SYNC_ARGS"], "--apply --only vlans")
 
+    def test_sync_args_of_the_container_stay_there(self):
+        for args, apply in (("--app", True), ("--apply --only vlans", True), ("", False)):
+            with self.subTest(args=args), mock.patch.dict(os.environ, {"SYNC_ARGS": args}):
+                self.answered()
+                self.setup.finish({"apply": apply})
+                self.assertFalse(s.read_env_file(str(panel.ENV_FILE)).get("SYNC_ARGS"))
+                panel.CONFIG.unlink()
+
     def test_a_config_made_meanwhile_is_left_alone(self):
         self.answered()
         panel.CONFIG.write_text("# mine\n")
