@@ -7628,8 +7628,21 @@ class RefusedChanges(Shapes):
             self.go("--report-fd", str(write))
         os.set_blocking(read, False)                # without a report: an error, no wait for one
         with os.fdopen(read, encoding="utf-8") as f:
-            self.assertEqual(json.load(f), {"planned": True, "applied": True, "stop": "Stopped by Ctrl-C."})
+            self.assertEqual(json.load(f), {"planned": True, "applied": True, "cut": True})
         self.assertFalse(sent.called)
+
+    def test_the_report_of_a_run_that_was_over_when_ctrl_c_came(self):
+        read, write = os.pipe()
+
+        def run(*args, report, **kwargs):
+            report.update(planned=True, applied=True)
+            return 0
+        with mock.patch.object(s, "run", run), mock.patch.object(s, "sign_out", side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            self.go("--report-fd", str(write))
+        os.set_blocking(read, False)
+        with os.fdopen(read, encoding="utf-8") as f:
+            self.assertEqual(json.load(f), {"planned": True, "applied": True})
 
     def test_the_report_names_the_jobs_not_done(self):
         # Also those that don't fail the run: the panel would show them as in sync.

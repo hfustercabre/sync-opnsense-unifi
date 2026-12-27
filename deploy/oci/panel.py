@@ -757,11 +757,12 @@ class Runner:
                    for c in data.get("changes", [])]
         why = ""
         errors = [line.removeprefix("error: ") for line in lines if line.startswith("error: ")]
-        if rc < 0 and data.get("planned") and not (errors or late or data.get("stop")):
+        cut = ["Stopped by Ctrl-C."] if data.get("cut") else []
+        if rc < 0 and data.get("planned") and not (errors or late or data.get("stop") or cut):
             rc = 0                                  # stopped while it sent its alerts: the run itself was over
         if rc:
             why = ("The run took over 5 minutes and was stopped." if late else FORCE_RE.sub("", data.get("stop", ""))
-                   or (errors or [line for line in lines if line.strip()] or [f"It ended with {rc}."])[-1])
+                   or (errors or cut or [line for line in lines if line.strip()] or [f"It ended with {rc}."])[-1])
             if not errors and not late and any(line.startswith("FAIL") for line in lines):     # --check: these say it
                 why = ""
         elif not data.get("planned"):               # --help, --version or --check in SYNC_ARGS

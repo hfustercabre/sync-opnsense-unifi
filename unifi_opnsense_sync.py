@@ -5755,7 +5755,8 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     except KeyboardInterrupt:                       # no alert, but what it made is told
         if args.report_fd is not None:
-            report["stop"] = "Stopped by Ctrl-C."
+            if rc < 0:                              # else it came after run returned: that run was over
+                report["cut"] = True
             write_report(args.report_fd, report)
         raise
     try:
