@@ -1,0 +1,1394 @@
+#!/usr/bin/env python3
+"""The container image's web page: the guided setup, what the runs did, every setting.
+
+entrypoint.sh starts it when it is wanted (--wanted says so with its exit status) and it then does the runs itself,
+one at a time, as entrypoint.sh's loop would; when it ends, that loop goes on with them.
+
+/config holds what it keeps, beside config.toml and sync.env:
+  panel.json     the password's hash, who is signed in
+  history.json   what the runs did, 90 days
+  panel.crt/.key the certificate it makes (put your own two there instead, if you have them)
+  paused         there while the runs are paused
+
+Settings, on the container or in sync.env: PANEL=on or off (unset: on without a config.toml, or once a password was
+set), PANEL_PORT (8443), PANEL_HTTP=on (no certificate: behind a proxy that has one).
+
+Standard library only.
+Technologies: python, docker.
+"""
+from __future__ import annotations
+
+import base64
+import contextlib
+import hashlib
+import hmac
+import http.server
+import json
+import os
+import re
+import secrets
+import shutil
+import signal
+import socket
+import ssl
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import tomllib
+import urllib.parse
+from collections.abc import Callable
+from http.cookies import CookieError, SimpleCookie
+from pathlib import Path
+from typing import Any, ClassVar
+
+HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(HERE), str(HERE.parent.parent)]         # in the image next to the script; in the repository two up
+import unifi_opnsense_sync as sync
+
+DIR = Path(os.environ.get("UNIFISYNC_ROOT", "") + "/config")
+CONFIG, ENV_FILE, PAUSED = DIR / "config.toml", DIR / "sync.env", DIR / "paused"
+STORE, HISTORY, CERT, KEY = DIR / "panel.json", DIR / "history.json", DIR / "panel.crt", DIR / "panel.key"
+SCRIPT = Path(sync.__file__).resolve()
+
+PASSWORD_MIN = 12
+SIGNED_IN = 7 * 86400               # seconds a sign-in lasts
+CODE_LASTS, CODE_TRIES, CODE_WAIT = 30 * 60, 5, 60          # the log's code; seconds between two new ones
+CODE_LETTERS = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"            # none that look alike
+SLOW_AFTER, SLOW = 5, 30            # wrong passwords from one address, then seconds between two tries
+KEEP_DAYS, KEEP_BYTES = 90, 4 * 1024 * 1024
+RUN_TIME, STOP_TIME = 300, 90       # as entrypoint.sh's timeout
+CERT_DAYS, CERT_RENEW = 825, 30
+MAX_BODY = 256 * 1024
+UNDONE = ".panel-new."              # files not in place yet
+MAX_AT_ONCE = 40                    # connections
+CHECK_WAIT = 60                     # seconds a check from the page waits for a run to end
+
+
+class Bad(Exception):
+    """What was asked can't be done: the page shows the text, at the field if one is named."""
+
+    def __init__(self, text: str, field: str = "", status: int = 400):
+        super().__init__(text)
+        self.field, self.status = field, status
+
+
+def log(text: str) -> None:
+    print(text, flush=True)
+
+
+# --------------------------------------------------------------------------- settings
+
+# The page's groups of settings: (key, label, help, kind, choices). Kinds: bool, number, text, secret, pick (choices:
+# value, label), tls, commas and lines (lists), map. run.*: not in config.toml but in sync.env.
+Field = tuple[str, str, str, str, tuple[tuple[str, str], ...]]
+OLD = "Only when UniFi owns the names."
+GROUPS: tuple[tuple[str, tuple[Field, ...]], ...] = (
+    ("Runs", (
+        ("run.apply", "Make changes", "Off: each run only shows what it would change.", "bool", ()),
+        ("run.minutes", "Minutes between runs", "", "number", ()),
+        (".max_changes", "Stop above this many changes", "A run that would make more stops and tells you.", "number", ()),
+        (".max_deletes", "Stop above this many deletions", "", "number", ()))),
+    ("Connections", (
+        ("opnsense.url", "OPNsense address", "A new address needs the key and secret again.", "text", ()),
+        ("opnsense.key", "OPNsense API key", "", "secret", ()),
+        ("opnsense.secret", "OPNsense API secret", "", "secret", ()),
+        ("opnsense.verify_tls", "Check OPNsense's certificate", "", "tls", ()),
+        ("unifi.url", "UniFi address", "A new address needs the key or password again.", "text", ()),
+        ("unifi.site", "UniFi site", "", "text", ()),
+        ("unifi.api_key", "UniFi API key", "", "secret", ()),
+        ("unifi.username", "UniFi local admin", "Only if the key can't read device names, or without a key.", "secret", ()),
+        ("unifi.password", "UniFi local admin's password", "", "secret", ()),
+        ("unifi.verify_tls", "Check UniFi's certificate", "", "tls", ()),
+        ("unifi.unifi_os", "UniFi's kind", "Only for a sign-in without a key.", "pick",
+         (("auto", "Ask the server"), ("true", "UniFi OS"), ("false", "Self-hosted application"))))),
+    ("Networks", (
+        ("vlans.enabled", "Keep networks in step", "", "bool", ()),
+        ("vlans.parents", "OPNsense cards with VLANs", "Separate several with commas.", "commas", ()),
+        ("vlans.exclude_tags", "VLANs to leave out", "Their numbers, with commas.", "commas", ()),
+        ("vlans.rename", "Rename in UniFi", "Uses the VLAN's description in OPNsense.", "bool", ()),
+        ("vlans.dhcp_guard", "Only allow this DHCP server", "{vlan} stands for the VLAN's number.", "commas", ()),
+        ("vlans.default_name", "UniFi's default network", "When its name differs from OPNsense's.", "pick",
+         (("off", "Do nothing"), ("warn", "Tell me"), ("rename", "Rename it"))),
+        ("vlans.default_card", "Card of the default network", "Empty: the only card above.", "text", ()),
+        ("vlans.delete_unused", "Delete unused networks", "Also ones made by hand in UniFi.", "bool", ()))),
+    ("Names", (
+        ("names.enabled", "Keep names in step", "", "bool", ()),
+        ("names.direction", "Who owns the names", "", "pick",
+         (("opnsense_to_unifi", "OPNsense"), ("unifi_to_opnsense", "UniFi"))),
+        ("names.name_from", "Name comes from", "", "pick", (("host", "Host name"), ("description", "Description"))),
+        ("names.create_missing", "Add devices UniFi hasn't seen", "", "bool", ()),
+        ("names.clear_names", "Clear names of removed entries", "", "bool", ()),
+        ("names.list_unreserved", "List devices without an entry", "", "bool", ()),
+        ("names.networks", "Networks that aren't /24", "Like 172.16.0.0/16, with commas.", "commas", ()),
+        ("names.domain", "Domain", OLD, "text", ()),
+        ("names.reserve_ip", "Reserve the current address", OLD, "bool", ()),
+        ("names.require_tag", "Only devices with this tag", OLD, "text", ()),
+        ("names.prune", "Remove entries of devices that are gone", OLD, "bool", ()))),
+    ("Aliases", (
+        ("aliases.enabled", "Make aliases from tags", "", "bool", ()),
+        ("aliases.prefix", "Alias prefix", "", "text", ()),
+        ("aliases.ignore_tag", "Tag to ignore", "", "text", ()),
+        ("aliases.groups", "Client groups to use too", "One per line.", "lines", ()))),
+    ("New devices", (
+        ("joins.enabled", "Tell me about new devices", "Needs an ntfy address under Alerts.", "bool", ()),
+        ("joins.exclude_networks", "Networks to leave out", "One per line.", "lines", ()))),
+    ("Wi-Fi", (
+        ("wifi.enabled", "Check Wi-Fi networks", "", "bool", ()),
+        ("wifi.networks", "Expected networks", "One per line: Wi-Fi name = network. The same name again for a second one.",
+         "map", ()))),
+    ("Alerts", (
+        ("alerts.ntfy_url", "ntfy address", "", "secret", ()),
+        ("alerts.ntfy_token", "ntfy token", "Only for a protected topic.", "secret", ()),
+        ("alerts.healthchecks_url", "healthchecks.io address", "", "secret", ()))),
+)
+FIELDS: dict[str, Field] = {f[0]: f for _, fields in GROUPS for f in fields}
+# The variable of sync.env each secret goes to, unless config.toml names another.
+VARIABLES = {"opnsense.key": "OPN_KEY", "opnsense.secret": "OPN_SECRET", "unifi.api_key": "UNIFI_API_KEY",
+             "unifi.username": "UNIFI_USER", "unifi.password": "UNIFI_PASS", "alerts.ntfy_url": "NTFY_URL",
+             "alerts.ntfy_token": "NTFY_TOKEN", "alerts.healthchecks_url": "HC_URL"}
+# What is sent to an address: a new address needs it again, or it would go to whoever is there.
+SENT_TO = {"opnsense.url": ("opnsense.key", "opnsense.secret"),
+           "unifi.url": ("unifi.api_key", "unifi.username", "unifi.password"), "alerts.ntfy_url": ("alerts.ntfy_token",)}
+
+
+def split_key(key: str) -> tuple[str, str]:
+    section, _, name = key.partition(".")
+    return section, name
+
+
+def as_text(kind: str, value: Any) -> Any:
+    """A setting's value as its field on the page shows it."""
+    if kind == "bool":
+        return bool(value)
+    if kind in ("pick", "tls") and isinstance(value, bool):
+        return "true" if value else "false"
+    if kind in ("commas", "lines"):
+        several = value if isinstance(value, (list, tuple)) else [value] if value else ()
+        return (", " if kind == "commas" else "\n").join(str(v) for v in several)
+    if kind == "map" and isinstance(value, dict):
+        return "\n".join(f"{name} = {net}" for name, nets in value.items()
+                         for net in (nets if isinstance(nets, (list, tuple)) else [nets]))
+    return "" if value is None else str(value)
+
+
+def from_text(key: str, given: Any) -> Any:
+    """A field's text as config.toml's value; Bad: it can't be one. check_config has the last word."""
+    _, label, _, kind, choices = FIELDS[key]
+    if kind == "bool":
+        if not isinstance(given, bool):
+            raise Bad("On or off.", key)
+        return given
+    if not isinstance(given, str):
+        raise Bad("Not text.", key)
+    text = given.strip()
+    if sync.CONTROL_RE.search(text.replace("\n", "") if kind in ("lines", "map") else text):
+        raise Bad("It holds a control character.", key)
+    if kind == "number":
+        if not re.fullmatch(r"[0-9]{1,6}", text):
+            raise Bad("A whole number, 0 or more.", key)
+        return int(text)
+    if kind in ("pick", "tls"):
+        if kind == "pick" and text not in [value for value, _ in choices]:
+            raise Bad(f"Not a choice of \u201c{label}\u201d.", key)
+        return {"true": True, "false": False}.get(text, text)
+    if kind == "commas":
+        parts = [p.strip() for p in text.split(",") if p.strip()]
+        if key == "vlans.exclude_tags":
+            if not all(re.fullmatch(r"[0-9]{1,4}", p) for p in parts):
+                raise Bad("VLAN numbers, with commas between them.", key)
+            return [int(p) for p in parts]
+        if key == "vlans.dhcp_guard" and len(parts) < 2:
+            return "".join(parts)
+        return parts
+    rows = [line.strip() for line in text.split("\n") if line.strip()]
+    if kind == "lines":
+        return rows
+    if kind == "map":
+        nets: dict[str, list[str]] = {}
+        for row in rows:
+            name, sep, net = (part.strip() for part in row.rpartition(" = "))
+            if not (sep and name and net):
+                raise Bad(f"\u201c{row[:60]}\u201d isn't \u201cWi-Fi name = network\u201d.", key)
+            nets.setdefault(name, []).append(net)
+        return {name: its[0] if len(its) == 1 else its for name, its in nets.items()}
+    return text
+
+
+# --------------------------------------------------------------------------- files
+
+def toml_value(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, dict):
+        return "{ " + ", ".join(f"{toml_value(k)} = {toml_value(v)}" for k, v in value.items()) + " }" if value else "{}"
+    if isinstance(value, (list, tuple)):
+        return "[" + ", ".join(toml_value(v) for v in value) + "]"
+    if isinstance(value, (int, float)):
+        return str(value)
+    return json.dumps(str(value), ensure_ascii=False).replace("\x7f", "\\u007f")        # as config_text
+
+
+def end_comment(line: str) -> str:
+    """The comment after a line's value, or ""."""
+    for at in (i for i, char in enumerate(line) if char == "#"):
+        with contextlib.suppress(tomllib.TOMLDecodeError):
+            tomllib.loads(line[:at])
+            return line[at:]
+    return ""
+
+
+def edit_toml(text: str, changes: dict[tuple[str, str], Any]) -> str:
+    """config.toml with these values, each on its key's line; comments stay. Where that doesn't give the same settings
+    (a value over several lines, say), the file is written anew, without its comments."""
+    want = tomllib.loads(text)
+    lines = text.split("\n")
+    for (section, key), value in changes.items():
+        (want.setdefault(section, {}) if section else want)[key] = value
+        at = 0
+        if section:
+            header = re.compile(rf"\s*\[\s*{re.escape(section)}\s*\]\s*(#.*)?")
+            at = next((i + 1 for i, line in enumerate(lines) if header.fullmatch(line)), 0)
+            if not at:
+                lines += [f"[{section}]", ""]
+                at = len(lines) - 1
+        end = next((i for i in range(at, len(lines)) if re.match(r"\s*\[", lines[i])), len(lines))
+        new = f"{key} = {toml_value(value)}"
+        for start in ("", r"#\s*"):                        # its line, else one that is commented out
+            found = next((i for i in range(at, end) if re.match(rf"\s*{start}{re.escape(key)}\s*=", lines[i])), None)
+            if found is not None:
+                comment = end_comment(re.sub(r"^\s*#\s*", "", lines[found]) if start else lines[found])
+                lines[found] = f"{new.ljust(36)} {comment}" if comment else new
+                break
+        else:
+            while end > at and not lines[end - 1].strip():
+                end -= 1
+            lines.insert(end, new)
+    edited = "\n".join(lines)
+    with contextlib.suppress(tomllib.TOMLDecodeError):
+        if tomllib.loads(edited) == want:
+            return edited
+    tables = {k: v for k, v in want.items() if isinstance(v, dict)}
+    plain = [f"{k} = {toml_value(v)}" for k, v in want.items() if k not in tables]
+    for section, its in tables.items():
+        plain += ["", f"[{section}]", *(f"{k} = {toml_value(v)}" for k, v in its.items())]
+    return "\n".join(plain) + "\n"
+
+
+def edit_env(text: str, changes: dict[str, str]) -> str:
+    """sync.env with these values, each on its variable's line (all of them, when it is there twice)."""
+    lines = text.split("\n")
+    for name, value in changes.items():
+        for start in ("", r"#\s*"):
+            found = [i for i, line in enumerate(lines) if re.match(rf"[ \t]*{start}{re.escape(name)}[ \t]*=", line)]
+            if found:
+                for i in found:
+                    lines[i] = f"{name}={value}"
+                break
+        else:
+            while lines and not lines[-1].strip():
+                lines.pop()
+            lines += [f"{name}={value}", ""]
+    return "\n".join(lines)
+
+
+def write_file(path: Path, text: str, mode: int = 0o600, keep: bool = False) -> None:
+    """Writes it beside the old one, then swaps it in. keep: the old one stays as <name>.panel.bak."""
+    fd, new = tempfile.mkstemp(prefix=f"{UNDONE}{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            os.fchmod(f.fileno(), mode)
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        if keep and path.exists():
+            write_file(path.with_name(path.name + ".panel.bak"), path.read_text(encoding="utf-8"), mode)
+        os.replace(new, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.remove(new)
+        raise
+
+
+def read_json(path: Path) -> dict[str, Any]:
+    """A file of ours; one that is missing or broken counts as empty."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as err:
+        log(f"panel: {path.name} can't be read ({err}): started anew")
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def env_file() -> dict[str, str]:
+    """sync.env's values; none while it can't be read (a run says why)."""
+    try:
+        return sync.read_env_file(str(ENV_FILE))
+    except (OSError, sync.ConfigError):
+        return {}
+
+
+def variable(name: str) -> str:
+    """Set on the container, else in sync.env."""
+    return os.environ[name] if name in os.environ else env_file().get(name, "")
+
+
+def switched(name: str) -> bool | None:
+    value = variable(name).strip().lower()
+    return True if value in ("on", "1", "true", "yes") else False if value in ("off", "0", "false", "no") else None
+
+
+def wanted() -> bool:
+    asked = switched("PANEL")
+    if asked is not None:
+        return asked
+    return not CONFIG.exists() or bool(read_json(STORE).get("hash"))
+
+
+# --------------------------------------------------------------------------- who may use it
+
+def password_hash(password: str, salt: bytes) -> str:
+    return hashlib.scrypt(password.encode(), salt=salt, n=2**14, r=8, p=5, dklen=32).hex()
+
+
+class Door:
+    """The password, the log's one-time code, and who is signed in."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.hashing = threading.Lock()             # one at a time: a hash takes memory and time on purpose
+        self.store = read_json(STORE)
+        self.code, self.code_ends, self.code_tries, self.code_made = "", 0.0, 0, float("-inf")
+        self.wrong: dict[str, tuple[int, float]] = {}
+
+    @property
+    def has_password(self) -> bool:
+        return bool(self.store.get("hash"))
+
+    def _save(self) -> None:
+        write_file(STORE, json.dumps(self.store))
+
+    def new_code(self, why: str) -> bool:
+        """Prints a new code, at most one a minute."""
+        with self.lock:
+            now = time.monotonic()
+            if now - self.code_made < CODE_WAIT:
+                return False
+            self.code = "".join(secrets.choice(CODE_LETTERS) for _ in range(8))
+            self.code_made, self.code_ends, self.code_tries = now, now + CODE_LASTS, CODE_TRIES
+        log(f"{why}: {self.code[:4]}-{self.code[4:]} (for {CODE_LASTS // 60} minutes)")
+        return True
+
+    def set_password(self, code: str, password: str) -> str:
+        """With the log's code; the session of who set it. All others end."""
+        if len(password) < PASSWORD_MIN:
+            raise Bad(f"At least {PASSWORD_MIN} characters.", "password")
+        if len(password) > 1000:
+            raise Bad("At most 1,000 characters.", "password")
+        plain = re.sub(r"[^A-Z0-9]", "", code.upper())
+        with self.lock:
+            if not self.code or time.monotonic() > self.code_ends:
+                raise Bad("This code is no longer valid. Print a new one.", "code")
+            if not hmac.compare_digest(plain.encode(), self.code.encode()):
+                self.code_tries -= 1
+                left = self.code_tries
+                if left <= 0:
+                    self.code = ""
+            else:
+                self.code, left = "", -1
+        if left == 0:
+            raise Bad("Wrong code, and no tries left. Print a new one.", "code")
+        if left > 0:
+            raise Bad(f"Wrong code. {left} {'try' if left == 1 else 'tries'} left.", "code")
+        salt = secrets.token_bytes(16)
+        with self.hashing:
+            hashed = password_hash(password, salt)
+        with self.lock:
+            self.store.update(salt=salt.hex(), hash=hashed, signed_in={})
+            self.wrong.clear()
+        log("panel: password set")
+        return self._session()
+
+    def sign_in(self, password: str, address: str) -> str:
+        with self.lock:
+            count, last = self.wrong.get(address, (0, 0.0))
+            wait = last + SLOW - time.monotonic() if count >= SLOW_AFTER else 0
+            if wait > 0:
+                raise Bad(f"Too many wrong passwords. Try again in {int(wait) + 1} seconds.", "password", 429)
+            # Counted before the slow part, so that tries sent together count too.
+            if len(self.wrong) > 1000:
+                self.wrong.clear()
+            self.wrong[address] = count + 1, time.monotonic()
+            salt, hashed = self.store.get("salt", ""), self.store.get("hash", "")
+        with self.hashing:
+            right = bool(hashed) and hmac.compare_digest(password_hash(password[:1000], bytes.fromhex(salt)), hashed)
+        if not right:
+            raise Bad("Wrong password.", "password", 403)
+        with self.lock:
+            self.wrong.pop(address, None)
+        return self._session()
+
+    def _session(self) -> str:
+        token = secrets.token_urlsafe(32)
+        with self.lock:
+            now = time.time()
+            its = {k: end for k, end in self.store.get("signed_in", {}).items() if end > now}
+            its[hashlib.sha256(token.encode()).hexdigest()] = now + SIGNED_IN
+            self.store["signed_in"] = dict(sorted(its.items(), key=lambda kv: kv[1])[-50:])
+            self._save()
+        return token
+
+    def knows(self, token: str) -> bool:
+        with self.lock:
+            end = self.store.get("signed_in", {}).get(hashlib.sha256(token.encode()).hexdigest(), 0)
+        return bool(token) and self.has_password and end > time.time()
+
+    def sign_out(self, token: str) -> None:
+        with self.lock:
+            if self.store.get("signed_in", {}).pop(hashlib.sha256(token.encode()).hexdigest(), None):
+                self._save()
+
+
+# --------------------------------------------------------------------------- the runs
+
+FORCE_RE = re.compile(r" (Check the list, then re-run|Re-run) with --force if that is intended")
+
+
+class History:
+    """What the runs did, newest first: one entry each, runs in a row that ended the same way counted in one."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        data = read_json(HISTORY)
+        entries, recent = (its if isinstance(its := data.get(key), list) else [] for key in ("entries", "recent"))
+        self.entries: list[dict[str, Any]] = [e for e in entries if isinstance(e, dict) and {"t", "kind"} <= e.keys()]
+        self.recent: list[list[Any]] = [r for r in recent if isinstance(r, list) and len(r) == 2]
+        last = data.get("last")
+        self.last: dict[str, Any] | None = last if isinstance(last, dict) and "t" in last else None
+        self.rev = 0
+
+    @staticmethod
+    def _same(old: dict[str, Any], new: dict[str, Any]) -> bool:
+        return new["kind"] != "changed" and all(old.get(k) == new.get(k) for k in ("kind", "why", "changes"))
+
+    def add(self, result: dict[str, Any]) -> None:
+        with self.lock:
+            now = result["t"]
+            entry: dict[str, Any] = {k: result[k] for k in (("t", "kind") if result["kind"] == "quiet" else
+                                            ("t", "took", "kind", "why", "changes", "log")) if k in result}
+            if self.entries and self._same(self.entries[0], entry):
+                first = self.entries[0]
+                self.entries[0] = {**entry, "t": first["t"], "to": now, "n": first.get("n", 1) + 1}
+            else:
+                self.entries.insert(0, entry)
+            self.last = {k: v for k, v in result.items() if k != "log"}
+            self.recent = [r for r in self.recent if r[0] > now - 86400] + [[now, result["kind"]]]
+            self.entries = [e for e in self.entries if e.get("to", e["t"]) > now - KEEP_DAYS * 86400]
+            text = self._text()
+            while len(text) > KEEP_BYTES and len(self.entries) > 1:
+                del self.entries[-max(1, len(self.entries) // 10):]
+                text = self._text()
+            self.rev += 1
+            try:
+                write_file(HISTORY, text)
+            except OSError as err:
+                log(f"panel: history.json can't be written: {err}")
+
+    def _text(self) -> str:
+        return json.dumps({"last": self.last, "recent": self.recent, "entries": self.entries}, ensure_ascii=False)
+
+
+class Runner:
+    """Does the runs, one at a time, as entrypoint.sh's loop does; and the page's checks between them."""
+
+    def __init__(self) -> None:
+        self.history = History()
+        self.one = threading.Lock()                 # held by the run or check that is going on
+        self.wake = threading.Event()
+        self.stopping = threading.Event()
+        self.asked = ""                             # what the page asked for: run, dry, apply, force
+        self.running = ""
+        self.next = time.time()
+        self.child: subprocess.Popen[bytes] | None = None
+        self.said = ""
+
+    # What it goes by, read again each time: a change needs no restart.
+    @staticmethod
+    def minutes() -> float | None:
+        value = variable("SYNC_INTERVAL") or "600"
+        return int(value) / 60 if re.fullmatch(r"[0-9]{1,9}", value) and int(value) else None
+
+    def problem(self) -> str:
+        if not CONFIG.exists():
+            return "No config.toml in /config yet."
+        return "" if self.minutes() else "SYNC_INTERVAL must be a number of seconds over 0: no runs until it is"
+
+    def ask(self, what: str) -> None:
+        if problem := self.problem():
+            raise Bad(problem)
+        self.asked = what
+        self.wake.set()
+
+    def pause(self, on: bool) -> None:
+        if on:
+            write_file(PAUSED, "Runs are paused in the panel. Delete this file to go on.\n")
+        else:
+            PAUSED.unlink(missing_ok=True)
+            self.next = time.time()
+            self.wake.set()
+
+    def loop(self) -> None:
+        """Until stop(), or the panel is no longer wanted."""
+        while not self.stopping.is_set() and wanted():
+            problem = self.problem()
+            if problem and problem != self.said and CONFIG.exists():
+                log(problem)
+            self.said = problem
+            what, self.asked = self.asked, ""
+            self.next = min(self.next, time.time() + (self.minutes() or 10) * 60)      # a shorter interval, a clock set back
+            if not problem and (what or (time.time() >= self.next and not PAUSED.exists())):
+                try:
+                    self._scheduled(what or "run")
+                except OSError as err:              # no process or memory left: the next one may do
+                    log(f"panel: the run didn't start: {err}")
+                    self.next = time.time() + 60
+                continue
+            left = self.next - time.time()
+            self.wake.wait(min(max(left, 0.2), 5) if not problem and not PAUSED.exists() else 5)
+            self.wake.clear()
+
+    def _scheduled(self, what: str) -> None:
+        with self.one:
+            if self.stopping.is_set():
+                return
+            log(time.strftime("%Y-%m-%d %H:%M:%S %Z"))
+            self.running = what
+            try:
+                result = self._run(self._options(what), echo=True)
+                if result["killed"]:
+                    return
+                self.history.add({k: v for k, v in result.items() if k not in ("rc", "killed", "lines")})
+            finally:
+                self.running = ""
+                if what != "dry" or time.time() > self.next:
+                    self.next = time.time() + (self.minutes() or 10) * 60
+
+    @staticmethod
+    def _options(what: str) -> list[str]:
+        words = sync.sync_args_words(variable("SYNC_ARGS"))
+        if what == "run":
+            return words
+        only = sync.DEFAULT_JOBS
+        with contextlib.suppress(SystemExit), contextlib.redirect_stderr(None):
+            only = sync.arg_parser().parse_args(words).only
+        return ["--only", only, *{"dry": ["--no-alerts"], "apply": ["--apply"], "force": ["--apply", "--force"]}[what]]
+
+    def check(self, config: str, values: dict[str, str], *modes: str) -> list[dict[str, Any]]:
+        """Runs with this config.toml and these variables in place of sync.env's, for the page: nothing is changed, sent or
+        kept. modes: --check, or "" for a dry run; the first that fails is the last."""
+        if not self.one.acquire(timeout=CHECK_WAIT):
+            raise Bad("A run is going on. Try again when it is done.", status=409)
+        try:
+            fd, name = tempfile.mkstemp(prefix=UNDONE, dir=DIR)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write(config)
+                results = []
+                for mode in modes:
+                    results.append(self._run([mode] if mode else ["--no-alerts"], name, {**values, **os.environ}))
+                    if results[-1]["rc"]:
+                        break
+                return results
+            finally:
+                os.remove(name)
+        finally:
+            self.one.release()
+
+    def _run(self, options: list[str], config: str = "", env: dict[str, str] | None = None,
+             echo: bool = False) -> dict[str, Any]:
+        """One run of the script: what it did, for the history. config, env: not /config's own."""
+        started, t0 = time.time(), time.monotonic()
+        read, write = os.pipe()
+        cmd = [sys.executable, str(SCRIPT), "-c", config or str(CONFIG), "--run-as", "nobody", "--report-fd", str(write)]
+        if not config and ENV_FILE.exists():
+            cmd += ["--env-file", str(ENV_FILE)]
+        try:
+            child = subprocess.Popen([*cmd, *options], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                     stderr=subprocess.STDOUT, pass_fds=(write,), env=env)
+        except BaseException:
+            os.close(read)
+            raise
+        finally:
+            os.close(write)
+        self.child = child
+        lines: list[str] = []
+        report: list[bytes] = []
+
+        def listen() -> None:
+            assert child.stdout
+            for raw in child.stdout:
+                line = raw.decode(errors="replace").rstrip("\n")
+                lines.append(line)
+                if echo:
+                    log(line)
+
+        def collect() -> None:
+            with os.fdopen(read, "rb") as f:
+                report.append(f.read())
+        threads = [threading.Thread(target=t, daemon=True) for t in (listen, collect)]
+        for t in threads:
+            t.start()
+        if self.stopping.is_set():                  # stop() came before self.child was set
+            child.terminate()
+        late = False
+        try:
+            child.wait(RUN_TIME)
+        except subprocess.TimeoutExpired:
+            late = not self.stopping.is_set()
+            child.terminate()
+            try:
+                child.wait(STOP_TIME)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+        for t in threads:
+            t.join(5)
+        self.child = None
+        if late and echo:
+            log("stopped: the run took over 5 minutes")
+        try:
+            data = json.loads(b"".join(report) or b"{}")
+        except ValueError:
+            data = {}
+        return self._result(started, time.monotonic() - t0, child.returncode, lines, data, late)
+
+    def _result(self, started: float, took: float, rc: int, lines: list[str], data: dict[str, Any],
+                late: bool) -> dict[str, Any]:
+        applied = bool(data.get("applied"))
+        changes = [{k: c[k] for k in ("job", "op", "text", "lines") if c.get(k)} | ({"left": 1} if applied and not c["made"] else {})
+                   for c in data.get("changes", [])]
+        why = ""
+        if rc:
+            errors = [line.removeprefix("error: ") for line in lines if line.startswith("error: ")]
+            why = ("The run took over 5 minutes and was stopped." if late else FORCE_RE.sub("", data.get("stop", ""))
+                   or (errors or [line for line in lines if line.strip()] or [f"It ended with {rc}."])[-1])
+        made = sum("left" not in c for c in changes) if applied else 0
+        kind = "failed" if rc else "changed" if made else "waiting" if changes else "quiet"
+        return {"t": int(started), "took": round(took, 1), "kind": kind, "why": why[:2000], "changes": changes[:500],
+                "more": max(0, len(changes) - 500), "limit": rc == 2 and "--force" in data.get("stop", ""),
+                "applied": applied, "planned": bool(data.get("planned")), "notes": data.get("notes", [])[:200],
+                "jobs": data.get("jobs", []),
+                "not_done": [job for text in data.get("not_done", []) for job in text.partition(":")[0].split(" and ")],
+                "log": "\n".join(lines)[-8000:], "rc": rc, "killed": self.stopping.is_set() and rc != 0, "lines": lines}
+
+    def stop(self) -> None:
+        """A run in progress finishes its reloads first."""
+        self.stopping.set()
+        self.wake.set()
+        if child := self.child:
+            with contextlib.suppress(ProcessLookupError):
+                child.terminate()
+
+
+# --------------------------------------------------------------------------- the settings page
+
+class Settings:
+    """config.toml and sync.env as the page shows and changes them."""
+
+    def __init__(self, runner: Runner) -> None:
+        self.runner, self.lock = runner, threading.Lock()
+
+    @staticmethod
+    def config() -> dict[str, Any]:
+        try:
+            return tomllib.loads(CONFIG.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError) as err:
+            raise Bad(f"config.toml can't be read: {err}") from err
+
+    @staticmethod
+    def _value(cfg: dict[str, Any], key: str) -> Any:
+        section, name = split_key(key)
+        its = cfg.get(section, {}) if section else cfg
+        return its.get(name, sync.CONFIG_KEYS[section, name].default) if isinstance(its, dict) else None
+
+    @staticmethod
+    def _variable(cfg: dict[str, Any], key: str) -> tuple[str, str | None]:
+        """The variable a secret is or would be in, and its value now; None: none."""
+        value = Settings._value(cfg, key)
+        if isinstance(value, str) and value.startswith("env:"):
+            name = value[4:]
+            return name, os.environ.get(name, env_file().get(name)) or None
+        return VARIABLES[key], value or None
+
+    @staticmethod
+    def _locked(cfg: dict[str, Any], key: str) -> str:
+        """The container's variable that wins over what the page could write, or ""."""
+        if split_key(key)[0] == "run":
+            name = "SYNC_ARGS" if key == "run.apply" else "SYNC_INTERVAL"
+        elif key in VARIABLES:
+            name = Settings._variable(cfg, key)[0]
+        else:
+            return ""
+        return name if name in os.environ else ""
+
+    def show(self) -> dict[str, Any]:
+        """Every setting, but of a secret only whether it is set."""
+        cfg = self.config()
+        minutes = self.runner.minutes()
+
+        def one(field: Field) -> dict[str, Any]:
+            key, label, help_, kind, choices = field
+            out: dict[str, Any] = {"key": key, "label": label, "help": help_, "kind": kind, "choices": choices}
+            if locked := self._locked(cfg, key):
+                out["locked"] = locked
+            if key == "run.apply":
+                return out | {"value": sync.sync_args_apply(variable("SYNC_ARGS"))}
+            if key == "run.minutes":
+                return out | {"value": f"{minutes:g}" if minutes else ""}
+            if kind == "secret":
+                return out | {"set": self._variable(cfg, key)[1] is not None}
+            return out | {"value": as_text(kind, self._value(cfg, key))}
+        return {"groups": [{"name": name, "fields": [one(f) for f in fields]} for name, fields in GROUPS]}
+
+    def changed(self, given: Any) -> tuple[str, dict[str, str], str]:
+        """config.toml's and sync.env's text with these changes, and sync.env's values; Bad: they can't be."""
+        if not isinstance(given, dict) or not given or not all(k in FIELDS for k in given):
+            raise Bad("Nothing to change.")
+        cfg = self.config()
+        text = CONFIG.read_text(encoding="utf-8")
+        try:
+            env_text = ENV_FILE.read_text(encoding="utf-8")
+            sync.read_env_file(str(ENV_FILE))
+        except FileNotFoundError:
+            env_text = ""
+        except (OSError, ValueError, sync.ConfigError) as err:
+            raise Bad(f"sync.env can't be read: {err}") from err
+        config: dict[tuple[str, str], Any] = {}
+        env: dict[str, str] = {}
+        for key, value in given.items():
+            if locked := self._locked(cfg, key):
+                raise Bad(f"{locked} is set on the container: change it there.", key)
+            if key == "run.apply":
+                env["SYNC_ARGS"] = self._sync_args(from_text(key, value))
+            elif key == "run.minutes":
+                if not isinstance(value, str) or not re.fullmatch(r"[0-9]{1,5}([.][0-9]{1,3})?", value.strip()) \
+                        or round(float(value) * 60) < 60:
+                    raise Bad("A number of minutes, 1 or more.", key)
+                env["SYNC_INTERVAL"] = str(round(float(value) * 60))
+            elif FIELDS[key][3] == "secret":
+                name = self._variable(cfg, key)[0]
+                env[name] = secret(key, value)
+                if self._value(cfg, key) != f"env:{name}":
+                    config[split_key(key)] = f"env:{name}"
+            else:
+                new = from_text(key, value)
+                if key in ("opnsense.url", "unifi.url"):
+                    new = address(new, key)
+                config[split_key(key)] = new
+        self._sent_elsewhere(cfg, given, config)
+        try:
+            new_text = edit_toml(text, config) if config else text
+            new_cfg = tomllib.loads(new_text)
+            sync.check_config(new_cfg)
+            sync.check_settings(new_cfg, [j for j in sync.JOBS if sync.job_enabled(new_cfg, j)])
+        except (sync.ConfigError, tomllib.TOMLDecodeError) as err:
+            raise Bad(str(err).removeprefix("config: ")) from err
+        new_env = edit_env(env_text, env) if env else env_text
+        values = {**env_file(), **env}
+        return new_text, values, new_env
+
+    def _sent_elsewhere(self, cfg: dict[str, Any], given: dict[str, Any], config: dict[tuple[str, str], Any]) -> None:
+        """A new address gets no key that was typed for the old one: whoever has the password could read it there."""
+        for key, its in SENT_TO.items():
+            unchanged = split_key(key) in config and config[split_key(key)] == self._value(cfg, key)
+            if not given.get(key) or unchanged:
+                continue
+            for secret_key in its:
+                if self._variable(cfg, secret_key)[1] is not None and secret_key not in given:
+                    if locked := self._locked(cfg, secret_key):
+                        raise Bad(f"{locked} is set on the container: change the address in config.toml.", key)
+                    raise Bad(f"A new address needs \u201c{FIELDS[secret_key][1]}\u201d again.", secret_key)
+
+    @staticmethod
+    def _sync_args(apply: bool) -> str:
+        words = [w for w in sync.sync_args_words(variable("SYNC_ARGS")) if w != "--apply"]
+        if sync.sync_args_apply(" ".join(words)):
+            raise Bad("SYNC_ARGS in sync.env has --apply in short: write it whole, or take it out there.", "run.apply")
+        return " ".join(["--apply", *words] if apply else words)
+
+    def check(self, given: Any) -> dict[str, Any]:
+        """What the next run would do with these changes."""
+        config, values, _ = self.changed(given)
+        return shown(self.runner.check(config, values, "")[-1])
+
+    def save(self, given: Any) -> None:
+        with self.lock:
+            config, _, env = self.changed(given)
+            if not ENV_FILE.exists() or env != ENV_FILE.read_text(encoding="utf-8"):
+                write_file(ENV_FILE, env, keep=True)
+            if config != CONFIG.read_text(encoding="utf-8"):
+                write_file(CONFIG, config, stat.S_IMODE(CONFIG.stat().st_mode), keep=True)     # it can hold keys
+        log(f"panel: settings changed: {', '.join(sorted(k.strip('.') for k in given))}")
+        self.runner.wake.set()
+
+
+def shown(result: dict[str, Any]) -> dict[str, Any]:
+    """A check's result, for the page."""
+    return {k: result[k] for k in ("kind", "why", "changes", "more", "limit", "notes")} | {
+        "fails": [re.sub(r"^FAIL\s*", "", line) for line in result["lines"] if line.startswith("FAIL")]}
+
+
+def secret(key: str, value: Any, empty_ok: bool = True) -> str:
+    """A typed key, password or alert address, as sync.env can hold it."""
+    if not isinstance(value, str) or not (value.strip() or empty_ok):
+        raise Bad("Fill this in.", key)
+    text = value.strip()
+    if problem := sync.env_problem(text):
+        raise Bad(f"It can't hold {problem}.", key)
+    if text and not text.isascii() and key in ("unifi.api_key", "alerts.ntfy_token"):
+        raise Bad("Only plain letters, digits and signs.", key)
+    if text and key in ("alerts.ntfy_url", "alerts.healthchecks_url"):
+        text, wrong = sync.alert_answer(text, topic=key == "alerts.ntfy_url")
+        if wrong:
+            raise Bad(f"This address {wrong}.", key)
+    return text
+
+
+def address(value: Any, key: str) -> str:
+    """A typed server address, https:// added when missing."""
+    if not isinstance(value, str) or not value.strip():
+        raise Bad("Fill this in.", key)
+    url, problem = sync.alert_answer(value)
+    if problem:
+        raise Bad(f"This address {problem}.", key)
+    return url
+
+
+# --------------------------------------------------------------------------- the first setup
+
+class Setup:
+    """The guided setup's answers, kept here (keys never go back to the page) and written at its end."""
+
+    def __init__(self, runner: Runner) -> None:
+        self.runner, self.lock = runner, threading.Lock()
+        self.opn: dict[str, Any] = {}
+        self.unifi: dict[str, Any] = {}
+        self.jobs: dict[str, Any] = {}
+        self.alerts: dict[str, Any] | None = None
+
+    def show(self) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        if self.opn:
+            out["opnsense"] = {k: self.opn[k] for k in ("url", "certificate", "cards")}
+        if self.unifi:
+            out["unifi"] = {k: self.unifi[k] for k in ("url", "certificate", "site", "sites", "reads_names")} | {
+                "key": bool(self.unifi["key"]), "admin": bool(self.unifi["user"])}
+        if self.jobs:
+            out["jobs"] = self.jobs
+        if self.alerts is not None:
+            out["alerts"] = {"ntfy": bool(self.alerts["ntfy"]), "token": bool(self.alerts["token"]),
+                             "joins": self.alerts["joins"], "hc": bool(self.alerts["hc"])}
+        return out
+
+    @staticmethod
+    def _reach(server: str, given: dict[str, Any], key: str) -> tuple[str, str]:
+        """The address, and why its certificate isn't checked ("" = it is)."""
+        url = sync.https_address(server, address(given.get("url"), key))
+        try:
+            return url, sync.certificate_problem(url) if url.lower().startswith("https://") else "no https"
+        except sync.Unreachable as err:
+            raise Bad(sync.not_reached(url, err), key) from err
+
+    @staticmethod
+    def _own(key: str, value: str) -> str:
+        if (name := VARIABLES[key]) in os.environ and os.environ[name] != value:
+            raise Bad(f"{name} is set on the container and wins: take it out there first.", key)
+        return value
+
+    def opnsense(self, given: dict[str, Any]) -> None:
+        with self.lock:
+            url, problem = self._reach("OPNsense", given, "opnsense.url")
+            key, sec = (self._own(k, secret(k, given.get(n), empty_ok=False))
+                        for k, n in (("opnsense.key", "key"), ("opnsense.secret", "secret")))
+            opn = sync.OPNsense(url, key, sec, not problem)
+            try:
+                status, data = sync.opn_answer(opn, "GET", sync.OPN_PROBES["vlans"][0])
+            except sync.ApiError as err:
+                raise Bad(sync.not_reached(url, err), "opnsense.url") from err
+            if status == 401:
+                raise Bad("OPNsense refused this key and secret. Paste both again.", "opnsense.secret")
+            if status not in (200, 403):
+                raise Bad(f"{url} answered HTTP {status}; {sync.unless_busy(status, 'is it OPNsense?')}", "opnsense.url")
+            if status == 200 and not (isinstance(data, dict) and isinstance(data.get("rows"), list)):
+                raise Bad(f"{url}: not an OPNsense answer.", "opnsense.url")
+            cards, vlans, on = sync.parent_choices(opn)
+            self.opn = {"url": url, "certificate": problem, "key": key, "secret": sec,
+                        "cards": [{"id": card, "text": sync.printable(text), "on": i in on,
+                                   "vlans": [sync.printable(v) for v in vlans[i]] if vlans else []}
+                                  for i, (card, text) in enumerate(cards)]}
+            self.jobs = {}
+
+    def unifi_(self, given: dict[str, Any]) -> None:
+        with self.lock:
+            try:
+                self._unifi(given)
+            finally:
+                sync.sign_out()
+
+    def _unifi(self, given: dict[str, Any]) -> None:
+        key = secret("unifi.api_key", given.get("key") or "")
+        if given.get("keep") and self.unifi.get("key"):         # a local admin beside the key it has
+            url, problem, key = self.unifi["url"], self.unifi["certificate"], self.unifi["key"]
+        else:
+            url, problem = self._reach("UniFi", given, "unifi.url")
+        user = password = ""
+        if given.get("user") or not key:
+            if "user" not in given:
+                raise Bad("Fill this in.", "unifi.api_key")
+            user, password = (secret(k, given.get(n), empty_ok=False)
+                              for k, n in (("unifi.username", "user"), ("unifi.password", "password")))
+        for name, value in (("unifi.api_key", key), ("unifi.username", user), ("unifi.password", password)):
+            self._own(name, value)
+        try:
+            sites = self._sites(url, key, user, password, not problem)
+        except sync.LoginError as err:
+            raise Bad(f"{': '.join(sync.login_problem(err, url))}.", "unifi.password") from err
+        except sync.ApiError as err:
+            raise Bad(sync.not_reached(url, err), "unifi.url") from err
+        if not sites:
+            raise Bad("UniFi: no sites found.", "unifi.url")
+        found = {"url": url, "certificate": problem, "key": key, "user": user, "password": password, "sites": sites,
+                 "site": sites[0][0]}
+        found["reads_names"] = self._reads_names(found)
+        self.unifi = found
+
+    @staticmethod
+    def _sites(url: str, key: str, user: str, password: str, verify: bool) -> list[tuple[str, str]]:
+        if not key:
+            classic = sync.UniFiClassic(url, site="default", api_key=None, username=user, password=password, unifi_os="auto",
+                                        verify_tls=verify)
+            classic.login()
+            rows = [(s.get("name") or "", s.get("desc") or s.get("name") or "") for s in classic.sites()]
+        else:
+            official = sync.UniFiOfficial(url, key, site="default", verify_tls=verify)
+            status, version = sync.unifi_version(official)
+            if status in (401, 403):
+                raise Bad("UniFi refused this key. Paste it again.", "unifi.api_key")
+            if status != 200 or version is None:
+                raise Bad(f"{url}: {sync.unless_busy(status, 'not a UniFi OS answer')}.", "unifi.url")
+            rows = [(s.get("internalReference") or s.get("id") or "", s.get("name") or "") for s in sync.checked_rows(
+                official._paged("sites"), "UniFi official API GET sites", ("internalReference", "id", "name"))]
+        return [(ref, sync.printable(name)) for ref, name in rows if ref]
+
+    @staticmethod
+    def _reads_names(u: dict[str, Any]) -> bool:
+        """Whether its sign-in may read the devices' names; a local admin's must."""
+        classic = sync.UniFiClassic(u["url"], site=u["site"], api_key=None if u["user"] else u["key"],
+                                    username=u["user"] or None, password=u["password"] or None,
+                                    unifi_os=True if u["key"] else "auto", verify_tls=not u["certificate"])
+        try:
+            classic.known_clients()
+        except sync.LoginError as err:
+            raise Bad(f"{': '.join(sync.login_problem(err, u['url']))}.", "unifi.password") from err
+        except sync.ApiError as err:
+            if err.status not in (401, 403):
+                raise Bad(f"UniFi: {err}", "unifi.url") from err
+            if u["user"]:
+                raise Bad("This admin can't read device names: give it Site Admin on this site.", "unifi.password") from err
+            return False
+        return True
+
+    def site(self, given: dict[str, Any]) -> None:
+        with self.lock:
+            if not self.unifi or given.get("site") not in [ref for ref, _ in self.unifi["sites"]]:
+                raise Bad("No such site.")
+            try:
+                self.unifi["reads_names"] = self._reads_names({**self.unifi, "site": given["site"]})
+            finally:
+                sync.sign_out()
+            self.unifi["site"] = given["site"]
+
+    def what(self, given: dict[str, Any]) -> None:
+        if not self.opn or not self.unifi:
+            raise Bad("Connect OPNsense and UniFi first.")
+        on = {name: given.get(name) is True for name in ("vlans", "names", "aliases")}
+        parents = given.get("parents")
+        if not any(on.values()):
+            raise Bad("Pick at least one.")
+        if not isinstance(parents, list) or not all(isinstance(p, str) and p.strip() and not sync.CONTROL_RE.search(p)
+                                                    for p in parents):
+            raise Bad("Pick the cards.")
+        if on["vlans"] and not parents:
+            raise Bad("Pick the card that carries the VLANs.", "parents")
+        if (on["names"] or on["aliases"]) and not self.unifi["reads_names"]:
+            raise Bad("This UniFi key can't read device names. Names and Aliases also need a local admin.", "admin")
+        self.jobs = {**on, "parents": [p.strip() for p in parents] if on["vlans"] else []}
+
+    def tell(self, given: dict[str, Any]) -> None:
+        old = self.alerts or {"ntfy": "", "token": "", "hc": ""}
+        new: dict[str, Any] = {}
+        for name, key in (("ntfy", "alerts.ntfy_url"), ("token", "alerts.ntfy_token"), ("hc", "alerts.healthchecks_url")):
+            # Not sent: as it was. The page never had it.
+            new[name] = self._own(key, secret(key, given[name])) if name in given else old[name]
+        if new["ntfy"] != old["ntfy"] and old["token"] and "token" not in given:
+            new["token"] = ""
+        new["joins"] = given.get("joins") is True and bool(new["ntfy"])
+        if new["joins"] and not self.unifi.get("reads_names"):
+            raise Bad("This UniFi key can't read device names: new devices need a local admin.", "admin")
+        self.alerts = new
+
+    def _files(self) -> tuple[str, dict[str, str]]:
+        if not (self.opn and self.unifi and self.jobs and self.alerts is not None):
+            raise Bad("The setup isn't complete.")
+        o, u, a = self.opn, self.unifi, self.alerts
+        text = sync.config_text({"opn_url": o["url"], "opn_verify": not o["certificate"], "unifi_url": u["url"],
+                                 "unifi_verify": not u["certificate"], "site": u["site"], "api_key": bool(u["key"]),
+                                 "login": bool(u["user"]), **self.jobs, "joins": a["joins"], "ntfy": bool(a["ntfy"]),
+                                 "hc": bool(a["hc"])})
+        if a["token"]:
+            text = edit_toml(text, {("alerts", "ntfy_token"): "env:NTFY_TOKEN"})
+        env = {"OPN_KEY": o["key"], "OPN_SECRET": o["secret"], "UNIFI_API_KEY": u["key"], "UNIFI_USER": u["user"],
+               "UNIFI_PASS": u["password"], "NTFY_URL": a["ntfy"], "NTFY_TOKEN": a["token"], "HC_URL": a["hc"]}
+        return text, {k: v for k, v in env.items() if v}
+
+    def dry(self) -> dict[str, Any]:
+        text, env = self._files()
+        return shown(self.runner.check(text, env, "--check", "")[-1])
+
+    def finish(self, given: dict[str, Any]) -> None:
+        with self.lock:
+            text, env = self._files()
+            if CONFIG.exists():
+                raise Bad("There is a config.toml now: change it in Advanced.", status=409)
+            apply = given.get("apply") is True
+            env["SYNC_ARGS"] = "--apply" if apply else ""
+            old = ENV_FILE.read_text(encoding="utf-8") if ENV_FILE.exists() else sync.env_text({})
+            write_file(ENV_FILE, edit_env(old, env), keep=True)
+            write_file(CONFIG, text, 0o644)
+            self.opn, self.unifi, self.jobs, self.alerts = {}, {}, {}, None
+        log("panel: setup done, changes " + ("on" if apply else "off"))
+        PAUSED.unlink(missing_ok=True)
+        self.runner.ask("force" if apply and given.get("force") is True else "run")
+
+
+# --------------------------------------------------------------------------- the web server
+
+class Panel:
+    """What the page asks for, by path. Each takes the request's JSON and gives the answer's."""
+
+    def __init__(self) -> None:
+        self.door, self.runner = Door(), Runner()
+        self.settings, self.setup = Settings(self.runner), Setup(self.runner)
+        self.actions: dict[str, Callable[[dict[str, Any]], Any]] = {
+            "setup/opnsense": self.setup.opnsense, "setup/unifi": self.setup.unifi_, "setup/site": self.setup.site,
+            "setup/jobs": self.setup.what, "setup/alerts": self.setup.tell, "setup/dry": lambda _: self.setup.dry(),
+            "setup/finish": self.setup.finish,
+            "run": self.run, "pause": lambda given: self.runner.pause(given.get("on") is True),
+            "settings": lambda _: self.settings.show(), "history": lambda _: {"entries": self.runner.history.entries},
+            "check": lambda given: self.settings.check(given.get("values")),
+            "save": lambda given: self.settings.save(given.get("values")),
+        }
+
+    def run(self, given: dict[str, Any]) -> None:
+        if given.get("what") not in ("run", "dry", "apply", "force"):
+            raise Bad("No such run.")
+        self.runner.ask(given["what"])
+
+    def code_text(self) -> str:
+        return "Code to set the panel's password"
+
+    def state(self, signed_in: bool) -> dict[str, Any]:
+        if not signed_in:
+            return {"screen": "signin" if self.door.has_password else "password", "new": not CONFIG.exists()}
+        if not CONFIG.exists():
+            return {"screen": "setup", "version": sync.__version__, "setup": self.setup.show()}
+        jobs, problem = {}, self.runner.problem()
+        try:
+            cfg = self.settings.config()
+            jobs = {job: sync.job_enabled(cfg, job) for job in sync.JOBS}
+        except (Bad, AttributeError) as err:
+            problem = str(err)
+        runner = self.runner
+        return {"screen": "panel", "version": sync.__version__, "now": time.time(),
+                "running": runner.running or runner.asked, "paused": PAUSED.exists(), "next": runner.next, "problem": problem, "jobs": jobs,
+                "apply": sync.sync_args_apply(variable("SYNC_ARGS")), "last": runner.history.last,
+                "recent": runner.history.recent, "rev": runner.history.rev, "minutes": runner.minutes()}
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    panel: ClassVar[Panel]
+    page: ClassVar[bytes]
+    policy: ClassVar[str]
+    tls: ClassVar[bool]
+    timeout = 30                                    # seconds without a byte: the connection ends
+    server_version, sys_version = "panel", ""
+
+    def setup(self) -> None:
+        super().setup()
+        if isinstance(self.request, ssl.SSLSocket):
+            self.request.do_handshake()             # here, in its own thread: a slow one holds up nobody
+
+    def log_message(self, format: str, *args: Any) -> None:
+        pass
+
+    def _send(self, status: int, body: bytes, kind: str, headers: tuple[tuple[str, str], ...] = ()) -> None:
+        self.send_response(status)
+        for name, value in (("Content-Type", kind), ("Content-Length", str(len(body))), ("Cache-Control", "no-store"),
+                            ("Content-Security-Policy", self.policy), ("X-Content-Type-Options", "nosniff"),
+                            ("X-Frame-Options", "DENY"), ("Referrer-Policy", "no-referrer"), *headers):
+            self.send_header(name, value)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _json(self, status: int, data: Any, *headers: tuple[str, str]) -> None:
+        self._send(status, json.dumps(data).encode(), "application/json", headers)
+
+    @property
+    def cookie(self) -> str:
+        return "__Host-panel" if self.tls else "panel"
+
+    def _token(self) -> str:
+        try:
+            cookies = SimpleCookie(self.headers.get("Cookie") or "")
+        except CookieError:
+            return ""
+        return cookies[self.cookie].value if self.cookie in cookies else ""
+
+    def _set_cookie(self, token: str) -> tuple[str, str]:
+        return "Set-Cookie", (f"{self.cookie}={token}; Path=/; HttpOnly; SameSite=Strict; "
+                              f"Max-Age={SIGNED_IN if token else 0}{'; Secure' if self.tls else ''}")
+
+    def do_GET(self) -> None:
+        path = self.path.partition("?")[0]
+        if path == "/":
+            self._send(200, self.page, "text/html; charset=utf-8")
+        elif path == "/api/state":
+            self._json(200, self.panel.state(self.panel.door.knows(self._token())))
+        else:
+            self._json(404, {"error": "Not here."})
+
+    do_HEAD = do_GET
+
+    def _from_here(self) -> bool:
+        """Whether a POST is the page's own: another site's can't send JSON here without asking first, and that isn't
+        answered; the browser also says where it comes from."""
+        if (self.headers.get("Content-Type") or "").partition(";")[0].strip().lower() != "application/json":
+            return False
+        if self.headers.get("Sec-Fetch-Site", "same-origin") != "same-origin":
+            return False
+        origin = self.headers.get("Origin")
+        if not origin:
+            return True
+        def host(value: str) -> str | None:         # without the port: a proxy can leave it out
+            with contextlib.suppress(ValueError):
+                return urllib.parse.urlsplit(value if "://" in value else f"//{value}").hostname
+            return None
+        return host(origin) in [host(self.headers[h]) for h in ("Host", "X-Forwarded-Host") if self.headers.get(h)]
+
+    def _body(self) -> dict[str, Any]:
+        length = self.headers.get("Content-Length") or ""
+        if not length.isdecimal() or int(length) > MAX_BODY:
+            raise Bad("Too long.", status=413)
+        try:
+            given = json.loads(self.rfile.read(int(length)) or b"{}")
+        except (ValueError, RecursionError) as err:
+            raise Bad("Not JSON.") from err
+        if not isinstance(given, dict):
+            raise Bad("Not JSON.")
+        return given
+
+    def do_POST(self) -> None:
+        try:
+            if not self._from_here():
+                raise Bad("Not from this page.", status=403)
+            given = self._body()
+            self._act(self.path.removeprefix("/api/"), given)
+        except Bad as err:
+            self._json(err.status, {"error": str(err), "field": err.field})
+        except (sync.ApiError, sync.ConfigError, OSError) as err:
+            if isinstance(err, (ConnectionError, TimeoutError, ssl.SSLError)):
+                raise
+            self._json(500, {"error": sync.printable(err)})
+        except Exception as err:  # noqa: BLE001 - last resort: said without its text, which can hold what was typed
+            log(f"panel: unexpected {type(err).__name__} in {self.path[:60]!r}")
+            self._json(500, {"error": f"Unexpected error ({type(err).__name__})."})
+
+    def _act(self, what: str, given: dict[str, Any]) -> None:
+        door = self.panel.door
+        text = {k: v if isinstance(v := given.get(k), str) else "" for k in ("code", "password")}
+        if what == "code":                          # forgotten, or the last one is over
+            if not door.new_code(self.panel.code_text()):
+                raise Bad("There is a code from the last minute in the log. Use that one.", "code", 429)
+            return self._json(200, {})
+        if what == "password":
+            return self._json(200, {}, self._set_cookie(door.set_password(text["code"], text["password"])))
+        if what == "signin":
+            return self._json(200, {}, self._set_cookie(door.sign_in(text["password"], self.client_address[0])))
+        if not door.knows(self._token()):
+            raise Bad("Sign in first.", status=401)
+        if what == "signout":
+            door.sign_out(self._token())
+            return self._json(200, {}, self._set_cookie(""))
+        if what not in self.panel.actions:
+            raise Bad("Not here.", status=404)
+        return self._json(200, self.panel.actions[what](given) or {})
+
+
+class Server(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 32
+
+    def __init__(self, port: int, context: ssl.SSLContext | None):
+        self.context, self.free = context, threading.BoundedSemaphore(MAX_AT_ONCE)
+        self.address_family = socket.AF_INET6 if socket.has_dualstack_ipv6() else socket.AF_INET
+        super().__init__(("::" if self.address_family == socket.AF_INET6 else "0.0.0.0", port), Handler)
+
+    def server_bind(self) -> None:
+        if self.address_family == socket.AF_INET6:
+            self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.socket.bind(self.server_address)
+        self.server_name, self.server_port = "panel", self.socket.getsockname()[1]      # no name look-up
+
+    def get_request(self) -> tuple[Any, Any]:
+        sock, addr = self.socket.accept()
+        if self.context:
+            sock = self.context.wrap_socket(sock, server_side=True, do_handshake_on_connect=False)
+        return sock, addr
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self.free.acquire(blocking=False):
+            return self.shutdown_request(request)
+        super().process_request(request, client_address)
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.free.release()
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        pass                                        # a browser that hung up, or doesn't take the certificate
+
+
+def fingerprint(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def own_address() -> str:
+    """This machine's address towards others; nothing is sent."""
+    with contextlib.suppress(OSError), socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.connect(("192.0.2.1", 9))
+        return str(sock.getsockname()[0])
+    return "127.0.0.1"
+
+
+def certificate(door: Door) -> bool:
+    """Makes the certificate when there is none, or ours ends soon; someone's own is never touched. True: a new one."""
+    def openssl(*args: str) -> bool:
+        return subprocess.run(["openssl", *args], stdin=subprocess.DEVNULL, capture_output=True, check=False,
+                              timeout=60).returncode == 0
+    ours = CERT.exists() and door.store.get("certificate") == fingerprint(CERT)
+    if (CERT.exists() or KEY.exists()) and not ours:
+        if CERT.exists() and KEY.exists():
+            return False
+        raise OSError("panel.crt and panel.key go together: one is missing in /config")
+    if ours and KEY.exists() and openssl("x509", "-in", str(CERT), "-noout", "-checkend", str(CERT_RENEW * 86400)):
+        return False
+    with tempfile.TemporaryDirectory(prefix=UNDONE, dir=DIR) as tmp:
+        crt, key = Path(tmp) / "crt", Path(tmp) / "key"
+        host = re.sub(r"[^A-Za-z0-9.-]", "", socket.gethostname())[:63] or "localhost"
+        if not openssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-sha256",
+                       "-days", str(CERT_DAYS), "-subj", "/CN=unifi-opnsense-sync", "-addext",
+                       f"subjectAltName=DNS:{host},IP:{own_address()}", "-keyout", str(key), "-out", str(crt)):
+            raise OSError("openssl made no certificate")
+        os.chmod(key, 0o600)
+        with door.lock:                             # first: known as ours also when cut short here
+            door.store["certificate"] = fingerprint(crt)
+            door._save()
+        os.replace(crt, CERT)
+        os.replace(key, KEY)
+    return True
+
+
+def html_page() -> tuple[bytes, str]:
+    """The page, and the policy that lets only its own script run."""
+    page = (HERE / "panel.html").read_bytes()
+    script = page.partition(b"<script>")[2].partition(b"</script>")[0]
+    digest = base64.b64encode(hashlib.sha256(script).digest()).decode()
+    return page, (f"default-src 'none'; script-src 'sha256-{digest}'; style-src 'unsafe-inline'; connect-src 'self'; "
+                  "img-src data:; form-action 'none'; base-uri 'none'; frame-ancestors 'none'")
+
+
+def main(argv: list[str]) -> int:
+    """0: no longer wanted; 143: stopped; 1: it can't go on."""
+    if argv == ["--wanted"]:
+        return 0 if wanted() else 1
+    os.umask(0o077)
+    for left in DIR.glob(UNDONE + "*"):             # of one that was cut short
+        if left.is_dir():
+            shutil.rmtree(left, ignore_errors=True)
+        else:
+            with contextlib.suppress(OSError):
+                left.unlink()
+    port = variable("PANEL_PORT") or "8443"
+    if not port.isdecimal() or not 0 < int(port) < 65536:
+        log("panel: PANEL_PORT must be a port number")
+        return 1
+    panel = Panel()
+    context = None
+    try:
+        if not switched("PANEL_HTTP"):
+            certificate(panel.door)
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(CERT, KEY)
+        Handler.panel, Handler.tls = panel, context is not None
+        Handler.page, Handler.policy = html_page()
+        server = Server(int(port), context)
+    except (OSError, subprocess.SubprocessError) as err:
+        log(f"panel: it can't start: {err}")
+        return 1
+    url = f"http{'s' if context else ''}://{own_address()}:{port}"
+    if not CONFIG.exists():
+        log("No config.toml in /config yet. Set it up in the panel, or with: /app/entrypoint.sh --setup")
+    log(f"Panel: {url} (or this host's address, where the container's port is published)")
+    if not panel.door.has_password:
+        panel.door.new_code(panel.code_text())
+    stopped: list[int] = []
+
+    def stop(signum: int, frame: Any) -> None:
+        stopped.append(signum)
+        threading.Thread(target=panel.runner.stop, daemon=True).start()
+    for sig in signal.SIGTERM, signal.SIGINT:
+        signal.signal(sig, stop)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    if context:
+        threading.Thread(target=keep_certificate, args=(panel, context), daemon=True).start()
+    panel.runner.loop()
+    server.shutdown()
+    server.server_close()
+    return 143 if stopped else 0
+
+
+def keep_certificate(panel: Panel, context: ssl.SSLContext) -> None:
+    """Takes a new certificate without a restart: ours renewed, or one put in its place."""
+    seen = fingerprint(CERT)
+    while not panel.runner.stopping.wait(3600):
+        try:
+            certificate(panel.door)
+            if fingerprint(CERT) != seen:
+                context.load_cert_chain(CERT, KEY)
+                seen = fingerprint(CERT)
+        except (OSError, subprocess.SubprocessError) as err:
+            log(f"panel: certificate not renewed: {err}")
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

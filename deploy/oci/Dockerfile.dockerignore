@@ -2,3 +2,5 @@
 *
 !unifi_opnsense_sync.py
 !deploy/oci/entrypoint.sh
+!deploy/oci/panel.py
+!deploy/oci/panel.html

@@ -52,7 +52,7 @@ jobs:
           --only-binary=:all: -r requirements-ci.txt
 
       - name: Test
-        run: python -m unittest -v test_sync.py test_install.py test_image.py test_properties.py
+        run: python -m unittest -v test_sync.py test_install.py test_image.py test_panel.py test_properties.py
 
       - name: Shell scripts
         # Both preinstalled on ubuntu-24.04.
@@ -77,7 +77,7 @@ jobs:
         run: ruff check --no-cache .
 
       - name: Types
-        run: mypy --no-incremental --cache-dir=/dev/null unifi_opnsense_sync.py
+        run: mypy --no-incremental --cache-dir=/dev/null unifi_opnsense_sync.py deploy/oci/panel.py
 
   image:
     name: Container image

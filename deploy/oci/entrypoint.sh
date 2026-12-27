@@ -4,6 +4,7 @@
 # one run with these instead, also in a container that is running.
 # /config holds config.toml and sync.env, read again for each run; a variable
 # set on the container wins over its line in sync.env.
+# panel.py, the web page, does the runs while it is wanted (its first lines say when).
 # Technologies: sh, docker.
 set -f                                  # SYNC_ARGS isn't matched against file names
 PATH=${PATH:+$PATH:}/usr/local/bin:/usr/bin:/bin     # a command run in the container can bring the host's
@@ -56,7 +57,14 @@ fi
 # A stop (TERM) reaches a run in progress, which finishes its reloads first.
 trap 'kill -TERM $! 2>/dev/null; wait $!; exit 143' TERM INT
 said=
+panel=$APP/panel.py
 while :; do
+    if [ -f "$panel" ] && python -B "$panel" --wanted; then
+        python -B "$panel" &
+        wait $! && continue                 # no longer wanted
+        echo "The panel has stopped: the runs go on without it until the container is started again."
+        panel=
+    fi
     # Nothing to run with yet: said once, looked at again, no container that ends and starts over.
     interval=$(setting SYNC_INTERVAL)
     interval=${interval:-600}

@@ -6592,17 +6592,18 @@ class Setup(FakeServers):
         rc, out, _ = self.setup("y", *self.happy())
         self.assertEqual(rc, 0, out)
         self.assertRegex(out, r"\nCouldn't read the old sync\.env \(.*backslash.*\): SYNC_ARGS and "
-                              r"SYNC_INTERVAL not kept\.\n")
+                              r"the other run settings not kept\.\n")
         self.assertEqual(s.read_env_file(self.env)["SYNC_ARGS"], "")
 
     def test_new_sync_env_keeps_the_run_settings(self):
         # The setup asks for neither: a second --setup keeps how and how often Docker runs.
         with open(self.env, "w") as f:
-            f.write("SYNC_ARGS=--apply --only names\nSYNC_INTERVAL=3600\nOPN_KEY=old\n")
+            f.write("SYNC_ARGS=--apply --only names\nSYNC_INTERVAL=3600\nOPN_KEY=old\nPANEL=on\nPANEL_PORT=8000\n")
         rc, out, _ = self.setup("y", *self.happy())
         self.assertEqual(rc, 0, out)
         env = s.read_env_file(self.env)
         self.assertEqual((env["SYNC_ARGS"], env["SYNC_INTERVAL"]), ("--apply --only names", "3600"))
+        self.assertEqual((env["PANEL"], env["PANEL_PORT"], env.get("PANEL_HTTP")), ("on", "8000", None))
         self.assertNotEqual(env.get("OPN_KEY"), "old")
         # Kept --apply: said, and no advice to set it.
         self.assertIn(f"Wrote {self.env}\nKept SYNC_ARGS=--apply --only names from the old sync.env: "
@@ -7574,6 +7575,27 @@ class RefusedChanges(Shapes):
         self.assertEqual(FakeUniFi.state["users"][0]["name"], "kasse")
         self.assertEqual(len(FakeAlerts.got), 2)
         self.assertIn("'Presse'", FakeAlerts.got[0][2])
+
+    def test_the_report_tells_what_was_made(self):
+        FakeUniFi.state["bad_names"] = ["Presse"]
+        for args, applied in ((), None), (("--apply",), True):
+            read, write = os.pipe()
+            with mock.patch.object(s.atexit, "register") as at_end:
+                self.go("--report-fd", str(write), *args, rc=1 if args else 0)
+            at_end.call_args[0][0](*at_end.call_args[0][1:])
+            with os.fdopen(read) as f:
+                report = json.load(f)
+            self.assertEqual((report["planned"], report.get("applied")), (True, applied))
+            self.assertEqual({c["text"].partition("'")[2].partition("'")[0] or c["job"]: c["made"] for c in report["changes"]},
+                             {"Presse": False, "Lager": bool(args), "kasse": bool(args)})
+
+    def test_no_alerts(self):
+        sent = len(FakeAlerts.got)
+        FakeUniFi.state["bad_names"] = ["Presse"]           # a run that fails, which ntfy is told of
+        self.go("--no-alerts", "--apply", rc=1)
+        self.assertEqual(len(FakeAlerts.got), sent)
+        self.go("--apply", rc=1)
+        self.assertGreater(len(FakeAlerts.got), sent)
 
     def test_a_networks_new_name(self):
         self.net("p", "Werkstatt", 205)

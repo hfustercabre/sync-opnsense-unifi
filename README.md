@@ -302,7 +302,7 @@ Notes:
 ### Container image
 
 `ghcr.io/hfustercabre/sync-opnsense-unifi`, for amd64 and arm64: the official Python image with the script, as user
-65534 (`nobody`). It needs no port and no privileges, only the volume `/config`.
+65534 (`nobody`). It needs no privileges, only the volume `/config`, and port 8443 for its [panel](#the-panel).
 
 | Tag | What |
 |---|---|
@@ -311,7 +311,9 @@ Notes:
 | `stg`, `dev` | what is being tested, what is being worked on |
 
 Start a container with it and a volume or folder at `/config` that user 65534 can write to; the volume keeps the
-settings when a new image replaces the container. Then run the guided setup in it:
+settings when a new image replaces the container. Then open `https://<its address>:8443`: the panel's guided setup asks
+for the addresses and keys. The code it wants first is in the container's log. Or run the setup in the container's
+console, without a panel after it:
 
 ```sh
 docker exec -it NAME /app/entrypoint.sh --setup      # elsewhere: the same command in the container's console
@@ -326,6 +328,20 @@ run with these options.
   show such variables: keep keys in `sync.env`.
 - A `verify_tls` CA file goes into `/config` too: `verify_tls = "/config/ca.pem"`.
 
+#### The panel
+
+A web page in the container image, at port 8443: what the runs did, a dry run or a run now, a pause, and every setting
+of `config.toml` under Advanced, where "Check changes" shows what the next run would do before you save.
+
+- It is on in a new container, and stays on once its password is set. With a `config.toml` already there it is off until
+  `PANEL=on` is set, on the container or in `sync.env`. `PANEL=off`: never. `PANEL_PORT=<port>`: another port.
+- It makes its own certificate, so the browser warns once. To use yours, put it in `/config` as `panel.crt` and
+  `panel.key`, readable by user 65534. Behind a proxy that has one: `PANEL_HTTP=on`, then the panel speaks plain http.
+- Password forgotten: "Forgot it" prints a new code in the container's log. Who can read that log can set the password.
+- Keys, passwords and alert addresses are never shown again, and stay in `sync.env` in plain text, as the runs need them.
+  Saving keeps the files before it as `config.toml.panel.bak` and `sync.env.panel.bak`.
+- Don't make it reachable from the internet.
+
 ### Remove it
 
 - LXC: `systemctl disable --now unifi-opnsense-sync.timer`, delete the two units in
@@ -339,13 +355,14 @@ The setup files are in [`deploy/`](deploy/) for installing by hand.
 ## Tests
 
 ```sh
-python3 -m unittest -v test_sync.py test_install.py test_image.py
+python3 -m unittest -v test_sync.py test_install.py test_image.py test_panel.py
 ```
 
 The tests check the planning logic and do full runs against fake OPNsense, UniFi (UniFi OS with
 API key, UniFi OS with password, legacy self-hosted) and alert servers. `test_install.py` runs the installer
 under `sh` and `dash` against a fake GitHub, into a temporary folder. `test_image.py` tests the container image's
 start script the same way, and the image itself when `UNIFISYNC_TEST_IMAGE` names one (its first lines say how).
+`test_panel.py` starts its panel against the fake servers; it needs the `openssl` command.
 
 `test_properties.py` checks the name and MAC address helpers with generated input. It needs
 [Hypothesis](https://hypothesis.readthedocs.io/), which [uv](https://docs.astral.sh/uv/) fetches for
