@@ -8,9 +8,10 @@ versions: [Semantic Versioning](https://semver.org/).
 ### Added
 
 - A panel in the container image, at port 8443: a guided setup in the browser, what its runs did, up to 90 days,
-  runs and dry runs on request, a pause, and every setting, with a look at what a change would do before it is saved.
-  It has a password and its own certificate (README, The panel). A container that already has a `config.toml` stays as it
-  is, without a panel, until `PANEL=on` is set.
+  runs and dry runs on request, a pause, and every setting of `config.toml`, with a look at what a change would do before
+  it is saved. It has a password and its own certificate (README, The panel). A container that already has a
+  `config.toml` stays as it is, without a panel, until `PANEL=on` is set (Docker: make the new container with
+  `-p 8443:8443`).
 
 ## [0.5.0] - 2026-12-26
 

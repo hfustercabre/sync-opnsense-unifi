@@ -52,7 +52,6 @@ Standard library only (Python 3.11+), so it runs anywhere.
 from __future__ import annotations
 
 import argparse
-import atexit
 import base64
 import contextlib
 import difflib
@@ -3199,20 +3198,21 @@ def may_write_notes(classic: UniFiClassic, official: UniFiOfficial | None) -> bo
 
 
 def drop_codes(a: Action, classic: UniFiClassic) -> bool:
-    """The joins job's code off the notes of the devices that have a Hosts entry now. False: UniFi took none."""
-    taken = False
+    """The joins job's code off the notes of the devices that have a Hosts entry now. False: UniFi refused, and took none."""
+    taken = refused = False
     clients = clients_by_mac(classic)
     for c in (clients[mac] for mac in a.payload["macs"] if mac in clients):
         note = c.get("note") or ""
         if SEEN_MARK_RE.search(note):
             try:
                 classic.update_client(c["_id"], {"note": without_mark(note, SEEN_MARK_RE)})
-                taken = True
+                a.made = taken = True           # already here: a later one can stop the run
             except ApiError as err:
                 if not not_taken(err):
                     raise
+                refused = True
                 say(f"warning: UniFi didn't change the note of {norm_mac(c.get('mac'))}; left as is: {err}", file=sys.stderr)
-    return taken
+    return taken or not refused
 
 
 def send_join(a: Action, classic: UniFiClassic, official: UniFiOfficial | None, ntfy: tuple[str, str | None]) -> bool:
@@ -5254,7 +5254,8 @@ def run(cfg: dict, jobs: list[str], *, do_apply: bool, force: bool,
         not_done: list[str] | None = None, report: dict[str, Any] | None = None) -> int:
     """Returns 0 (done or dry run; the ok alert's text appended to ok_text), 2 (stopped by a safety
     check; reason appended to stops). The jobs that failed go into not_done, each with its error: the reason
-    for 2 names them too, else the run ends with an ApiError that does. report: filled for --report-fd."""
+    for 2 names them too, else the run ends with an ApiError that does. report: filled for --report-fd; its not_done
+    is the plan's (only the jobs' names, also of those harmlessly held back), not this list."""
     stops = stops if stops is not None else []
     ok_text = ok_text if ok_text is not None else []
     not_done = not_done if not_done is not None else []
@@ -5640,10 +5641,10 @@ def main(argv: list[str] | None = None) -> int:
     _stop_at = None                                 # an earlier run's SIGTERM (in tests: one process)
     jobs = jobs_of(args.only)
     report: dict[str, Any] = {}
-    if args.report_fd is not None:
-        atexit.register(write_report, args.report_fd, report)
 
     def alert(cfg: dict, ok: bool, message: str) -> None:
+        if args.report_fd is not None:              # before the alerts: a SIGTERM during them ends the process
+            write_report(args.report_fd, report)
         if not args.no_alerts:
             send_alerts(cfg, ok, message)
 

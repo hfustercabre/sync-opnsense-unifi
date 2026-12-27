@@ -334,22 +334,26 @@ run with these options.
 A web page in the container image, at port 8443: what the runs did, a dry run or a run now, a pause, and every setting
 of `config.toml` under Advanced, where "Check changes" shows what the next run would do before you save.
 
-- It is on in a new container, and stays on once its password is set. With a `config.toml` already there it is off until
-  `PANEL=on` is set, on the container or in `sync.env`. `PANEL=off`: never. `PANEL_PORT=<port>`: another port.
-  After a change to one of these or to `PANEL_HTTP`, restart the container.
+- It is on in a new container, and stays on once its password is set. With a `config.toml` made without it, and no
+  password yet, it is off until `PANEL=on` is set, on the container or in `sync.env`. `PANEL=off`: never.
+  `PANEL_PORT=<port>`: another port. After a change to one of these or to `PANEL_HTTP`, restart the container.
 - It makes its own certificate, so the browser warns. To use yours, put it in `/config` as `panel.crt` and
   `panel.key` (without a passphrase), readable by user 65534; a running panel takes it within an hour. Behind a proxy
   that has one: `PANEL_HTTP=on`, then the panel speaks plain http. The proxy has to pass the `Host` header on (nginx:
-  `proxy_set_header Host $host;`).
+  `proxy_set_header Host $host;`). Serve it at the root of its own name, not under a path. Wrong passwords then count for
+  everyone together; "Forgot it" still gets in.
 - A pause also holds while the panel is off or can't start: it is the file `/config/paused`.
-- A dry run or a check from the page sends no alert and no ping.
+- "Dry run", "Check changes" and the setup's dry run send no alert and no ping; "Run now" does, like a scheduled run.
+- "Check changes" doesn't test whether the keys may write: after switching a job on, run `--check` in the container.
 - Before you turn changes on, make the backups of [First real run](#first-real-run).
 - Password forgotten: "Forgot it" prints a new code in the container's log. Who can read that log can set the password.
-  If you delete `/config/panel.json`, delete `panel.crt` and `panel.key` too, or the certificate isn't renewed.
+  If you delete `/config/panel.json`, set `PANEL=on`, or the panel stays off, and delete the `panel.crt` and `panel.key`
+  it made too, or they aren't renewed.
 - Keys, passwords, tokens and alert addresses are never shown again. The ones typed in the panel are kept in `sync.env`
   in plain text, as the runs need them.
-- Saving keeps the old files as `config.toml.panel.bak` and `sync.env.panel.bak`, until the next change. Comments in
-  `config.toml` stay, unless it can't be changed line by line (a value over several lines, say): then all of them go.
+- Saving keeps the old files as `config.toml.panel.bak` and `sync.env.panel.bak`, each until that file changes again.
+  Comments in `config.toml` stay, unless it can't be changed line by line (a value over several lines, say): then all
+  of them go.
 - Don't make it reachable from the internet.
 
 ### Remove it

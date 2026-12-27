@@ -58,13 +58,15 @@ fi
 trap 'kill -TERM $! 2>/dev/null; wait $!; exit 143' TERM INT
 said=
 panel=$APP/panel.py
+say=--say                               # once: why a PANEL it can't read gives no page
 while :; do
-    if [ -f "$panel" ] && python -B "$panel" --wanted; then
+    if [ -f "$panel" ] && python -B "$panel" --wanted ${say:+"$say"}; then
         python -B "$panel" &
         wait $! && continue                 # no longer wanted
         echo "The panel has stopped: the runs go on without it until the container is started again."
         panel=
     fi
+    say=
     # Nothing to run with yet: said once, looked at again, no container that ends and starts over.
     interval=$(setting SYNC_INTERVAL)
     interval=${interval:-600}

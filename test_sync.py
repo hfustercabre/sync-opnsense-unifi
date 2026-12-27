@@ -2233,6 +2233,7 @@ class FakeServers(unittest.TestCase):
             with open(path, "w") as f:
                 f.write(to_toml(cfg))
             out, err, real = io.StringIO(), io.StringIO(), s.apply
+            self.plan = None                                # an earlier run's
 
             def noted(plan, *rest):
                 self.plan = plan
@@ -6591,7 +6592,7 @@ class Setup(FakeServers):
             self.assertEqual(f.read(), "old sync.env")
         self.assertIn("SYNC_ARGS", s.read_env_file(self.env))
 
-    def test_written_sync_env_names_its_rules(self):
+    def test_written_sync_env_names_its_rules_after_the_run_settings(self):
         # As the example does: the values read_env_file refuses are named in the file itself.
         self.assertIn("# no quotes or backslashes, no spaces around", s.env_text({}))
         lines = s.env_text({"OPN_KEY": "k"}, dict.fromkeys(s.RUN_SETTINGS, "x")).splitlines()
@@ -6611,7 +6612,7 @@ class Setup(FakeServers):
         self.assertEqual(s.read_env_file(self.env)["SYNC_ARGS"], "")
 
     def test_new_sync_env_keeps_the_run_settings(self):
-        # The setup asks for neither: a second --setup keeps how and how often Docker runs.
+        # The setup asks for none of them: a second --setup keeps how Docker runs and the web page's settings.
         with open(self.env, "w") as f:
             f.write("SYNC_ARGS=--apply --only names\nSYNC_INTERVAL=3600\nOPN_KEY=old\nPANEL=on\nPANEL_PORT=8000\n")
         rc, out, _ = self.setup("y", *self.happy())
@@ -7594,12 +7595,7 @@ class RefusedChanges(Shapes):
     def test_the_report_tells_what_was_made(self):
         FakeUniFi.state["bad_names"] = ["Presse"]
         for args, applied in ((), None), (("--apply",), True):
-            read, write = os.pipe()
-            with mock.patch.object(s.atexit, "register") as at_end:
-                self.go("--report-fd", str(write), *args, rc=1 if args else 0, wifi={"enabled": True, "networks": {"Haus": "Büro"}})
-            at_end.call_args[0][0](*at_end.call_args[0][1:])
-            with os.fdopen(read) as f:
-                report = json.load(f)
+            report = self.report(*args, rc=1 if args else 0, wifi={"enabled": True, "networks": {"Haus": "Büro"}})
             self.assertEqual((report["planned"], report.get("applied")), (True, applied))
             self.assertEqual((report["jobs"], report["not_done"], "stop" in report), (["vlans", "names", "wifi"], [], False))
             self.assertEqual({(c["job"], c["op"]) for c in report["changes"]}, {("vlans", "create"), ("names", "update")})
@@ -7608,11 +7604,19 @@ class RefusedChanges(Shapes):
 
     def report(self, *args, rc=0, **cfg):
         read, write = os.pipe()
-        with mock.patch.object(s.atexit, "register") as at_end:
-            self.go("--report-fd", str(write), *args, rc=rc, **cfg)
-        at_end.call_args[0][0](*at_end.call_args[0][1:])
+        self.go("--report-fd", str(write), *args, rc=rc, **cfg)
         with os.fdopen(read, encoding="utf-8") as f:
             return json.load(f)
+
+    def test_the_report_is_out_before_the_alerts(self):
+        # A SIGTERM during them ends the run.
+        read, write = os.pipe()
+        self.addCleanup(os.close, read)
+        os.set_blocking(read, False)
+        with mock.patch.object(s, "send_alerts", side_effect=lambda *a: got.append(json.loads(os.read(read, 65536)))):
+            got = []
+            self.go("--report-fd", str(write))
+        self.assertEqual([report["planned"] for report in got], [True])
 
     def test_the_report_names_the_jobs_not_done(self):
         # Also those that don't fail the run: the panel would show them as in sync.
@@ -7658,22 +7662,21 @@ class RefusedChanges(Shapes):
                          [("joins", "send", s.printable("2 devices\x1b"), False), ("names", "update", "x", False)])
         self.assertEqual((got["notes"], [c["lines"] for c in got["changes"]]),
                          ([s.printable("Büro\x1b")], [[s.printable("Kiste\x1b"), "Halle"], []]))
+        read, write = os.pipe()
+        os.close(read)
+        s.write_report(write, {})                               # nobody reads it any more: no error
 
-    def test_the_report_of_a_run_that_stops(self):
-        def report(*args, rc, **cfg):
-            read, write = os.pipe()
-            with mock.patch.object(s.atexit, "register") as at_end:
-                self.go("--report-fd", str(write), *args, rc=rc, **cfg)
-            at_end.call_args[0][0](*at_end.call_args[0][1:])
-            with os.fdopen(read, encoding="utf-8") as f:
-                return json.load(f)
-        got = report("--apply", rc=2, max_changes=1)
+    def test_the_report_of_a_run_cut_short_and_without_it(self):
+        got = self.report("--apply", rc=2, max_changes=1)
         self.assertIn("limit 1", got["stop"])
         self.assertEqual((got["planned"], "applied" in got, len(got["changes"])), (True, False, 3))
-        self.assertEqual(report(rc=1, unifi=dict(self.cfg["unifi"], api_key="wrong"))["planned"], False)
-        with mock.patch.object(s.atexit, "register") as at_end:             # not asked for
+        users, FakeUniFi.state["users"] = FakeUniFi.state["users"], []
+        self.assertIn("no clients at all", self.report("--apply", rc=2, max_changes=1)["stop"])
+        FakeUniFi.state["users"] = users
+        self.assertEqual(self.report(rc=1, unifi=dict(self.cfg["unifi"], api_key="wrong"))["planned"], False)
+        with mock.patch.object(s, "write_report") as written:               # not asked for
             self.go()
-        self.assertFalse(at_end.called)
+        self.assertFalse(written.called)
         self.assertNotIn("report-fd", s.arg_parser().format_help())
         self.assertNotIn("no-alerts", s.arg_parser().format_help())
 
@@ -7681,7 +7684,11 @@ class RefusedChanges(Shapes):
         sent = len(FakeAlerts.got)
         FakeUniFi.state["bad_names"] = ["Presse"]           # a run that fails, which ntfy is told of
         self.go("--no-alerts", "--apply", rc=1)
+        ping = {"alerts": {"healthchecks_url": self.a_url + "/hc"}}
+        self.go("--no-alerts", **ping)                      # nor the ping of one that ends well
         self.assertEqual(len(FakeAlerts.got), sent)
+        self.go(**ping)
+        self.assertEqual(len(FakeAlerts.got), sent + 1)
         self.go("--apply", rc=1)
         self.assertGreater(len(FakeAlerts.got), sent)
 
@@ -8731,6 +8738,7 @@ class DefaultName(Shapes):
         cfg = {"vlans": {"parents": ["ix0"], "default_name": "rename"}, "names": {}}
         out = self.go("--apply", **cfg)
         self.assertIn("warning: UniFi didn't rename it; left as is: UniFi PUT rest/networkconf", out)
+        self.assertEqual([a.made for a in self.plan.actions if a.payload.get("default")], [False])
         self.assertEqual((self.names(), FakeUniFi.state["users"][0]["name"]), (["Standard", "Werkstatt"], "kasse"))
         FakeUniFi.put_status = 500
         self.go("--apply", rc=1, **cfg)
@@ -11354,16 +11362,28 @@ class Joins(Shapes):
                 self.assertEqual(f"warning: UniFi didn't change the note of {self.A}; left as is" in out, rc == 0)
                 self.assertNotIn(s.SEEN_MARK, self.note(self.B))
 
+    def test_what_counts_as_made_of_the_codes_taken_off(self):
+        # As planned but gone meanwhile: done. One taken off, then an error: made, though the run fails.
+        macs = [self.A, self.B]
+        for notes, errors, want, made in ((("", ""), (), True, False), (("CODE", ""), (400,), False, False),
+                                          (("CODE", "CODE"), (400, None), True, True), (("CODE", "CODE"), (None, 500), None, True)):
+            with self.subTest(notes=notes, errors=errors):
+                a = s.Action("joins", "note", "x", {"macs": macs})
+                clients = {mac: {"_id": mac, "mac": mac, "note": note} for mac, note in zip(macs, notes, strict=True)}
+                classic = mock.Mock()
+                classic.update_client.side_effect = [status and s.ApiError("no", status) for status in errors]
+                with mock.patch.object(s, "clients_by_mac", return_value=clients), mock.patch.object(s, "say"), \
+                        mock.patch.object(s, "SEEN_MARK_RE", re.compile("CODE")):
+                    if want is None:
+                        self.assertRaises(s.ApiError, s.drop_codes, a, classic)
+                    else:
+                        self.assertIs(s.drop_codes(a, classic), want)
+                self.assertIs(a.made, made)
+
     def test_what_counts_as_made(self):
         def made(rc=0):
-            plans, real = [], s.apply
-
-            def noted(plan, *args, **kwargs):
-                plans.append(plan)
-                return real(plan, *args, **kwargs)
-            with mock.patch.object(s, "apply", noted):
-                self.go("--apply", rc=rc)
-            return [(a.op, a.made) for a in plans[0].actions]
+            self.go("--apply", rc=rc)
+            return [(a.op, a.made) for a in self.plan.actions]
         def refused(classic, ref, fields):
             raise s.ApiError("no such client", 400)
         with mock.patch.object(s.UniFiClassic, "update_client", refused):
@@ -12124,7 +12144,7 @@ class SetupNew(Setup):
             self.assertEqual(s.ask_alert_url("healthchecks.io ping address"), "https://hc.example")
         self.assertEqual(s.alert_answer(" ntfy.example"), ("https://ntfy.example", None))       # no topic needed: no word of it
         self.assertEqual(s.alert_answer(" http://ntfy.example"), ("http://ntfy.example", None))
-        for wrong in " ftp://ntfy.example/x", "http//ntfy.example/x", "a b://x", "https:/ntfy.example/x":
+        for wrong in " ftp://ntfy.example/x", "http//ntfy.example/x", "a b://x", "htps:/ntfy.example/x":
             self.assertEqual(s.alert_answer(wrong)[1], "must start with https:// or http://", wrong)
 
     def test_no_card_typed_is_asked_again(self):

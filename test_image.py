@@ -32,7 +32,8 @@ SCRIPT = HERE / "unifi_opnsense_sync.py"
 SHELLS = ["sh"] + (["/bin/dash"] if os.path.exists("/bin/dash") else [])
 SYS_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 IMAGE = os.environ.get("UNIFISYNC_TEST_IMAGE", "")
-LISTENS = "import socket; print(socket.socket().connect_ex(('127.0.0.1', 8443)) == 0)"
+PORT = 18443                                                       # on Linux the host's: not one it uses
+LISTENS = f"import socket; print(socket.socket().connect_ex(('127.0.0.1', {PORT})) == 0)"
 
 # The start script's question about sync.env goes to the real Python; a run logs its options to
 # out, on TERM also TERM and (a second later) done; a second TERM is ignored, as the script does
@@ -115,7 +116,7 @@ class EntrypointTest(unittest.TestCase):
         # A stand-in for panel.py; the stub python would log its start as a run.
         (self.tmp / "app" / "panel.py").touch()
         write_exe(self.bin / "python", PYTHON_STUB.replace("shift\n", """case $2 in */panel.py)
-    if [ "$3" = --wanted ]; then test -e wanted; exit; fi
+    if [ "$3" = --wanted ]; then echo "$3 ${4:-}" >> asked; test -e wanted; exit; fi
     echo panel >> out
     trap 'echo TERM >> out; exit 143' TERM
     while [ -e wanted ]; do /bin/sleep 0.1 & wait $!; done
@@ -128,6 +129,7 @@ shift
             for rc in "0", "1":
                 with self.subTest(shell=shell, rc=rc):
                     (self.tmp / "wanted").touch()
+                    (self.tmp / "asked").unlink(missing_ok=True)
                     self.start(shell, PANEL_RC=rc, SYNC_INTERVAL="1")
                     self.wait_for("panel\n")
                     time.sleep(0.5)
@@ -138,12 +140,14 @@ shift
                     (self.tmp / "wanted").touch()
                     if rc == "0":
                         self.wait_for("panel\n", times=2)                  # wanted again
+                        asked = self.read("asked").splitlines()           # why it isn't wanted: said at the start alone
+                        self.assertEqual((asked[0], asked[-1]), ("--wanted --say", "--wanted "))
                         assert self.loop
                         self.loop.send_signal(signal.SIGTERM)
                         self.assertEqual(self.loop.wait(timeout=10), 143)
                         self.assertTrue(self.read("out").endswith("panel\nTERM\n"))
                     else:
-                        time.sleep(1.5)
+                        self.wait_for("run ", times=self.read("out").count("run ") + 2)
                         self.assertEqual(self.read("out").count("panel\n"), 1)    # no broken one started over and over
 
     def test_the_containers_variables_win(self) -> None:
@@ -160,13 +164,15 @@ shift
 
     def test_a_pause_of_the_panel_holds_without_it(self) -> None:
         (self.config / "config.toml").touch()
+        write_exe(self.bin / "sleep", '#!/bin/sh\nif [ "$1" = 10 ]; then echo 10 >> slept; set -- 0.1; fi\nexec /bin/sleep "$1"\n')
         for shell in SHELLS:
             with self.subTest(shell=shell):
+                (self.tmp / "slept").unlink(missing_ok=True)
                 (self.config / "paused").touch()
                 self.start(shell, SYNC_INTERVAL="1")
-                self.wait_for("Runs are paused: delete /config/paused to go on\n", "log")
-                time.sleep(1.2)
+                self.wait_for("10\n", "slept", times=3)                   # looked at again and again
                 self.assertEqual(self.read("out"), "")
+                self.assertEqual(self.read("log").count("Runs are paused: delete /config/paused to go on\n"), 1)
                 (self.config / "paused").unlink()
                 self.wait_for(f"run {self.options}\n")
 
@@ -438,23 +444,29 @@ class ImageTest(test_sync.FakeServers):
             self.assertEqual(self.once(f"/app/{path.name}", options=("--entrypoint", "cat")), path.read_text().strip())
         self.assertRegex(self.once("--version"), r"^unifi-opnsense-sync \d")
 
-    def test_the_loop(self) -> None:
+    def start_box(self, name: str) -> str:
         # As locked down as compose.yaml's: nothing but /config is written.
         locked = ["--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true"]
-        box = f"box-{self.volume[:12]}"
+        box = f"{name}-{self.volume[:12]}"
         self.addCleanup(self.docker, "rm", "-f", box)               # also one that was made but didn't start
-        self.docker("run", "-d", "--name", box, *self.network, "-v", f"{self.volume}:/config", *locked, IMAGE)
+        self.docker("run", "-d", "--name", box, *self.network, "-v", f"{self.volume}:/config", "-e", f"PANEL_PORT={PORT}",
+                    *locked, IMAGE)
+        return box
 
-        def wait_for(text: str) -> None:
-            deadline = time.monotonic() + 60
-            while text not in self.docker("logs", box):
-                self.assertLess(time.monotonic(), deadline, self.docker("logs", box))
-                time.sleep(0.2)
-        wait_for("No config.toml in /config yet.")
+    def wait_for(self, box: str, text: str) -> None:
+        deadline = time.monotonic() + 60
+        while text not in self.docker("logs", box):
+            self.assertLess(time.monotonic(), deadline, self.docker("logs", box))
+            time.sleep(0.2)
+
+    def test_the_loop(self) -> None:
+        box = self.start_box("box")
+        self.wait_for(box, "No config.toml in /config yet.")
         self.write("sync.env", "OPN_KEY=k\nOPN_SECRET=s\nUNIFI_API_KEY=key\nSYNC_ARGS=--apply --only vlans\nSYNC_INTERVAL=2\n")
         self.write("config.toml", self.toml)
-        wait_for("Everything is in sync")                           # the second run
+        self.wait_for(box, "Everything is in sync")                           # the second run
         self.assertEqual(self.docker("exec", box, "python", "-c", LISTENS), "False")    # set up without the panel: no page
+        self.assertIn("The panel is off", self.docker("logs", box))     # it was there, and left
         self.assertIn("Displays", [n["name"] for n in test_sync.FakeUniFi.state["onets"]])
         self.assertIn("Dry run", self.docker("exec", box, "/app/entrypoint.sh", "--only", "names"))
         self.assertNotIn("FAIL", self.docker("exec", box, "/app/entrypoint.sh", "--check", "--only", "vlans"))
@@ -464,20 +476,19 @@ class ImageTest(test_sync.FakeServers):
         self.assertEqual(self.docker("inspect", "-f", "{{.State.ExitCode}}", box), "143")
 
     def test_the_panel(self) -> None:
-        # Its certificate needs the base image's openssl; the page answers, and stops with the container.
-        locked = ["--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true"]
-        box = f"panel-{self.volume[:12]}"
-        self.addCleanup(self.docker, "rm", "-f", box)
-        self.docker("run", "-d", "--name", box, *self.network, "-v", f"{self.volume}:/config", *locked, IMAGE)
-        deadline = time.monotonic() + 60
-        while "Code to set the panel's password" not in self.docker("logs", box):
-            self.assertLess(time.monotonic(), deadline, self.docker("logs", box))
-            time.sleep(0.2)
+        # Its certificate needs the base image's openssl; the page answers, the runs are its own, and it stops with the container.
+        self.write("sync.env", "OPN_KEY=k\nOPN_SECRET=s\nUNIFI_API_KEY=key\nPANEL=on\n")
+        self.write("config.toml", self.toml)
+        box = self.start_box("panel")
+        self.wait_for(box, "Code to set the panel's password")
+        self.wait_for(box, "Dry run")
         self.assertIn("Panel: https://", self.docker("logs", box))
         page = self.docker("exec", box, "python", "-c", "import ssl, urllib.request as u; print(u.urlopen("
-                           "'https://127.0.0.1:8443/', context=ssl._create_unverified_context()).read().decode())")
+                           f"'https://127.0.0.1:{PORT}/', context=ssl._create_unverified_context()).read().decode())")
         self.assertEqual(page, PANEL[1].read_text().strip())
+        started = time.monotonic()
         self.docker("stop", "-t", "60", box)
+        self.assertLess(time.monotonic() - started, 30)
         self.assertEqual(self.docker("inspect", "-f", "{{.State.ExitCode}}", box), "143")
 
     def test_as_root(self) -> None:
