@@ -221,7 +221,7 @@ const CASES = {
     const page = await open(answers);
     await page.type({pick: "names"}, "", "change", tick);
     await page.click({do: "add-admin"});
-    assert.match(page.text, /The API key stays/);
+    assert.match(page.text, /The API key stays\. This local-only admin \(Site Admin\)/);
     answers.state = {...setup(), setup: {}};
     await page.click({do: "try-unifi"});
     assert.match(page.text, /Step 1 of 5/);
