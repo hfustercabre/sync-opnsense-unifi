@@ -2232,10 +2232,18 @@ class FakeServers(unittest.TestCase):
             path = os.path.join(d, "config.toml")
             with open(path, "w") as f:
                 f.write(to_toml(cfg))
-            out, err = io.StringIO(), io.StringIO()
-            with redirect_stdout(out), redirect_stderr(err):
+            out, err, real = io.StringIO(), io.StringIO(), s.apply
+
+            def noted(plan, *rest):
+                self.plan = plan
+                return real(plan, *rest)
+            with redirect_stdout(out), redirect_stderr(err), mock.patch.object(s, "apply", noted):
                 rc = s.main(["-c", path, *args])
         return rc, out.getvalue(), err.getvalue()
+
+    def made(self):
+        """Of the last run's changes, in their order: which were made."""
+        return [a.made for a in self.plan.actions]
 
     def check(self, *jobs):
         out = io.StringIO()
@@ -4097,6 +4105,7 @@ class OpnsenseTrouble(FakeServers):
             with self.subTest(job=job), self.deleted_meanwhile(name):
                 out, err = self.go(self.one_change(), job)
                 self.assertEqual((err, FakeOPNsense.state[rows], self.reloads), (self.GONE, [], []))
+                self.assertEqual(self.made(), [False])
                 self.assertNotIn("POST", {method for method, _ in FakeOPNsense.calls})
                 self.assertIn("Done.", out)
 
@@ -6585,6 +6594,12 @@ class Setup(FakeServers):
     def test_written_sync_env_names_its_rules(self):
         # As the example does: the values read_env_file refuses are named in the file itself.
         self.assertIn("# no quotes or backslashes, no spaces around", s.env_text({}))
+        lines = s.env_text({"OPN_KEY": "k"}, dict.fromkeys(s.RUN_SETTINGS, "x")).splitlines()
+        self.assertEqual(lines[0], "SYNC_ARGS=x")
+        self.assertIn("SYNC_ARGS=--apply once", lines[1])
+        self.assertEqual(lines[2:6], ["SYNC_INTERVAL=x", "PANEL=x", "PANEL_PORT=x", "PANEL_HTTP=x"])
+        self.assertTrue(lines[6].startswith("# Secrets for "), lines[6])
+        self.assertEqual([x for x in lines[6:] if x and not x.startswith("#")], ["OPN_KEY=k"])
 
     def test_unreadable_old_sync_env_says_the_run_settings_are_not_kept(self):
         with open(self.env, "w") as f:
@@ -7581,13 +7596,47 @@ class RefusedChanges(Shapes):
         for args, applied in ((), None), (("--apply",), True):
             read, write = os.pipe()
             with mock.patch.object(s.atexit, "register") as at_end:
-                self.go("--report-fd", str(write), *args, rc=1 if args else 0)
+                self.go("--report-fd", str(write), *args, rc=1 if args else 0, wifi={"enabled": True, "networks": {"Haus": "Büro"}})
             at_end.call_args[0][0](*at_end.call_args[0][1:])
             with os.fdopen(read) as f:
                 report = json.load(f)
             self.assertEqual((report["planned"], report.get("applied")), (True, applied))
+            self.assertEqual((report["jobs"], report["not_done"], "stop" in report), (["vlans", "names", "wifi"], [], False))
+            self.assertEqual({(c["job"], c["op"]) for c in report["changes"]}, {("vlans", "create"), ("names", "update")})
             self.assertEqual({c["text"].partition("'")[2].partition("'")[0] or c["job"]: c["made"] for c in report["changes"]},
                              {"Presse": False, "Lager": bool(args), "kasse": bool(args)})
+
+    def test_what_the_report_holds(self):
+        def report(given):
+            read, write = os.pipe()
+            s.write_report(write, given)
+            with os.fdopen(read) as f:
+                return json.load(f)
+        self.assertEqual(report({"stop": "x"}), {"stop": "x"})          # no plan was made
+        plan = s.Plan()
+        plan.notes.append("Büro\x1b")
+        plan.actions += [s.Action("joins", "send", "2 devices", {"lines": ["Kiste\x1b", "Halle"]}), s.Action("names", "update", "x", {})]
+        got = report({"plan": plan})
+        self.assertEqual((got["notes"], [c["lines"] for c in got["changes"]]),
+                         ([s.printable("Büro\x1b")], [[s.printable("Kiste\x1b"), "Halle"], []]))
+
+    def test_the_report_of_a_run_that_stops(self):
+        def report(*args, rc, **cfg):
+            read, write = os.pipe()
+            with mock.patch.object(s.atexit, "register") as at_end:
+                self.go("--report-fd", str(write), *args, rc=rc, **cfg)
+            at_end.call_args[0][0](*at_end.call_args[0][1:])
+            with os.fdopen(read, encoding="utf-8") as f:
+                return json.load(f)
+        got = report("--apply", rc=2, max_changes=1)
+        self.assertIn("limit 1", got["stop"])
+        self.assertEqual((got["planned"], "applied" in got, len(got["changes"])), (True, False, 3))
+        self.assertEqual(report(rc=1, unifi=dict(self.cfg["unifi"], api_key="wrong"))["planned"], False)
+        with mock.patch.object(s.atexit, "register") as at_end:             # not asked for
+            self.go()
+        self.assertFalse(at_end.called)
+        self.assertNotIn("report-fd", s.arg_parser().format_help())
+        self.assertNotIn("no-alerts", s.arg_parser().format_help())
 
     def test_no_alerts(self):
         sent = len(FakeAlerts.got)
@@ -7616,6 +7665,7 @@ class RefusedChanges(Shapes):
         FakeUniFi.state["bad_names"] = ["Presse"]
         out = self.go("--apply", rc=1, **cfg)
         self.assertEqual(self.left(), ["Standard", "Halle", "Hof", "Tor", "Lager"])
+        self.assertEqual([a.made for a in self.plan.actions if (a.job, a.op) == ("vlans", "update")], [False] * 4)
         for name in ("Halle", "Hof", "Tor"):
             self.assertIn(f"warning: not done: another UniFi network is still called {name}\n", out)
         self.assertIn("error: UniFi refused 1 change: UniFi: network VLAN 204: rename 'Halle' -> 'Presse'", out)
@@ -9545,6 +9595,7 @@ class OldNetworks(Shapes):
         self.vlan(206, "Presse")
         out = self.go("--apply", vlans=self.on)
         self.assertIn("warning: UniFi didn't delete it; left as is", out)
+        self.assertEqual({a.op: a.made for a in self.plan.actions}, {"create": True, "delete": False})
         self.assertIn("Presse", self.left())
         FakeUniFi.state["no_delete"], FakeUniFi.key_writes = False, False
         self.go("--apply", rc=1, vlans=self.on)
@@ -10610,6 +10661,7 @@ class Joins(Shapes):
         out = self.go("--apply", rc=1, **cfg)
         self.assertIn("warning: joins: no message, as UniFi refused a network or its name; the next run tries again\n", out)
         self.assertRegex(out, "error: UniFi refused 1 change: .*; then joins: no message, as ")
+        self.assertEqual([a.made for a in self.plan.actions if a.op == "send"], [False])
         self.assertEqual([title for title, _ in self.sent() if "without a Hosts entry" in title], [])
         self.assertEqual((self.note(self.A), self.note(self.B)), ("#x #nodns", None))
         FakeUniFi.state["bad_names"] = []
@@ -10651,10 +10703,11 @@ class Joins(Shapes):
     def test_ntfy_failing_writes_no_code(self):
         FakeAlerts.status = 500
         self.assertIn("no code written, the next run tries again", self.go("--apply"))
+        self.assertEqual(self.made(), [False])
         self.assertEqual((self.note(self.A), self.note(self.B)), ("#x #nodns", None))
         FakeAlerts.status, FakeAlerts.got = 200, []
         self.go("--apply")
-        self.assertEqual(len(self.sent()), 1)
+        self.assertEqual((len(self.sent()), self.made()), (1, [True]))
 
     def test_ntfy_refusing_is_an_error(self):
         # As the next message would be: a wrong token or address. A server in trouble or a limit passes.
@@ -12010,6 +12063,10 @@ class SetupNew(Setup):
         self.assertIn("That address has no topic", out)
         with mock.patch("builtins.input", Answers("hc.example")), redirect_stdout(io.StringIO()):
             self.assertEqual(s.ask_alert_url("healthchecks.io ping address"), "https://hc.example")
+        self.assertEqual(s.alert_answer(" ntfy.example"), ("https://ntfy.example", None))       # no topic needed: no word of it
+        self.assertEqual(s.alert_answer(" http://ntfy.example"), ("http://ntfy.example", None))
+        for wrong in " ftp://ntfy.example/x", "http//ntfy.example/x", "a b://x", "https:/ntfy.example/x":
+            self.assertEqual(s.alert_answer(wrong)[1], "must start with https:// or http://", wrong)
 
     def test_no_card_typed_is_asked_again(self):
         FakeOPNsense.deny = {"interfaces/vlan_settings/get_item"}
@@ -12166,6 +12223,7 @@ class SetupCertificates(FakeServers):
                 with mock.patch.object(s.Http, "request", side_effect=err), redirect_stdout(io.StringIO()):
                     if passed:
                         self.assertTrue(s.certificate_ok("UniFi", "https://unifi.example"))
+                        self.assertTrue(s.certificate_ok("UniFi", "HTTPS://unifi.example"))
                     else:
                         self.assertRaises(s.Unreachable, s.certificate_ok, "UniFi", "https://unifi.example")
 

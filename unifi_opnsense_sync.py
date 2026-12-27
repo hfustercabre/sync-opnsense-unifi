@@ -3206,8 +3206,8 @@ def drop_codes(a: Action, classic: UniFiClassic) -> None:
                 say(f"warning: UniFi didn't change the note of {norm_mac(c.get('mac'))}; left as is: {err}", file=sys.stderr)
 
 
-def send_join(a: Action, classic: UniFiClassic, official: UniFiOfficial | None, ntfy: tuple[str, str | None]) -> None:
-    """The joins job's message, then its code in each device's note: not sent, no code, and the next run tries
+def send_join(a: Action, classic: UniFiClassic, official: UniFiOfficial | None, ntfy: tuple[str, str | None]) -> bool:
+    """The joins job's message, then its code in each device's note: not sent (False), no code, and the next run tries
     again. A code not written is an error at the end: that device would be told of again."""
     if not may_write_notes(classic, official):              # each run would send it again
         raise ApiError("joins: no message sent: the UniFi sign-in is read-only, so the devices told of can't be marked")
@@ -3219,8 +3219,7 @@ def send_join(a: Action, classic: UniFiClassic, official: UniFiOfficial | None, 
         raise ApiError("joins: ntfy refused the message (no code written): check alerts.ntfy_url and ntfy_token")
     if not taken:
         say("  ntfy didn't take the message: no code written, the next run tries again")
-        a.made = False
-        return
+        return False
     marks = a.payload["marks"]
     failed: list[ApiError] = []
     try:
@@ -3242,6 +3241,7 @@ def send_join(a: Action, classic: UniFiClassic, official: UniFiOfficial | None, 
     if failed:
         raise ApiError(f"joins: {count_of(len(failed), 'device')} told of but not marked in UniFi, so the next run "
                        f"tells of them again: {failed[0]}")
+    return True
 
 
 class NetworkUpdates:
@@ -3295,9 +3295,11 @@ def apply(plan: Plan, opn: OPNsense, classic: UniFiClassic, nets_api: Any, direc
     late_term: list[int] = []            # a SIGTERM that came during the reloads, held until both ran
     held = None
     fresh = ""                           # the job of an OPNsense write that is that job's first
+    made: bool                           # False: the change at hand wasn't made, with no reason to stop
     networks = NetworkUpdates(classic, nets_api)
 
     def unless_refused(a: Action, write: Callable[..., None], *args: Any) -> bool:
+        nonlocal made
         # Refused for what it is, as each run's would be: raised here, it would keep the rest from ever being made.
         who = "OPNsense" if a.job == "aliases" else "UniFi"
         try:
@@ -3308,29 +3310,28 @@ def apply(plan: Plan, opn: OPNsense, classic: UniFiClassic, nets_api: Any, direc
                 raise
             say(f"warning: {who} didn't take it; left as is: {err}", file=sys.stderr)
             refused[who].append(printable(f"{a.summary}: {err}"))      # not only for ApiError, which cleans its text
-            a.made = False
+            made = False
             return False
 
     def unless_gone(write: Callable[..., None], *args: Any) -> None:
+        nonlocal made
         # Deleted in OPNsense since the run read it: left out; the next run plans from what is there then.
         try:
             write(*args)
         except Gone:
             say("warning: it is gone from OPNsense; left out", file=sys.stderr)
             touched.discard(fresh)                  # nothing saved yet: no reload
-            if a:
-                a.made = False
+            made = False
 
-    a: Action | None = None
     try:
         for a in plan.actions:
             say(f"  applying: {printable(a.summary)}")
-            a.made = True                           # until it turns out not to be
+            made = True
             if a.job == "vlans":
                 name, its = a.payload.get("name", ""), a.payload.get("net", {}).get("name", "")
                 if name not in ("", its) and name.casefold() in kept:  # planned as free by then
                     say(f"warning: not done: another UniFi network is still called {printable(name)}", file=sys.stderr)
-                    a.made = False
+                    made = False
                     kept.add(its.casefold())
                 elif a.op == "create":
                     as_planned &= unless_refused(a, nets_api.create_network, a.payload["name"], a.payload["vlan"],
@@ -3343,7 +3344,7 @@ def apply(plan: Plan, opn: OPNsense, classic: UniFiClassic, nets_api: Any, direc
                             raise
                         # UniFi knows a use of it, or it is gone: no reason to stop the rest, now or in every run.
                         say(f"warning: UniFi didn't delete it; left as is: {err}", file=sys.stderr)
-                        a.made = False
+                        made = False
                 elif a.payload.get("default"):
                     try:
                         classic.rename_network(_ref(a), a.payload["name"])
@@ -3352,7 +3353,7 @@ def apply(plan: Plan, opn: OPNsense, classic: UniFiClassic, nets_api: Any, direc
                             raise
                         # Refused, as each run would be: no reason to stop the rest either.
                         say(f"warning: UniFi didn't rename it; left as is: {err}", file=sys.stderr)
-                        as_planned = a.made = False
+                        as_planned = made = False
                 elif (a.op == "update" and not unless_refused(a, networks.update, dict(a.payload["net"], id=_ref(a)),
                                                               name, a.payload.get("dhcp_guard"))
                       and name != its):                    # not DHCP Guarding alone
@@ -3364,9 +3365,9 @@ def apply(plan: Plan, opn: OPNsense, classic: UniFiClassic, nets_api: Any, direc
                 elif ntfy and not as_planned:        # it could tell of a network in joins.exclude_networks
                     errors.append("joins: no message, as UniFi refused a network or its name; the next run tries again")
                     say(f"warning: {errors[-1]}", file=sys.stderr)
-                    a.made = False
+                    made = False
                 elif ntfy:
-                    send_join(a, classic, nets_api if nets_api is not classic else None, ntfy)
+                    made = send_join(a, classic, nets_api if nets_api is not classic else None, ntfy)
             elif a.job == "names" and direction == "opnsense_to_unifi":
                 if a.op == "create":
                     unless_refused(a, add_client, classic, a.payload)
@@ -3391,10 +3392,9 @@ def apply(plan: Plan, opn: OPNsense, classic: UniFiClassic, nets_api: Any, direc
                 if not (unless_refused(a, opn.add_alias, a.payload) if a.op == "create" else
                         unless_refused(a, unless_gone, opn.set_alias, ref, a.payload)):
                     touched.discard(fresh)          # nothing saved yet: no reload
+            a.made = made
     except BaseException as exc:
         first = exc
-        if a:
-            a.made = False
         if isinstance(exc, (Refused, NotSent)):      # nothing saved yet: no reload
             touched.discard(fresh)
         raise
@@ -5552,8 +5552,8 @@ def write_report(fd: int, report: dict[str, Any]) -> None:
         report["notes"] = [printable(n) for n in plan.notes]
         report["changes"] = [{"job": a.job, "op": a.op, "text": printable(a.summary), "made": a.made,
                               "lines": [printable(line) for line in a.payload.get("lines", ())]} for a in plan.actions]
-    with contextlib.suppress(OSError), os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(report, f)
+    with contextlib.suppress(OSError), os.fdopen(fd, "w") as f:
+        json.dump(report, f)            # ASCII only
 
 
 def sync_args_words(sync_args: str) -> list[str]:

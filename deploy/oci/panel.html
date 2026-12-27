@@ -322,7 +322,7 @@ const PAGES=[null,
   return `<h1>${n?`The first run would make ${n1(n,"change")}`:"Everything already matches"}</h1><p class="mute">Nothing has been changed yet.</p>${n?`<div class="card" style="padding:4px 16px;margin-top:14px">${changes(dry)}</div>`:""}
   ${dry.limit?`<p class="note">${esc(dry.why)} If the list looks right, allow it for this run only.</p>`:""}
   ${dry.notes.length?`<details class="plain" id="d-dry"><summary>Left out (${dry.notes.length})</summary><ul class="changes">${dry.notes.map(x=>`<li class="mute">${esc(x)}</li>`).join("")}</ul></details>`:""}
-  <p style="margin-top:14px">${dry.limit?"After that, runs start every 10 minutes and keep to the limit.":"With changes on, this runs now and then every 10 minutes. With changes off, each run only shows what it would do."}</p>
+  <p style="margin-top:14px">${dry.limit?`After that, runs start every ${n1(st.minutes||10,"minute")} and keep to the limit.`:`With changes on, this runs now and then every ${n1(st.minutes||10,"minute")}. With changes off, each run only shows what it would do.`}</p>
   ${rest()}${foot(dry.limit?"Allow once and turn on":"Turn on changes","finish",{x:button("Keep changes off","finish-off"),wait:"Saving\u2026"})}`}];
 const ADMIN=what=>`<div class="note bad">This UniFi key can't read device names. ${what} a local admin.<br><button type="button" class="link" data-do="add-admin">Add a local admin</button></div>`;
 function answer(i){const s=done();

@@ -335,6 +335,7 @@ of `config.toml` under Advanced, where "Check changes" shows what the next run w
 
 - It is on in a new container, and stays on once its password is set. With a `config.toml` already there it is off until
   `PANEL=on` is set, on the container or in `sync.env`. `PANEL=off`: never. `PANEL_PORT=<port>`: another port.
+  After a change to `PANEL_PORT` or `PANEL_HTTP`, restart the container.
 - It makes its own certificate, so the browser warns once. To use yours, put it in `/config` as `panel.crt` and
   `panel.key`, readable by user 65534. Behind a proxy that has one: `PANEL_HTTP=on`, then the panel speaks plain http.
 - Password forgotten: "Forgot it" prints a new code in the container's log. Who can read that log can set the password.

@@ -1,26 +1,35 @@
 """Tests for the container image's web page: deploy/oci/panel.py and panel.html.
 
-PanelTest starts the panel as entrypoint.sh does, in a temp folder (UNIFISYNC_ROOT), against test_sync.py's fake
-servers, and talks to it as the page would. The page itself is read as text here, not run.
+Most classes run its code in this process, in a temp folder. PanelTest starts the panel as entrypoint.sh does, in a
+temp folder (UNIFISYNC_ROOT), against test_sync.py's fake servers, and talks to it as the page would. The page itself
+is read as text here, not run.
 """
 
+import base64
+import contextlib
+import hashlib
 import http.client
 import http.cookies
+import io
 import json
 import os
 import re
 import shutil
 import signal
 import socket
+import socketserver
 import ssl
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
+import types
 import unittest
 from pathlib import Path
+from typing import ClassVar
 from unittest import mock
 
 import test_sync
@@ -103,19 +112,36 @@ class Keys(unittest.TestCase):
                          "# mine\nSYNC_ARGS=\nA=3\nA=3\nHC_URL=x\nNEW=y\n")
         self.assertEqual(panel.edit_env("", {"A": "1"}), "A=1\n")
 
-
     def test_a_setting_of_the_wrong_kind_is_still_shown(self):
         self.assertEqual([panel.as_text(kind, 5) for kind in ("commas", "lines", "map", "text")], ["5"] * 4)
         self.assertEqual(panel.as_text("map", {"Haus": 5}), "Haus = 5")
 
-    def test_a_shorter_interval_counts_from_now(self):
+    def test_what_a_run_did(self):
+        def result(rc=0, lines=(), late=False, stopping=False, **data):
+            runner.stopping.is_set = lambda: stopping
+            return runner._result(1000.5, 2.04, rc, list(lines), data, late)
         with mock.patch.multiple(panel, STORE=Path("/nonexistent/a"), HISTORY=Path("/nonexistent/b")):
             runner = panel.Runner()
-        runner.next = time.time() + 7200
-        with mock.patch.object(panel, "wanted", side_effect=[True, False]), mock.patch.object(runner, "problem", return_value=""), \
-                mock.patch.object(runner, "minutes", return_value=5), mock.patch.object(runner.wake, "wait"):
-            runner.loop()
-        self.assertAlmostEqual(runner.next, time.time() + 300, delta=5)
+        change = {"job": "names", "op": "update", "text": "x", "lines": []}
+        done, left = change | {"made": True}, change | {"made": False}
+        shown = {"job": "names", "op": "update", "text": "x"}
+        for want, got in (
+                (("quiet", [], ""), result(changes=[])), (("waiting", [shown], ""), result(changes=[left])),
+                (("changed", [shown], ""), result(changes=[done], applied=True)),
+                (("waiting", [shown | {"left": 1}], ""), result(changes=[left], applied=True)),
+                (("failed", [shown, shown | {"left": 1}], "UniFi: no"),
+                 result(1, ["x", "error: first", "error: UniFi: no", "y"], changes=[done, left], applied=True)),
+                (("failed", [], "Traceback"), result(1, ["a", "Traceback", " "])), (("failed", [], "It ended with 9."), result(9)),
+                (("failed", [], "The run took over 5 minutes and was stopped."), result(143, ["error: stopped"], late=True)),
+                (("failed", [], "3 changes (limit 2)."), result(2, stop="3 changes (limit 2). Re-run with --force if that is intended")
+                 | {"why": "3 changes (limit 2)."})):
+            self.assertEqual((got["kind"], got["changes"], got["why"]), want)
+        self.assertEqual((got["limit"], result(2, stop="UniFi has no clients")["limit"]), (True, False))
+        many = result(changes=[left] * 503, notes=["n"] * 201, not_done=["names and aliases: no", "wifi: no"], jobs=["names"], planned=True)
+        self.assertEqual((len(many["changes"]), many["more"], len(many["notes"]), many["not_done"], many["jobs"], many["planned"]),
+                         (500, 3, 200, ["names", "aliases", "wifi"], ["names"], True))
+        self.assertEqual((many["t"], many["took"], result()["more"], result()["planned"], result()["applied"]), (1000, 2.0, 0, False, False))
+        self.assertEqual([result(rc, stopping=True)["killed"] for rc in (0, 143)] + [result(143)["killed"]], [False, True, False])
 
 
 class History(unittest.TestCase):
@@ -128,7 +154,7 @@ class History(unittest.TestCase):
 
     @staticmethod
     def result(t, kind="quiet", **more):
-        return {"t": t, "took": 1.0, "kind": kind, "why": "", "changes": [], "log": "text", **more}
+        return {"t": t, "took": 1.0, "kind": kind, "why": "", "changes": [], "more": 0, "log": "text", **more}
 
     def test_runs_that_ended_the_same_are_one_entry(self):
         now, history = int(time.time()), panel.History()
@@ -173,10 +199,1682 @@ class Page(unittest.TestCase):
         self.assertIn("default-src 'none'; script-src 'sha256-", policy)
         self.assertIn("frame-ancestors 'none'", policy)
 
+    def test_the_policy_lets_the_pages_own_script_run(self):
+        script = self.text.partition("<script>")[2].partition("</script>")[0].encode()
+        self.assertIn(f"script-src 'sha256-{base64.b64encode(hashlib.sha256(script).digest()).decode()}';", panel.html_page()[1])
+
     def test_it_asks_for_what_there_is(self):
         with mock.patch.multiple(panel, STORE=Path("/nonexistent/a"), HISTORY=Path("/nonexistent/b")):
             actions = {*panel.Panel().actions, "state", "code", "password", "signin", "signout"}
         self.assertEqual(set(re.findall(r'api\("([\w/]+)"', self.text)), actions)
+
+
+THEN, NOW = 1_000_000.0, 2_000_000_000.0
+ADDRESS = "172.16.204.5"
+ADMIN = {"user": "u", "password": "p"}
+PATHS = {"DIR": "", "CONFIG": "config.toml", "ENV_FILE": "sync.env", "PAUSED": "paused", "STORE": "panel.json",
+              "HISTORY": "history.json", "CERT": "panel.crt", "KEY": "panel.key"}
+
+
+class Folder(unittest.TestCase):
+    """The panel's code in this process: /config in a temp folder, no variables on the "container"; self.said: the log."""
+
+    def setUp(self):
+        super().setUp()
+        self.tmp = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.said = []
+        self.patch(mock.patch.multiple(panel, log=self.said.append, own_address=mock.Mock(return_value=ADDRESS),
+                                       **{name: self.tmp / file for name, file in PATHS.items()}))
+        self.patch(mock.patch.dict(os.environ, {"PATH": os.environ["PATH"]}, clear=True))
+
+    def patch(self, patcher):
+        got = patcher.start()
+        self.addCleanup(patcher.stop)
+        return got
+
+
+class Log(unittest.TestCase):
+    def test_a_line_goes_out_also_while_the_scripts_functions_hold_stdout(self):
+        real, held = io.StringIO(), io.StringIO()
+        with mock.patch.object(sys, "__stdout__", real), contextlib.redirect_stdout(held):
+            panel.log("x")
+        self.assertEqual((real.getvalue(), held.getvalue()), ("x\n", ""))
+
+
+class Values(unittest.TestCase):
+    def test_a_refusal_says_why_and_quotes_only_the_start_of_a_long_row(self):
+        cut = "\u201c" + "x" * 60 + "\u201d isn't \u201cWi-Fi name = network\u201d."
+        for key, given, want in (("vlans.rename", "yes", "On or off."), ("wifi.networks", "x" * 200, cut)):
+            with self.assertRaises(panel.Bad) as bad:
+                panel.from_text(key, given)
+            self.assertEqual(str(bad.exception), want)
+
+    def test_blanks_around_a_wifi_name_and_network_are_dropped(self):
+        self.assertEqual(panel.from_text("wifi.networks", "Halle   =   Presse"), {"Halle": "Presse"})
+
+    def test_a_setting_that_is_not_there_is_an_empty_field(self):
+        for kind in ("text", "number", "pick", "tls", "commas", "lines", "map"):
+            for value in (None, ""):
+                with self.subTest(kind=kind, value=value):
+                    self.assertEqual(panel.as_text(kind, value), "")
+
+    def test_what_is_written_reads_back_the_same(self):
+        for value in ({}, "a\x7fb", "B\u00fcro \U0001f3ed"):
+            with self.subTest(value=value):
+                self.assertEqual(tomllib.loads(f"x = {panel.toml_value(value)}"), {"x": value})
+
+    def test_where_an_edit_lands_and_its_comment_stays_in_its_column(self):
+        def noted(line):
+            return line.ljust(36) + " # mine"       # as --setup lays config.toml out
+        for text, key, value, want in (
+                # a "#" inside a value is no comment
+                ("[aliases]\n" + noted('prefix = "a#b"') + "\n", ("aliases", "prefix"), "c",
+                 "[aliases]\n" + noted('prefix = "c"') + "\n"),
+                (noted("max_changes = 5") + "\n", ("", "max_changes"), 7, noted("max_changes = 7") + "\n"),
+                ("[names]\n" + noted('# domain = "o"') + "\nprune = true\n", ("names", "domain"), "x",
+                 "[names]\n" + noted('domain = "x"') + "\nprune = true\n"),
+                ('[names]\ndomain = "o"\n', ("names", "domain"), "x", '[names]\ndomain = "x"\n'),
+                # a new key follows its section's last line, a new section the file's
+                ("[names]\nprune = true\n   \n[aliases]\n", ("names", "domain"), "x",
+                 '[names]\nprune = true\ndomain = "x"\n   \n[aliases]\n'),
+                ("\n[names]  # mine\n", ("", "max_changes"), 7, "max_changes = 7\n\n[names]  # mine\n"),
+                ("[vlans]\nrename = true\n", ("names", "domain"), "x", '[vlans]\nrename = true\n\n[names]\ndomain = "x"\n')):
+            with self.subTest(text=text):
+                self.assertEqual(panel.edit_toml(text, {key: value}), want)
+
+    def test_a_file_written_anew_keeps_the_settings_outside_tables(self):
+        new = panel.edit_toml("max_changes = 5\nnames = { prune = true }\n", {("names", "domain"): "x"})
+        self.assertEqual(tomllib.loads(new), {"max_changes": 5, "names": {"prune": True, "domain": "x"}})
+
+    def test_a_section_that_is_no_table_is_said(self):
+        with self.assertRaisesRegex(panel.Bad, "is written as a single value"):
+            panel.edit_toml('names = "x"\n', {("names", "domain"): "x"})
+
+    def test_a_new_variable_follows_the_last_line_with_text(self):
+        self.assertEqual(panel.edit_env("A=1\n   \n", {"B": "2"}), "A=1\nB=2\n")
+
+    def test_secrets_go_to_the_variables_setup_uses(self):
+        on = dict.fromkeys(("api_key", "login", "vlans", "names", "aliases", "ntfy", "hc"), True)
+        text = panel.sync.config_text({"opn_url": "u", "unifi_url": "u", "site": "s", "parents": [], **on})
+        self.assertEqual(dict(re.findall(r'(?m)^(?:# )?(\w+) = "env:(\w+)"', text)),
+                         {panel.split_key(key)[1]: name for key, name in panel.VARIABLES.items()})
+
+    def test_a_run_gets_as_long_as_the_containers_loop_gives_it(self):
+        loop = (HERE / "deploy" / "oci" / "entrypoint.sh").read_text(encoding="utf-8")
+        self.assertEqual(re.findall(r"timeout -k (\d+) (\d+) ", loop), [(str(panel.STOP_TIME), str(panel.RUN_TIME))])
+
+
+class Files(Folder):
+    def test_a_file_is_on_disk_beside_the_old_one_before_it_takes_its_place(self):
+        path, seen, fsync, replace = self.tmp / "sync.env", [], os.fsync, os.replace
+
+        def synced(fd):
+            seen.append(("synced", os.fstat(fd).st_size))
+            fsync(fd)
+
+        def swapped(new, old):
+            seen.append(("swapped", Path(new).parent, Path(new).name.startswith(panel.UNDONE), old))
+            replace(new, old)
+        path.write_text("old")
+        with mock.patch.object(panel.os, "fsync", synced), mock.patch.object(panel.os, "replace", swapped):
+            panel.write_file(path, "newer")
+        self.assertEqual(seen, [("synced", 5), ("swapped", self.tmp, True, path)])
+        self.assertEqual(([p.name for p in self.tmp.iterdir()], path.read_text()), (["sync.env"], "newer"))
+
+    def test_who_may_read_it_and_the_copy_of_the_old_one(self):
+        path = self.tmp / "config.toml"
+        for mode in (0o600, 0o644):
+            panel.write_file(path, f"old {mode}", mode)
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), mode)
+        panel.write_file(path, "new", 0o644, keep=True)
+        bak = self.tmp / "config.toml.panel.bak"
+        self.assertEqual((path.read_text(), bak.read_text(), stat.S_IMODE(bak.stat().st_mode)), ("new", f"old {0o644}", 0o644))
+
+    def test_a_write_that_fails_is_told_and_leaves_the_old_file_alone(self):
+        path = self.tmp / "sync.env"
+        path.write_text("old")
+        with mock.patch.object(panel.os, "replace", side_effect=OSError("full")), self.assertRaisesRegex(OSError, "full"):
+            panel.write_file(path, "new")
+        self.assertEqual(([p.name for p in self.tmp.iterdir()], path.read_text()), (["sync.env"], "old"))
+
+    def test_a_broken_file_of_ours_counts_as_empty_and_is_said(self):
+        path = self.tmp / "panel.json"
+        self.assertEqual(panel.read_json(path), {})
+        self.assertFalse(self.said)
+        path.write_text("{")
+        self.assertEqual(panel.read_json(path), {})
+        self.assertIn("panel: panel.json can't be read", self.said[-1])
+
+    def test_on_and_off_in_any_spelling(self):
+        for value, want in ((" On ", True), ("1", True), ("true", True), ("YES", True), ("off", False), ("0", False),
+                            ("False", False), ("no", False), ("", None), ("maybe", None)):
+            with self.subTest(value=value), mock.patch.dict(os.environ, {"PANEL": value}):
+                self.assertIs(panel.switched("PANEL"), want)
+
+
+class Door(Folder):
+    def setUp(self):
+        super().setUp()
+        self.now = NOW
+        clock = types.SimpleNamespace(time=lambda: self.now, monotonic=lambda: self.now)
+        self.patch(mock.patch.multiple(panel, time=clock, password_hash=lambda password, salt: hashlib.sha256(
+            salt + password.encode()).hexdigest()))
+        self.door = panel.Door()
+
+    def code(self):
+        self.assertTrue(self.door.new_code("why"))
+        return re.fullmatch(r"why: (\w{4}-\w{4}) \(for 30 minutes\)", self.said[-1])[1]
+
+    def refused(self, text, what, *args, status=400):
+        with self.assertRaises(panel.Bad) as bad:
+            what(*args)
+        self.assertEqual((str(bad.exception), bad.exception.status), (text, status))
+
+    def wrong(self, times=1, address="172.16.0.1"):
+        for _ in range(times):
+            self.refused("Wrong password.", self.door.sign_in, "no", address, status=403)
+
+    def test_a_new_code_once_a_minute_each_good_once_for_30_minutes(self):
+        over = "This code is no longer valid. Print a new one."
+        self.code()
+        self.now += 59
+        self.assertFalse(self.door.new_code("why"))
+        self.now += 1
+        code = self.code()
+        self.now += 30 * 60
+        self.door.set_password(code, "k" * 12)
+        self.refused(over, self.door.set_password, code, "k" * 12)
+        code = self.code()
+        self.now += 30 * 60 + 0.5
+        self.refused(over, self.door.set_password, code, "k" * 12)
+
+    def test_wrong_codes_count_down_to_none(self):
+        code = self.code()
+        for left in ("4 tries left.", "3 tries left.", "2 tries left.", "1 try left."):
+            self.refused(f"Wrong code. {left}", self.door.set_password, "", "k" * 12)
+        self.refused("Wrong code, and no tries left. Print a new one.", self.door.set_password, "", "k" * 12)
+        self.refused("This code is no longer valid. Print a new one.", self.door.set_password, code, "k" * 12)
+
+    def test_a_password_has_12_to_1000_characters(self):
+        code = self.code()
+        self.refused("At least 12 characters.", self.door.set_password, code, "k" * 11)
+        self.refused("At most 1,000 characters.", self.door.set_password, code, "k" * 1001)
+        self.door.set_password(code, "k" * 12)
+        self.assertEqual(self.said[-1], "panel: password set")
+        self.now += 60
+        self.door.set_password(self.code(), "k" * 1000)
+
+    def test_an_old_password_checked_while_a_new_one_is_set_lets_nobody_in(self):
+        self.door.set_password(self.code(), "k" * 12)
+        self.now += 60
+        code, hashed = self.code(), panel.password_hash
+
+        def meanwhile(password, salt):
+            with mock.patch.multiple(panel, password_hash=hashed), mock.patch.object(self.door, "hashing", mock.MagicMock()):
+                self.door.set_password(code, "s" * 12)
+            return hashed(password, salt)
+        with mock.patch.object(panel, "password_hash", meanwhile), self.assertRaisesRegex(panel.Bad, "Wrong password.") as bad:
+            self.door.sign_in("k" * 12, "172.16.0.1")
+        self.assertEqual((bad.exception.field, bad.exception.status), ("password", 403))
+        self.assertEqual(len(self.door.store["signed_in"]), 1)      # who set the new one
+
+    def test_wrong_passwords_slow_that_address_down(self):
+        self.door.set_password(self.code(), "k" * 12)
+        self.wrong(5)
+        self.now += 0.5
+        slow = "Too many wrong passwords. Try again in 30 seconds."
+        self.refused(slow, self.door.sign_in, "k" * 12, "172.16.0.1", status=429)
+        self.wrong(address="172.16.0.2")
+        self.refused(slow, self.door.sign_in, "k" * 12, "172.16.0.1", status=429)
+        self.now += 29.5
+        self.assertTrue(self.door.sign_in("k" * 12, "172.16.0.1"))
+
+    def test_a_right_password_or_a_new_one_forgets_the_wrong_ones(self):
+        self.door.set_password(self.code(), "k" * 12)
+        self.wrong(4)
+        self.door.sign_in("k" * 12, "172.16.0.1")
+        self.wrong()
+        self.now += 60
+        code = self.code()
+        self.wrong(4)
+        self.door.set_password(code, "s" * 12)
+        self.wrong()
+
+    def test_the_addresses_remembered_are_bounded(self):
+        self.door.wrong = {str(i): (1, 0.0) for i in range(1001)}
+        self.wrong()
+        self.assertEqual(len(self.door.wrong), 1)
+
+    def test_a_sign_in_lasts_7_days_and_is_then_dropped(self):
+        token = self.door.set_password(self.code(), "k" * 12)
+        self.now += 7 * 86400 - 1
+        self.assertTrue(self.door.knows(token))
+        self.now += 1
+        self.assertFalse(self.door.knows(token))
+        self.door.sign_in("k" * 12, "172.16.0.1")
+        self.assertEqual(len(json.loads(panel.STORE.read_text())["signed_in"]), 1)
+
+    def test_the_50_newest_sign_ins_are_kept(self):
+        tokens = [self.door.set_password(self.code(), "k" * 12)]
+        for _ in range(59):
+            self.now += 1
+            tokens.append(self.door.sign_in("k" * 12, "172.16.0.1"))
+        self.assertEqual([self.door.knows(token) for token in tokens], [False] * 10 + [True] * 50)
+
+    def test_a_sign_out_holds_after_a_restart(self):
+        gone = self.door.set_password(self.code(), "k" * 12)
+        kept = self.door.sign_in("k" * 12, "172.16.0.1")
+        self.door.sign_out(gone)
+        again = panel.Door()
+        self.assertEqual((again.knows(gone), again.knows(kept)), (False, True))
+
+    def test_without_a_password_no_sign_in_on_file_counts(self):
+        panel.STORE.write_text(json.dumps({"signed_in": {hashlib.sha256(b"k").hexdigest(): NOW + 60}}))
+        self.assertFalse(panel.Door().knows("k"))
+
+
+class Hash(unittest.TestCase):
+    def test_a_stored_password_still_works_after_an_update(self):
+        stored = "288b0446a54edcd64adcb3f18a545e128a17716c05f5b9ad61ad2a4a0be5a57c"
+        self.assertEqual(panel.password_hash("k" * 12, b"s" * 16), stored)
+
+
+class Kept(Folder):
+    @staticmethod
+    def result(t, kind="failed", why="", **more):
+        return {"t": t, "took": 1.0, "kind": kind, "why": why, "changes": [], "more": 0, "log": "x" * 300, **more}
+
+    def test_a_failed_run_keeps_its_log_a_quiet_one_only_its_time(self):
+        history, failed = panel.History(), self.result(int(NOW), why="down", changes=[{"text": "Halle"}], more=100, notes=["n"])
+        history.add(failed)
+        self.assertEqual({k: history.entries[0].get(k) for k in failed if k != "notes"},
+                         {k: v for k, v in failed.items() if k != "notes"})
+        self.assertEqual(history.last, {k: v for k, v in failed.items() if k != "log"})
+        history.add(self.result(int(NOW) + 1, "quiet"))
+        self.assertEqual(history.entries[0], {"t": int(NOW) + 1, "kind": "quiet"})
+
+    def test_other_changes_are_another_entry(self):
+        history = panel.History()
+        for i, (name, more) in enumerate((("Halle", 0), ("Presse", 0), ("Presse", 1), ("Presse", 1))):
+            history.add(self.result(int(NOW) + i, "waiting", changes=[{"text": name}], more=more))
+        self.assertEqual([e.get("n", 1) for e in history.entries], [2, 1, 1])
+
+    def test_the_bar_has_the_last_day_and_the_list_90_days(self):
+        history, t = panel.History(), int(NOW)
+        history.add(self.result(t, why="a"))
+        history.add(self.result(t + 1, why="b"))
+        history.add(self.result(t + 86400, why="c"))
+        self.assertEqual([r[0] for r in history.recent], [t + 1, t + 86400])
+        history.add(self.result(t + 90 * 86400, why="d"))
+        self.assertEqual([e["why"] for e in history.entries], ["d", "c", "b"])
+
+    def test_over_its_size_the_oldest_go_and_the_newest_stays(self):
+        history = panel.History()
+        with mock.patch.object(panel, "KEEP_BYTES", 1800):
+            for i in range(5):
+                history.add(self.result(int(NOW) + i, why=str(i)))
+        whys = [e["why"] for e in history.entries]
+        self.assertTrue(2 <= len(whys) < 5, whys)
+        self.assertEqual(whys, ["4", "3", "2", "1"][:len(whys)])
+        with mock.patch.object(panel, "KEEP_BYTES", 3000):          # bytes, not letters
+            for i in range(5, 15):
+                history.add(self.result(int(NOW) + i, why=str(i), log="\u00fc" * 300))
+        self.assertLessEqual(panel.HISTORY.stat().st_size, 3000)
+        with mock.patch.object(panel, "KEEP_BYTES", 10):
+            history.add(self.result(int(NOW) + 20, why="20"))
+        self.assertEqual([e["why"] for e in history.entries], ["20"])
+
+    def test_a_history_that_cannot_be_written_is_said_and_kept_in_memory(self):
+        with mock.patch.object(panel, "HISTORY", self.tmp / "gone" / "history.json"):
+            history = panel.History()
+            history.add(self.result(int(NOW)))
+        self.assertEqual((len(history.entries), history.rev), (1, 1))
+        self.assertIn("panel: history.json can't be written", self.said[-1])
+
+    def test_of_a_broken_history_only_what_fits_is_used(self):
+        t = int(NOW)
+        for last in ({"kind": "quiet"}, 3):
+            panel.HISTORY.write_text(json.dumps({"recent": [5, [1], "ab", {"a": 1, "b": 2}, [t, "quiet"]], "last": last}))
+            history = panel.History()
+            self.assertEqual((history.recent, history.last), ([[t, "quiet"]], None))
+
+
+class Clock:
+    """The time module as the panel uses it, standing still."""
+    strftime = staticmethod(time.strftime)
+
+    def time(self):
+        return THEN
+
+    monotonic = time
+
+
+class Runs(Folder):
+    """When runs start, and what is kept of them."""
+
+    def setUp(self):
+        super().setUp()
+        self.patch(mock.patch.object(panel, "time", Clock()))
+        panel.CONFIG.write_text("")
+        self.runner = panel.Runner()
+        self.run = self.patch(mock.patch.object(self.runner, "_run", side_effect=self.result))
+        self.extra = {}
+
+    def result(self, options, *args, **kwargs):
+        return {"t": int(THEN), "took": 1.0, "kind": "quiet", "why": "", "changes": [], "log": "text", "rc": 0, "killed": False,
+                "lines": ["text"]} | self.extra
+
+    def loop(self, rounds=1, between=None):
+        """The waits of so many rounds of the loop."""
+        self.runner.wake = mock.Mock()
+        self.runner.wake.wait.side_effect = between
+        with mock.patch.object(panel, "wanted", side_effect=[True] * rounds + [False]):
+            self.runner.loop()
+        return [c.args[0] for c in self.runner.wake.wait.call_args_list]
+
+    def test_the_interval_is_whole_seconds_over_0(self):
+        for value, want in ((None, 10), ("", 10), ("600", 10), ("90", 1.5), ("0", None), ("x", None), ("-5", None),
+                            ("1234567890", None)):
+            with self.subTest(value=value), mock.patch.dict(os.environ, {} if value is None else {"SYNC_INTERVAL": value}):
+                self.assertEqual(self.runner.minutes(), want)
+                self.assertEqual(self.runner.problem(),
+                                 "" if want else "SYNC_INTERVAL must be a number of seconds over 0: no runs until it is")
+        panel.CONFIG.unlink()
+        self.assertEqual(self.runner.problem(), "No config.toml in /config yet.")
+
+    def test_asking_for_a_run_wakes_the_loop_unless_none_can_be_done(self):
+        os.environ["SYNC_INTERVAL"] = "0"
+        with self.assertRaisesRegex(panel.Bad, "SYNC_INTERVAL must be"):
+            self.runner.ask("run")
+        self.assertEqual((self.runner.asked, self.runner.wake.is_set()), ("", False))
+        del os.environ["SYNC_INTERVAL"]
+        self.runner.ask("dry")
+        self.assertEqual((self.runner.asked, self.runner.wake.is_set()), ("dry", True))
+
+    def test_pause_and_go_on(self):
+        self.runner.next = THEN + 500
+        self.runner.pause(True)
+        self.assertIn("Delete this file", panel.PAUSED.read_text())
+        self.assertEqual((self.runner.next, self.runner.wake.is_set()), (THEN + 500, False))
+        self.runner.pause(False)
+        self.assertEqual((panel.PAUSED.exists(), self.runner.next, self.runner.wake.is_set()), (False, THEN, True))
+        self.runner.pause(False)                    # not paused: nothing to complain about
+
+    def test_how_long_the_loop_waits(self):
+        for paused, interval, due, want in ((False, "600", 3, 3), (False, "600", 100, 5), (False, "600", 0.05, 0.2),
+                                            (True, "600", -1, 5), (False, "x", -1, 5)):
+            with self.subTest(paused=paused, interval=interval, due=due):
+                os.environ["SYNC_INTERVAL"] = interval
+                self.runner.pause(paused)
+                self.runner.next = THEN + due
+                self.assertAlmostEqual(self.loop()[0], want)
+        self.run.assert_not_called()
+
+    def test_a_wake_is_used_up(self):
+        self.runner.next = THEN + 100
+        self.runner.wake.set()
+        with mock.patch.object(panel, "wanted", side_effect=[True, False]):
+            self.runner.loop()
+        self.assertFalse(self.runner.wake.is_set())
+
+    def test_a_far_next_run_comes_to_one_interval_from_now(self):
+        for interval, want in (("120", 120), ("x", 600)):
+            os.environ["SYNC_INTERVAL"] = interval
+            self.runner.next = THEN + 7200
+            self.loop()
+            self.assertEqual(self.runner.next, THEN + want, interval)
+
+    def test_a_problem_is_logged_once_each_time_it_comes(self):
+        wrong = "SYNC_INTERVAL must be a number of seconds over 0: no runs until it is"
+        self.runner.next = THEN + 100
+        later, counts = iter(["x", "600", "x", "x"]), []
+
+        def between(_):
+            counts.append(len(self.said))
+            os.environ["SYNC_INTERVAL"] = next(later, "x")
+        os.environ["SYNC_INTERVAL"] = "x"
+        self.loop(5, between)                       # wrong, wrong, fine, wrong, wrong
+        self.assertEqual((counts, self.said), ([1, 1, 1, 2, 2], [wrong, wrong]))
+        self.said.clear()
+        panel.CONFIG.unlink()                       # before the setup: nothing to report
+        self.runner.said = ""
+        self.loop(3)
+        self.assertEqual(self.said, [])
+
+    def test_a_run_that_cannot_start_is_tried_again_in_a_minute(self):
+        self.run.side_effect = OSError("Cannot allocate memory")
+        self.runner.next = THEN
+        self.loop(2)
+        self.assertEqual((self.run.call_count, self.runner.next, self.runner.running), (1, THEN + 60, ""))
+        self.assertIn("panel: the run didn't start: Cannot allocate memory", self.said)
+
+    def test_a_run_is_dated_in_the_log_and_kept_without_its_raw_output(self):
+        self.runner._scheduled("run")
+        self.assertRegex(self.said[0], r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d ")
+        self.assertEqual(set(self.runner.history.last), {"t", "took", "kind", "why", "changes"})
+
+    def test_a_run_cut_short_by_the_stop_is_not_kept(self):
+        self.extra = {"killed": True}
+        self.runner._scheduled("run")
+        self.assertEqual((self.runner.history.entries, self.runner.history.last, self.runner.running), ([], None, ""))
+
+    def test_no_run_starts_once_the_panel_stops(self):
+        self.runner.stopping.set()
+        self.runner._scheduled("run")
+        self.run.assert_not_called()
+
+    def test_every_run_but_a_dry_one_puts_the_next_one_off(self):
+        for what, interval, before, after in (("run", "600", 123, 600), ("apply", "600", 123, 600), ("dry", "600", 123, 123),
+                                              ("dry", "600", -5, 600),      # it was due: not one right after
+                                              ("run", "90", 123, 90), ("run", "x", 123, 600)):   # spoiled during the run
+            with self.subTest(what=what, interval=interval, before=before):
+                os.environ["SYNC_INTERVAL"] = interval
+                self.runner.next = THEN + before
+                self.runner._scheduled(what)
+                self.assertEqual(self.runner.next, THEN + after)
+
+
+class Checks(Folder):
+    """The page's check: with settings that aren't saved."""
+
+    def setUp(self):
+        super().setUp()
+        self.runner = panel.Runner()
+        self.ran, self.rcs = [], []
+        self.patch(mock.patch.object(self.runner, "_run", side_effect=self.fake))
+
+    def fake(self, options, config, env):
+        path = Path(config)
+        self.ran.append((options[-1], path.parent, path.name.startswith(panel.UNDONE), path.read_text(),
+                         stat.S_IMODE(path.stat().st_mode)))
+        return {"rc": self.rcs.pop(0) if self.rcs else 0}
+
+    def test_the_config_is_tried_from_a_private_file_that_goes_again(self):
+        self.assertEqual(len(self.runner.check("x = 1\n", {}, "--check", "")), 2)
+        self.assertEqual(self.ran, [(mode, self.tmp, True, "x = 1\n", 0o600) for mode in ("--check", "--no-alerts")])
+        self.assertEqual(list(self.tmp.iterdir()), [])
+
+    def test_sync_args_the_script_refuses_go_to_it_as_they_are(self):
+        # It says why. Left out, their "--only" would be too, and every job done.
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"SYNC_ARGS": "--only vlans --nonsense"}), contextlib.redirect_stdout(out):
+            self.assertEqual(self.runner._options("apply"), ["--only", "vlans", "--nonsense", "--apply"])
+            self.runner.check("", {}, "")
+        self.assertEqual((self.runner._run.call_args[0][0], out.getvalue()), (["--only", "vlans", "--nonsense", "--no-alerts"], ""))
+
+    def test_the_first_that_fails_is_the_last(self):
+        self.rcs = [1]
+        self.assertEqual(self.runner.check("", {}, "--check", ""), [{"rc": 1}])
+        self.assertEqual(len(self.ran), 1)
+
+    def test_a_check_during_a_long_run_is_turned_away(self):
+        got = []
+
+        def ask():
+            try:
+                got.append(self.runner.check("", {}, ""))
+            except panel.Bad as err:
+                got.append((str(err), err.status))
+        with mock.patch.object(panel, "CHECK_WAIT", 0.01), self.runner.one:
+            thread = threading.Thread(target=ask, daemon=True)
+            thread.start()
+            thread.join(2)
+            self.assertEqual(got, [("A run is going on. Try again when it is done.", 409)])
+        self.assertEqual(self.ran, [])
+
+
+class Child(Folder):
+    """One run of the script, here a stand-in for it."""
+
+    def setUp(self):
+        super().setUp()
+        self.script = self.tmp / "fake.py"
+        self.patch(mock.patch.object(panel, "SCRIPT", self.script))
+        self.runner = panel.Runner()
+        self.fake("")
+
+    def fake(self, body):
+        self.script.write_text("import json, os, signal, subprocess, sys, time\n"
+                               "REPORT = int(sys.argv[sys.argv.index('--report-fd') + 1])\n"
+                               f"def ready(): open({str(self.tmp / 'ready')!r}, 'w').close()\n" + body)
+
+    def wait_until_ready(self):
+        end = time.monotonic() + 10
+        while not (self.tmp / "ready").exists():
+            self.assertLess(time.monotonic(), end)
+            time.sleep(0.01)
+
+    def late(self, body, **more):
+        """A run whose time is up as soon as it is ready."""
+        test = self
+
+        class Popen(subprocess.Popen):
+            def wait(self, timeout=None):
+                if timeout is not None:
+                    test.wait_until_ready()
+                return super().wait(timeout)
+        self.fake(body)
+        (self.tmp / "ready").unlink(missing_ok=True)
+        with mock.patch.object(panel.subprocess, "Popen", Popen), mock.patch.multiple(panel, **{"RUN_TIME": 0.05} | more):
+            return self.runner._run([], echo=self.echo)
+
+    def test_what_it_is_started_with(self):
+        self.fake("print(json.dumps([sys.argv[1:], os.fstat(0).st_rdev == os.stat(os.devnull).st_rdev]))")
+
+        def started(*args, **kwargs):
+            argv, no_input = json.loads(self.runner._run(*args, **kwargs)["lines"][0])
+            self.assertTrue(no_input)
+            at = argv.index("--report-fd")
+            del argv[at:at + 2]                     # the number of its pipe
+            return argv
+        own = os.dup(0)                             # an input of our own, which the run must not get
+        read, write = os.pipe()
+        os.dup2(read, 0)
+        try:
+            common = ["-c", str(panel.CONFIG), "--run-as", "nobody"]
+            self.assertEqual(started(["--apply"]), [*common, "--apply"])
+            panel.ENV_FILE.write_text("A=1\n")
+            self.assertEqual(started([]), [*common, "--env-file", str(panel.ENV_FILE)])
+            # A check brings its own settings and variables.
+            self.assertEqual(started([], "other.toml", dict(os.environ)), ["-c", "other.toml", "--run-as", "nobody"])
+        finally:
+            os.dup2(own, 0)
+            for fd in own, read, write:
+                os.close(fd)
+
+    def test_its_output_goes_to_the_log_only_when_asked(self):
+        self.fake("sys.stdout.buffer.write(b'a\\xffb\\nsecond\\n')")
+        result = self.runner._run([])
+        self.assertEqual((result["lines"], self.said), (["a\ufffdb", "second"], []))
+        self.assertTrue(0 <= result["took"] < 30, result["took"])
+        self.runner._run([], echo=True)
+        self.assertEqual(self.said, ["a\ufffdb", "second"])
+
+    def test_output_that_comes_after_its_end_counts(self):
+        later = "import os, time; time.sleep(0.4); print('after', flush=True); os.write(%d, b'{\"jobs\": [\"names\"]}')"
+        self.fake(f"subprocess.Popen([sys.executable, '-c', {later!r} % REPORT], pass_fds=(REPORT,))")
+        result = self.runner._run([])
+        self.assertEqual((result["lines"], result["jobs"]), (["after"], ["names"]))
+
+    def test_a_report_cut_short_counts_as_none(self):
+        self.fake("os.write(REPORT, b'{\"changes\": ['); print('error: no'); sys.exit(1)")
+        result = self.runner._run([])
+        self.assertEqual((result["kind"], result["why"], result["changes"]), ("failed", "no", []))
+
+    def test_a_run_that_cannot_start_leaves_nothing_open(self):
+        fds, pipe = [], os.pipe
+
+        def seen():
+            fds.extend(got := pipe())
+            return got
+        with mock.patch.object(panel.os, "pipe", seen), \
+                mock.patch.object(panel.subprocess, "Popen", side_effect=OSError("no memory")), \
+                self.assertRaisesRegex(OSError, "no memory"):
+            self.runner._run([])
+        self.assertEqual(len(fds), 2)
+        for fd in fds:
+            with self.assertRaises(OSError):
+                os.fstat(fd)
+
+    def test_a_run_that_takes_too_long_is_stopped(self):
+        hangs = "signal.signal(signal.SIGTERM, signal.SIG_IGN); ready(); time.sleep(3)"
+        for self.echo, logged in ((True, ["stopped: the run took over 5 minutes"]), (False, [])):
+            self.said.clear()
+            result = self.late(hangs, STOP_TIME=0.05)
+            self.assertEqual((result["rc"], result["why"]), (-signal.SIGKILL, "The run took over 5 minutes and was stopped."))
+            self.assertEqual(self.said, logged)
+        self.echo = True
+        self.said.clear()
+        self.fake("pass")
+        self.runner._run([], echo=True)
+        self.assertEqual(self.said, [])           # one in time says nothing of the sort
+
+    def test_a_late_run_gets_time_to_finish(self):
+        self.echo = False
+        result = self.late("def end(*_):\n time.sleep(0.3); print('reloaded'); sys.exit(0)\n"
+                           "signal.signal(signal.SIGTERM, end); ready(); time.sleep(3)", STOP_TIME=10)
+        self.assertEqual((result["rc"], result["lines"]), (0, ["reloaded"]))
+
+    def test_a_stop_ends_the_run_that_is_going(self):
+        self.fake("ready(); time.sleep(3)")
+        got = []
+        # From a thread that would keep the process alive, as the loop's is.
+        thread = threading.Thread(target=lambda: got.append(self.runner._run([])), daemon=False)
+        thread.start()
+        self.wait_until_ready()
+        # Whatever still holds the run's output open can't keep the panel from ending.
+        readers = [t for t in threading.enumerate() if t.name.endswith(("(listen)", "(collect)"))]
+        self.assertEqual([t.daemon for t in readers], [True, True])
+        self.runner.stop()
+        thread.join(10)
+        self.assertEqual((got[0]["rc"], got[0]["killed"], self.runner.wake.is_set()), (-signal.SIGTERM, True, True))
+
+    def test_a_run_that_starts_during_the_stop_ends_at_once(self):
+        self.fake("time.sleep(3)")
+        self.runner.stop()                          # nothing is going: nothing to end
+        self.assertEqual(self.runner._run([])["rc"], -signal.SIGTERM)
+
+    def test_what_a_result_leaves_out(self):
+        def result(rc=0, lines=(), **data):
+            return self.runner._result(THEN, 1.0, rc, list(lines), data, False)
+        change = {"job": "names", "op": "update", "text": "x", "lines": ["a"]}
+        self.assertEqual(result(changes=[change | {"made": True, "other": 1}])["changes"], [change])
+        long = result(1, ["y" * 9000])
+        self.assertEqual((len(long["why"]), len(long["log"]), long["jobs"]), (2000, 8000, []))
+        self.assertFalse(result(1, stop="Too many. Re-run with --force if that is intended")["limit"])
+
+
+CONFIG = """# by hand
+[opnsense]
+url = "https://opnsense.example.com"
+key = "env:OPN_KEY"
+secret = "env:OPN_SECRET"
+
+[unifi]
+url = "https://unifi.example.com"
+api_key = "env:UNIFI_API_KEY"
+
+[vlans]
+parents = ["igb1"]
+
+[names]
+enabled = false
+direction = "both"           # not built yet, but the job is off
+"""
+ENV = "OPN_KEY=k\nOPN_SECRET=s\nUNIFI_API_KEY=key\n"
+
+
+class SettingsPage(Folder):
+    """The settings page."""
+
+    def setUp(self):
+        super().setUp()
+        panel.CONFIG.write_text(CONFIG)
+        panel.ENV_FILE.write_text(ENV)
+        self.runner = panel.Runner()
+        self.settings = panel.Settings(self.runner)
+
+    def shown(self):
+        return {f["key"]: f for g in self.settings.show()["groups"] for f in g["fields"]}
+
+    def refused(self, given, field, text):
+        with self.assertRaises(panel.Bad) as bad:
+            self.settings.changed(given)
+        self.assertEqual(bad.exception.field, field, given)
+        self.assertIn(text, str(bad.exception))
+
+    def test_what_the_page_gets(self):
+        groups = self.settings.show()["groups"]
+        self.assertEqual([g["name"] for g in groups], [name for name, _ in panel.GROUPS])
+        _, label, help_, kind, choices = panel.FIELDS["unifi.unifi_os"]
+        fields = self.shown()
+        self.assertEqual(fields["unifi.unifi_os"], {"key": "unifi.unifi_os", "label": label, "help": help_, "kind": kind,
+                                                    "choices": choices, "value": "auto"})
+        # Defaults, also of a section that isn't there.
+        self.assertEqual([fields[k]["value"] for k in ("run.minutes", "vlans.rename", "aliases.prefix")], ["10", True, "unifi_"])
+        os.environ["SYNC_INTERVAL"] = "x"
+        self.assertEqual(self.shown()["run.minutes"]["value"], "")
+
+    def test_a_secret_is_set_or_not_wherever_it_is_written(self):
+        for written, env, want in (('"env:OPN_KEY"', {}, True), ('"env:OTHER"', {}, False), ('"env:OTHER"', {"OTHER": "k"}, True),
+                                   ('"abcdefgh"', {}, True), ('""', {}, False)):
+            with self.subTest(written=written, env=env), mock.patch.dict(os.environ, env):
+                panel.CONFIG.write_text(CONFIG.replace('"env:OPN_KEY"', written))
+                self.assertEqual(self.shown()["opnsense.key"]["set"], want)
+        # One written into config.toml goes to the usual variable when it is typed anew.
+        panel.CONFIG.write_text(CONFIG.replace('"env:OPN_KEY"', '"abcdefgh"'))
+        text, values, _ = self.settings.changed({"opnsense.key": "new"})
+        self.assertEqual((tomllib.loads(text)["opnsense"]["key"], values["OPN_KEY"]), ("env:OPN_KEY", "new"))
+
+    def test_a_section_that_is_no_table_shows_as_nothing(self):
+        panel.CONFIG.write_text("vlans = 5\n")
+        self.assertEqual((self.shown()["vlans.parents"]["value"], self.shown()["vlans.rename"]["value"]), ("", False))
+
+    def test_the_containers_variables_lock_their_fields(self):
+        for name, key in (("SYNC_ARGS", "run.apply"), ("SYNC_INTERVAL", "run.minutes")):
+            with mock.patch.dict(os.environ, {name: "600"}):
+                self.assertEqual({k: f["locked"] for k, f in self.shown().items() if "locked" in f}, {key: name})
+                self.refused({key: True}, key, f"{name} is set on the container")
+
+    def test_a_config_that_is_missing_or_broken(self):
+        panel.CONFIG.unlink()
+        self.assertEqual(self.settings.config(), {})
+        for broken in b"[vlans\n", b"a = '\xff'\n":
+            panel.CONFIG.write_bytes(broken)
+            with self.assertRaisesRegex(panel.Bad, "config.toml can't be read"):
+                self.settings.config()
+
+    def test_only_known_settings_are_changed(self):
+        for given in {}, ["run.apply"], "run.apply", {"run.apply": True, "nothing": 1}:
+            self.refused(given, "", "Nothing to change.")
+
+    def test_a_sync_env_the_runs_refuse_is_not_edited(self):
+        for broken in b"export A=1\n", b"A=\xff\n":
+            panel.ENV_FILE.write_bytes(broken)
+            self.refused({"run.minutes": "5"}, "", "sync.env can't be read")
+
+    def test_minutes_between_runs(self):
+        for given, want in (("1", "60"), (" 5 ", "300"), ("1.5", "90")):
+            self.assertEqual(self.settings.changed({"run.minutes": given})[1]["SYNC_INTERVAL"], want)
+        for given in 5, None, "0.99", "x", "1e3", "100000", "-5":
+            self.refused({"run.minutes": given}, "run.minutes", "1 or more")
+
+    def test_make_changes_keeps_the_other_words(self):
+        for args, on, want in (("--only vlans", True, "--apply --only vlans"), ("--apply --only vlans", True,
+                               "--apply --only vlans"), ("--only vlans --apply", False, "--only vlans")):
+            panel.ENV_FILE.write_text(ENV + f"SYNC_ARGS={args}\n")
+            self.assertEqual(self.settings.changed({"run.apply": on})[1]["SYNC_ARGS"], want)
+        panel.ENV_FILE.write_text(ENV + "SYNC_ARGS=--appl\n")     # "off" couldn't take it out
+        self.refused({"run.apply": False}, "run.apply", "write it whole")
+
+    def test_an_address_gets_its_scheme(self):
+        for key in "opnsense.url", "unifi.url":
+            keys = {k: "new" for k in panel.SENT_TO[key][:2 if key == "opnsense.url" else 1]}
+            text = self.settings.changed({key: "other.example.com"} | keys)[0]
+            self.assertEqual(tomllib.loads(text)[key.partition(".")[0]]["url"], "https://other.example.com")
+
+    def test_the_same_address_again_needs_no_key(self):
+        for url in "opnsense.example.com", "https://opnsense.example.com":
+            self.settings.changed({"opnsense.url": url})
+        self.refused({"opnsense.url": "other.example.com"}, "opnsense.key", "again")
+
+    def test_a_first_save_without_a_sync_env(self):
+        panel.ENV_FILE.unlink()
+        self.settings.save({"run.minutes": "5"})
+        self.assertEqual(panel.ENV_FILE.read_text(), "SYNC_INTERVAL=300\n")
+        self.assertEqual(panel.CONFIG.read_text(), CONFIG)
+        panel.ENV_FILE.unlink()
+        self.settings.save({".max_changes": "33"})
+        self.assertEqual(tomllib.loads(panel.CONFIG.read_text())["max_changes"], 33)
+
+    def test_only_a_file_that_changes_is_written(self):
+        backups = panel.ENV_FILE.with_name("sync.env.panel.bak"), panel.CONFIG.with_name("config.toml.panel.bak")
+        self.settings.save({"run.minutes": "5", ".max_changes": "33"})
+        config = panel.CONFIG.read_text()
+        self.assertEqual([p.read_text() for p in backups], [ENV, CONFIG])
+        self.settings.save({".max_changes": "34"})          # sync.env stays, and what was kept of it
+        self.assertEqual([p.read_text() for p in backups], [ENV, config])
+        env, config = panel.ENV_FILE.read_text(), panel.CONFIG.read_text()
+        kept = backups[1].read_text()
+        self.settings.save({"run.minutes": "6"})            # config.toml stays
+        self.assertEqual([p.read_text() for p in backups], [env, kept])
+        self.assertEqual(panel.CONFIG.read_text(), config)
+
+    def test_a_save_is_logged_by_name_and_wakes_the_runs(self):
+        self.settings.save({"run.minutes": "5", ".max_changes": "33", "opnsense.key": "hidden"})
+        self.assertEqual(self.said, ["panel: settings changed: max_changes, opnsense.key, run.minutes"])
+        self.assertTrue(self.runner.wake.is_set())
+
+    def test_a_checks_result_for_the_page(self):
+        result = {"kind": "failed", "why": "w", "changes": [], "more": 0, "limit": False, "notes": []}
+        self.assertEqual(panel.shown(result | {"lines": ["ok    one", "FAIL  two -> do", "not FAIL"], "rc": 1, "log": "x"}),
+                         result | {"fails": ["two -> do"]})
+
+
+class Typed(unittest.TestCase):
+    """What is typed for a secret or an address."""
+
+    def refused(self, text, call, *args, **kwargs):
+        with self.assertRaisesRegex(panel.Bad, text):
+            call(*args, **kwargs)
+
+    def test_secrets(self):
+        for value in "", "  ", 5, None:
+            self.refused("Fill this in", panel.secret, "opnsense.key", value, empty_ok=False)
+        self.assertEqual(panel.secret("opnsense.key", "  "), "")
+        for key in "unifi.api_key", "alerts.ntfy_token":
+            self.refused("plain letters", panel.secret, key, "schl\u00fcssel")
+        self.assertEqual(panel.secret("unifi.password", " schl\u00fcssel "), "schl\u00fcssel")
+        self.assertEqual(panel.secret("alerts.healthchecks_url", "hc.example.com"), "https://hc.example.com")
+        self.refused("no topic", panel.secret, "alerts.ntfy_url", "ntfy.example.com")
+
+    def test_addresses(self):
+        for value in "", "  ", 5, None:
+            self.refused("Fill this in", panel.address, value, "unifi.url")
+        self.assertEqual(panel.address(" unifi.example.com ", "unifi.url"), "https://unifi.example.com")
+
+
+class Loopback(socket.socket):
+    """A server's socket: bound to 127.0.0.1 whatever it asks for. An IPv6 one starts IPv6-only, as on some hosts."""
+    asked: ClassVar[list] = []
+
+    def __init__(self, *args, **kw):
+        super().__init__(*args, **kw)
+        if self.family == socket.AF_INET6 and "fileno" not in kw:
+            self.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+
+    def bind(self, address):
+        self.asked.append(address[0])
+        super().bind(("::ffff:127.0.0.1" if self.family == socket.AF_INET6 else "127.0.0.1", address[1]))
+
+
+@contextlib.contextmanager
+def loopback(dualstack=True):
+    Loopback.asked.clear()
+    with mock.patch.object(socket, "socket", Loopback), mock.patch.object(socket, "has_dualstack_ipv6", lambda: dualstack):
+        yield
+
+
+class Steps(Folder, test_sync.FakeServers):
+    """The setup against the fake servers."""
+
+    def setUp(self):
+        super().setUp()
+        test_sync.FakeOPNsense.state["vlans"] = [test_sync.opn_vlan("a", "igb1", "204", "Halle"),
+                                                 test_sync.opn_vlan("b", "igb1", "205", "Presse")]
+        test_sync.FakeOPNsense.state["leases"] = [test_sync.opn_lease("172.16.204.9", "aa:aa:aa:aa:aa:01", "x", "vlan0204")]
+        self.o_url = self.cfg["opnsense"]["url"]
+        self.runner = mock.Mock()
+        self.runner.problem.return_value = ""
+        self.setup = panel.Setup(self.runner)
+
+    def opn(self, **given):
+        self.setup.opnsense({"url": self.o_url, "key": "k", "secret": "s"} | given)
+
+    def uni(self, **given):
+        self.setup.unifi_({"url": self.u_url, "key": "key"} | given)
+
+    def answered(self, **alerts):
+        self.opn()
+        self.uni()
+        self.setup.what({"vlans": True, "parents": ["igb1"]})
+        self.setup.tell(alerts)
+
+    def refused(self, call, given, field, text, status=400):
+        with self.assertRaises(panel.Bad) as bad:
+            call(given)
+        self.assertEqual((bad.exception.field, bad.exception.status), (field, status), str(bad.exception))
+        self.assertIn(text, str(bad.exception))
+
+
+class Connections(Steps):
+    def test_an_https_address_is_checked_however_it_is_typed(self):
+        with mock.patch.object(s, "https_address", lambda server, url: url), \
+                mock.patch.object(s, "certificate_problem", return_value="self-signed") as problem:
+            for typed, want in (("HTTPS://opn.example.com", ("HTTPS://opn.example.com", "self-signed")),
+                                ("opn.example.com", ("https://opn.example.com", "self-signed")),
+                                ("http://opn.example.com", ("http://opn.example.com", "no https"))):
+                with self.subTest(typed=typed):
+                    self.assertEqual(self.setup._reach("OPNsense", {"url": typed}, "opnsense.url"), want)
+            problem.side_effect = s.Unreachable("no route")
+            self.refused(lambda _: self.opn(url="opn.example.com"), None, "opnsense.url",
+                         "Cannot connect to https://opn.example.com: no route")
+
+    def test_no_key_goes_to_an_http_address_that_redirects_to_https(self):
+        url = self.odd_server(301, [("Location", "https://127.0.0.1:1/")])
+        for server, call, field in (("OPNsense", self.opn, "opnsense.url"), ("UniFi", self.uni, "unifi.url")):
+            out = io.StringIO()
+            with self.subTest(server=server), contextlib.redirect_stdout(out), \
+                    mock.patch.object(s, "certificate_problem", return_value=""):
+                self.refused(lambda _, call=call: call(url=url), None, field, "https://127.0.0.1:1")
+                self.assertIn(f"{server}: {url} redirects to https://127.0.0.1:1", out.getvalue())
+
+    def test_certificates_that_passed_are_checked_from_then_on(self):
+        seen, real = [], s.Http.__init__
+
+        def noted(http, base, verify_tls=True, *more):
+            seen.append(verify_tls)
+            real(http, base, verify_tls, *more)
+        for problem, checked in (("", True), ("self-signed certificate", False)):
+            with self.subTest(problem=problem), mock.patch.object(s.Http, "__init__", noted), \
+                    mock.patch.object(panel.Setup, "_reach", side_effect=lambda server, given, key, why=problem: (given["url"], why)):
+                for connect in (self.opn, self.uni, lambda: self.uni(key="", **ADMIN)):
+                    seen.clear()
+                    connect()
+                    self.assertEqual(set(seen), {checked})
+                self.answered()
+                self.setup.finish({})
+                cfg = tomllib.loads(panel.CONFIG.read_text())
+                self.assertEqual((cfg["opnsense"]["verify_tls"], cfg["unifi"]["verify_tls"]), (checked, checked))
+                panel.CONFIG.unlink()
+
+    def test_a_variable_on_the_container_wins_unless_it_says_the_same(self):
+        os.environ["OPN_KEY"] = "k"
+        self.opn()
+        os.environ.update(OPN_KEY="other", UNIFI_API_KEY="other")
+        for call, field in ((self.opn, "opnsense.key"), (self.uni, "unifi.api_key")):
+            self.refused(lambda _, call=call: call(), None, field, "is set on the container and wins")
+
+
+class OpnsenseStep(Steps):
+    def test_an_empty_key_or_secret_is_not_tried(self):
+        for name, field in (("key", "opnsense.key"), ("secret", "opnsense.secret")):
+            with self.subTest(name=name):
+                self.refused(lambda given: self.opn(**given), {name: ""}, field, "Fill this in")
+
+    def test_only_opnsense_s_answer_is_taken(self):
+        for status, data in ((200, []), (200, "<html>"), (200, {}), (200, {"rows": 3})):
+            with self.subTest(data=data), mock.patch.object(s, "opn_answer", return_value=(status, data)):
+                self.refused(lambda _: self.opn(), None, "opnsense.url", "not an OPNsense answer")
+        for status, data in ((200, {"rows": []}), (403, {"message": "Forbidden"})):     # a key without that right
+            with self.subTest(status=status), mock.patch.object(s, "opn_answer", return_value=(status, data)):
+                self.setup.opn = {}
+                self.opn()
+                self.assertEqual(self.setup.show()["opnsense"]["url"], self.o_url)
+
+    def test_each_card_shows_its_vlans_where_they_can_be_read(self):
+        for deny, want in ((set(), [("igb0", False, ["no VLANs"]), ("igb1", True, ["VLAN 204 Halle", "VLAN 205 Presse"])]),
+                           ({"interfaces/vlan_settings/search_item"}, [("igb0", False, []), ("igb1", False, [])])):
+            with self.subTest(deny=deny):
+                test_sync.FakeOPNsense.deny = deny
+                self.opn()
+                cards = self.setup.show()["opnsense"]["cards"]
+                self.assertEqual([(c["id"], c["on"], c["vlans"]) for c in cards], want)
+                self.assertEqual([c["text"] for c in cards], list(test_sync.CARDS.values()))
+
+    def test_a_new_opnsense_asks_what_to_sync_again(self):
+        self.answered()
+        self.assertEqual(self.setup.show()["jobs"], {"vlans": True, "names": False, "aliases": False, "parents": ["igb1"]})
+        self.opn()
+        self.assertNotIn("jobs", self.setup.show())
+        self.refused(lambda _: self.setup.dry(), None, "", "isn't complete")
+
+
+class UnifiStep(Steps):
+    def test_what_is_refused_and_where(self):
+        for given, field, text in (
+                ({"url": ""}, "unifi.url", "Fill this in"), ({"key": "schlüssel"}, "unifi.api_key", "Only plain letters"),
+                ({"key": "", "user": "", "password": "p"}, "unifi.username", "Fill this in"),
+                ({"key": "", "user": "u", "password": ""}, "unifi.password", "Fill this in"),
+                ({"key": "", "user": "a b", "password": "p"}, "unifi.username", "can't hold"),
+                ({"key": "", "user": "u", "password": "wrong"}, "unifi.password", "password refused")):
+            with self.subTest(given=given):
+                self.refused(lambda given: self.uni(**given), given, field, text)
+        for answer, field, text in (((403, None), "unifi.api_key", "refused this key"),
+                                    ((200, None), "unifi.url", "not a UniFi OS answer"),
+                                    ((500, "10.0.160"), "unifi.url", "not a UniFi OS answer")):
+            with self.subTest(answer=answer), mock.patch.object(s, "unifi_version", return_value=answer):
+                self.refused(lambda _: self.uni(), None, field, text)
+        with mock.patch.object(panel.Setup, "_sites", return_value=[]):
+            self.refused(lambda _: self.uni(), None, "unifi.url", "no sites found")
+        self.assertEqual(self.setup.show(), {})
+
+    def test_a_local_admin_alone_connects_and_is_signed_out(self):
+        for mode in ("os", "legacy"):
+            with self.subTest(mode=mode):
+                test_sync.FakeUniFi.mode, test_sync.FakeUniFi.logouts = mode, []
+                self.uni(key="", **ADMIN)
+                got = self.setup.show()["unifi"]
+                self.assertEqual((got["key"], got["admin"], got["reads_names"]), (False, True, True))
+                self.assertTrue(test_sync.FakeUniFi.logouts)
+                self.assertEqual(s.SESSIONS, [])
+
+    def test_an_admin_s_sites_are_listed_by_their_long_name_where_there_is_one(self):
+        test_sync.FakeUniFi.sites_before = [("halle", "Halle Nord"), ("lager", ""), ("", "Presse")]
+        self.uni(key="", **ADMIN)
+        self.assertEqual(self.setup.show()["unifi"]["site"], "default")     # the first whose names this admin may read
+        self.assertEqual(self.setup.show()["unifi"]["sites"],
+                         [("halle", "Halle Nord"), ("lager", "lager"), ("default", "Default")])
+
+    def test_a_key_s_sites_go_by_their_short_name_or_id(self):
+        rows = [{"internalReference": "halle", "name": "Halle"}, {"id": "abc", "name": "Lager"}, {"name": "Presse"}]
+        with mock.patch.object(s.UniFiOfficial, "_paged", return_value=rows):
+            self.uni()
+        self.assertEqual(self.setup.show()["unifi"]["sites"], [("halle", "Halle"), ("abc", "Lager")])
+
+    def test_the_key_is_kept_only_when_asked_and_only_if_there_is_one(self):
+        self.uni(keep=True)                                 # nothing to keep yet: an ordinary connect
+        other = self.u_url.replace("127.0.0.1", "localhost")
+        self.uni(url=other)
+        self.assertEqual(self.setup.show()["unifi"]["url"], other)
+
+    def test_a_typed_admin_is_tried_itself_also_beside_a_key_that_would_do(self):
+        self.uni()
+        self.refused(self.setup.unifi_, {"keep": True, "user": "u", "password": "wrong"}, "unifi.password", "password refused")
+
+    def test_an_admin_beside_a_key_needs_no_look_at_the_front_page(self):
+        test_sync.FakeUniFi.drop_root = True                # some proxies close on /: a key already says UniFi OS
+        self.uni(**ADMIN)
+        self.assertTrue(self.setup.show()["unifi"]["reads_names"])
+
+    def test_who_cannot_read_names(self):
+        test_sync.FakeUniFi.classic_deny = {"/api/s/default/rest/user"}
+        self.uni()                                          # a key: said, and the setup goes on
+        got = self.setup.show()["unifi"]
+        self.assertEqual((got["reads_names"], got["site"]), (False, "default"))
+        self.refused(self.setup.unifi_, {"keep": True, **ADMIN}, "unifi.password", "give it Site Admin")
+        with mock.patch.object(s.UniFiClassic, "known_clients", side_effect=s.ApiError("boom", 500)):
+            self.refused(lambda _: self.uni(), None, "unifi.url", "UniFi: boom")
+
+    def test_another_site_is_looked_at_before_it_is_taken(self):
+        self.refused(self.setup.site, {"site": "default"}, "", "No such site")
+        test_sync.FakeUniFi.sites_before = [("halle", "Halle")]         # the fake's key and admin may read only "default"
+        self.uni()
+        self.refused(self.setup.site, {"site": "lager"}, "", "No such site")
+        for site, reads in (("halle", False), ("default", True)):
+            self.setup.site({"site": site})
+            got = self.setup.show()["unifi"]
+            self.assertEqual((got["site"], got["reads_names"]), (site, reads))
+        with mock.patch.object(s.UniFiClassic, "known_clients"):
+            self.uni(key="", **ADMIN)
+        self.setup.site({"site": "default"})
+        before = len(test_sync.FakeUniFi.logouts)
+        self.refused(self.setup.site, {"site": "halle"}, "unifi.password", "Site Admin")
+        self.assertEqual((self.setup.show()["unifi"]["site"], len(test_sync.FakeUniFi.logouts), s.SESSIONS),
+                         ("default", before + 1, []))
+
+
+class Choices(Steps):
+    def test_jobs_need_both_connections(self):
+        for connect in (self.opn, self.uni):
+            with self.subTest(only=connect.__name__):
+                self.setup.opn, self.setup.unifi = {}, {}
+                connect()
+                self.refused(self.setup.what, {"vlans": True, "parents": ["igb1"]}, "", "Connect OPNsense and UniFi first")
+
+    def test_the_cards_are_names_and_count_only_for_networks(self):
+        self.opn()
+        self.uni()
+        for parents in (None, "igb1", [204], [""], ["  "], ["igb1\x07"]):
+            with self.subTest(parents=parents):
+                self.refused(self.setup.what, {"vlans": True, "parents": parents}, "", "Pick the cards")
+        for jobs, cards in (({"vlans": True}, ["igb1"]), ({"names": True}, [])):
+            self.setup.what(jobs | {"parents": [" igb1 "]})
+            self.assertEqual(self.setup.show()["jobs"]["parents"], cards)
+
+    def test_what_reads_names_needs_a_sign_in_that_can(self):
+        test_sync.FakeUniFi.key_on_classic = False
+        self.opn()
+        self.uni()
+        for job in ("names", "aliases"):
+            with self.subTest(job=job):
+                self.refused(self.setup.what, {job: True, "parents": []}, "admin", "local admin")
+        self.setup.what({"vlans": True, "parents": ["igb1"]})
+        ntfy = "https://ntfy.example.com/topic"
+        self.refused(self.setup.tell, {"ntfy": ntfy, "joins": True}, "admin", "new devices need a local admin")
+        for given in ({"ntfy": ntfy}, {"joins": True}):             # without an address there is nothing to tell
+            self.setup.alerts = None
+            self.setup.tell(given)
+            self.assertFalse(self.setup.show()["alerts"]["joins"])
+
+    def test_a_sign_in_that_cannot_read_names_takes_those_answers_along(self):
+        test_sync.FakeUniFi.sites_before = [("halle", "Halle")]         # its names can't be read, those of "default" can
+        for jobs, left in (({"names": True, "parents": []}, False), ({"aliases": True, "parents": []}, False),
+                           ({"vlans": True, "parents": ["igb1"]}, True)):
+            with self.subTest(jobs=jobs):
+                self.opn()
+                self.uni()
+                self.setup.site({"site": "default"})
+                self.setup.what(jobs)
+                self.setup.tell({"ntfy": "https://ntfy.example.com/topic", "joins": True})
+                kept = self.setup.show()
+                self.setup.site({"site": "default"})
+                self.assertEqual(self.setup.show(), kept)
+                self.setup.site({"site": "halle"})
+                got = self.setup.show()
+                self.assertEqual(("jobs" in got, got["alerts"]["joins"], got["alerts"]["ntfy"]), (left, False, True))
+
+    def test_a_token_typed_with_a_new_address_is_taken(self):
+        for topic in ("one", "two"):
+            self.setup.tell({"ntfy": f"https://ntfy.example.com/{topic}", "token": "tk_x"})
+            self.assertTrue(self.setup.show()["alerts"]["token"], topic)
+
+
+class Finish(Steps):
+    def test_nothing_is_written_before_every_step_is_answered(self):
+        self.answered()
+        for part, empty in (("opn", {}), ("unifi", {}), ("jobs", {}), ("alerts", None)):
+            with self.subTest(missing=part), mock.patch.object(self.setup, part, empty):
+                self.refused(self.setup.finish, {}, "", "isn't complete")
+        self.assertEqual(list(self.tmp.iterdir()), [])
+
+    def test_what_is_written(self):
+        old = "# mine, für später\nPANEL_PORT=9443\n"
+        panel.ENV_FILE.write_text(old, encoding="utf-8")
+        panel.PAUSED.write_text("")
+        self.answered()
+        self.setup.finish({"apply": True})
+        text = panel.ENV_FILE.read_text(encoding="utf-8")
+        self.assertTrue(text.startswith(old), text)
+        self.assertEqual(s.read_env_file(str(panel.ENV_FILE)), {
+            "PANEL_PORT": "9443", "OPN_KEY": "k", "OPN_SECRET": "s", "UNIFI_API_KEY": "key", "SYNC_ARGS": "--apply"})
+        self.assertEqual(panel.ENV_FILE.with_name("sync.env.panel.bak").read_text(encoding="utf-8"), old)
+        self.assertEqual(stat.S_IMODE(panel.CONFIG.stat().st_mode), 0o644)
+        self.assertNotIn("ntfy_token", tomllib.loads(panel.CONFIG.read_text()).get("alerts", {}))
+        self.assertEqual((panel.PAUSED.exists(), self.setup.show()), (False, {}))
+
+    def test_the_alert_addresses_go_to_sync_env(self):
+        urls = {"ntfy": "https://ntfy.example.com/topic", "hc": "https://hc.example.com/ping"}
+        self.answered(token="tk_x", **urls)
+        self.setup.finish({})
+        env = s.read_env_file(str(panel.ENV_FILE))
+        self.assertEqual((env["NTFY_URL"], env["NTFY_TOKEN"], env["HC_URL"]), (urls["ntfy"], "tk_x", urls["hc"]))
+
+    def test_the_first_run_is_forced_only_with_changes_on(self):
+        for given, asked, changes in (({"apply": True, "force": True}, "force", "on"), ({"apply": True}, "run", "on"),
+                                      ({"force": True}, "run", "off")):
+            with self.subTest(given=given):
+                panel.CONFIG.unlink(missing_ok=True)
+                self.answered()
+                self.setup.finish(given)
+                self.runner.ask.assert_called_with(asked)
+                self.assertEqual(self.said[-1], f"panel: setup done, changes {changes}")
+
+    def test_it_is_done_also_when_no_run_can_start(self):
+        self.answered()
+        self.runner.problem.return_value = "SYNC_INTERVAL must be a number"
+        self.setup.finish({})
+        self.assertTrue(panel.CONFIG.exists())
+        self.assertFalse(self.runner.ask.called)
+
+    def test_the_container_s_sync_args_decide(self):
+        self.answered()
+        for args, apply, stays in (("--apply", False, "on"), ("--only vlans", True, "off")):
+            with self.subTest(args=args):
+                os.environ["SYNC_ARGS"] = args
+                self.refused(self.setup.finish, {"apply": apply}, "", f"changes stay {stays}. ")
+        self.assertEqual(list(self.tmp.iterdir()), [])
+        os.environ["SYNC_ARGS"] = "--apply"
+        self.setup.finish({"apply": True})
+        self.assertTrue(panel.CONFIG.exists())
+
+    def test_a_config_made_meanwhile_is_left_alone(self):
+        self.answered()
+        panel.CONFIG.write_text("# mine\n")
+        self.refused(self.setup.finish, {}, "", "change it in Advanced", 409)
+        self.assertEqual((panel.CONFIG.read_text(), panel.ENV_FILE.exists()), ("# mine\n", False))
+
+
+class State(Steps):
+    def setUp(self):
+        super().setUp()
+        self.panel = panel.Panel()
+        panel.CONFIG.write_text("[names]\nenabled = false\n")
+
+    def test_each_kind_of_run_can_be_asked_for(self):
+        for what in ("run", "dry", "apply", "force"):
+            self.panel.run({"what": what})
+            self.assertEqual(self.panel.runner.asked, what)
+        self.refused(self.panel.run, {"what": "--force"}, "", "No such run")
+
+    def test_the_state_tells_the_jobs_the_time_and_a_run_that_waits(self):
+        state = self.panel.state(True)
+        self.assertEqual((state["jobs"], state["problem"]),
+                         ({job: s.job_enabled({"names": {"enabled": False}}, job) for job in s.JOBS}, ""))
+        self.assertAlmostEqual(state["now"], time.time(), delta=5)
+        self.assertFalse(state["running"])
+        self.panel.run({"what": "dry"})
+        self.assertEqual(self.panel.state(True)["running"], "dry")
+
+    def test_a_config_that_cannot_be_read_is_told_on_the_page(self):
+        for text in ("not toml [", "vlans = 5\n"):
+            with self.subTest(text=text):
+                panel.CONFIG.write_text(text)
+                state = self.panel.state(True)
+                self.assertEqual((state["screen"], state["jobs"]), ("panel", {}))
+                self.assertRegex(state["problem"], "can't be read" if "not" in text else "is written as a single value")
+
+
+class Web(Folder):
+    def setUp(self):
+        super().setUp()
+        self.panel = panel.Panel()
+        self.patch(mock.patch.multiple(panel.Handler, create=True, panel=self.panel, tls=False, page=b"<p>page</p>",
+                                       policy="default-src 'none'"))
+
+    def serve(self, dualstack=True):
+        with loopback(dualstack):
+            server = panel.Server(0, None)
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+        self.addCleanup(server.shutdown)
+        self.server = server
+        return server
+
+    def connect(self):
+        sock = socket.create_connection(("127.0.0.1", self.server.socket.getsockname()[1]), timeout=3)
+        self.addCleanup(sock.close)
+        return sock
+
+    def send(self, request):
+        """All it answers until it closes; b"": closed without a word."""
+        sock, got = self.connect(), b""
+        try:
+            sock.sendall(request)
+            while chunk := sock.recv(65536):
+                got += chunk
+        except (ConnectionError, BrokenPipeError):
+            pass
+        sock.close()
+        return got
+
+    def ask(self, method, path, body=b"", **headers):
+        """(status, headers, body). A header given as None is left out."""
+        if method == "POST":
+            headers = {"Content_Type": "application/json", "Content_Length": str(len(body)), **headers}
+        lines = [f"{method} {path} HTTP/1.0"] + [f"{k.replace('_', '-')}: {v}" for k, v in headers.items() if v is not None]
+        head, _, answer = self.send("\r\n".join([*lines, "", ""]).encode() + body).partition(b"\r\n\r\n")
+        rows = head.decode().split("\r\n")
+        self.assertTrue(rows[0], f"no answer to {method} {path} {headers}")
+        return int(rows[0].split()[1]), dict(row.split(": ", 1) for row in rows[1:]), answer
+
+    def signed_in(self):
+        self.patch(mock.patch.object(self.panel.door, "knows", return_value=True))
+
+    def test_every_answer_carries_the_browsers_rules_and_names_no_software(self):
+        self.serve()
+        for method, path, status in (("GET", "/", 200), ("GET", "/?from=a", 200), ("GET", "/api/state?t=1", 200),
+                                     ("GET", "/nothing", 404), ("POST", "/api/nothing", 401)):
+            with self.subTest(path=path):
+                got, headers, body = self.ask(method, path)
+                self.assertEqual(got, status)
+                self.assertEqual(headers["Server"].strip(), "panel")
+                self.assertEqual({k: headers[k] for k in ("Cache-Control", "Content-Security-Policy", "X-Content-Type-Options",
+                                                          "X-Frame-Options", "Referrer-Policy", "Content-Length")},
+                                 {"Cache-Control": "no-store", "Content-Security-Policy": "default-src 'none'",
+                                  "X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY",
+                                  "Referrer-Policy": "no-referrer", "Content-Length": str(len(body))})
+        self.assertEqual(json.loads(self.ask("GET", "/nothing")[2]), {"error": "Not here."})
+
+    def test_head_gets_the_headers_without_the_body(self):
+        self.serve()
+        status, headers, body = self.ask("HEAD", "/")
+        self.assertEqual((status, headers["Content-Length"], body), (200, str(len(panel.Handler.page)), b""))
+
+    def test_a_post_is_known_by_its_kind_however_it_is_written(self):
+        self.serve()
+        for kind, status in (("application/json", 401), ("Application/JSON", 401), ("application/json ; charset=utf-8", 401),
+                             ("application/json;charset=UTF-8", 401), ("text/plain", 403), (None, 403)):
+            with self.subTest(kind=kind):
+                self.assertEqual(self.ask("POST", "/api/nothing", Content_Type=kind)[0], status)
+
+    def test_a_body_needs_a_length_that_is_not_too_long(self):
+        self.serve()
+        self.patch(mock.patch.object(panel, "MAX_BODY", 16))
+        for length, body, status in (("x", b"", 413), ("-1", b"{}", 413), (None, b"", 413), ("17", b"{" + b" " * 15 + b"}", 413),
+                                     ("16", b"{" + b" " * 14 + b"}", 401), ("0", b"", 401)):
+            with self.subTest(length=length):
+                self.assertEqual(self.ask("POST", "/api/nothing", body, Content_Length=length)[0], status)
+
+    def test_a_connection_that_says_nothing_is_given_up(self):
+        limits, handle = [], panel.Handler.handle
+
+        def seen(handler):
+            limits.append(handler.connection.gettimeout())
+            handle(handler)
+        self.serve()
+        with mock.patch.object(panel.Handler, "handle", seen):
+            self.ask("GET", "/")
+        self.assertTrue(limits[0] and 0 < limits[0] <= 60, limits)
+        with mock.patch.object(panel.Handler, "timeout", 0.1):      # half a request: closed, with no answer to nobody
+            half = b"POST /api/code HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: 9\r\n\r\n"
+            self.assertEqual(self.send(half), b"")
+
+    def test_what_goes_wrong_is_told_unless_the_connection_is_what_failed(self):
+        self.serve()
+        self.signed_in()
+        long = "boom" + "x" * 100
+
+        def fail(given):
+            raise error
+        self.panel.actions["boom"] = self.panel.actions[long] = fail
+        for error, told in ((OSError(28, "No space left on device"), "No space left on device"),
+                            (panel.sync.ApiError("OPNsense: no"), "OPNsense: no"),
+                            (panel.sync.ConfigError("vlans: no"), "vlans: no")):
+            with self.subTest(error=error):
+                status, _, body = self.ask("POST", "/api/boom")
+                self.assertEqual(status, 500)
+                self.assertIn(told, json.loads(body)["error"])
+        for error in ConnectionResetError(), TimeoutError(), ssl.SSLError("bad record"):
+            with self.subTest(error=error):
+                self.assertEqual(self.send(b"POST /api/boom HTTP/1.0\r\nContent-Type: application/json\r\n"
+                                           b"Content-Length: 0\r\n\r\n"), b"")
+        self.assertEqual(self.said, [])
+        error = KeyError("typed-by-someone")                        # its text can hold what was typed: left out of both
+        status, _, body = self.ask("POST", "/api/" + long)
+        self.assertEqual((status, json.loads(body)), (500, {"error": "Unexpected error (KeyError)."}))
+        self.assertEqual(self.said, [f"panel: unexpected KeyError in {('/api/' + long)[:60]!r}"])
+
+    def test_an_action_with_nothing_to_say_answers_an_object(self):
+        self.serve()
+        self.signed_in()
+        status, _, body = self.ask("POST", "/api/pause", b'{"on": false}')
+        self.assertEqual((status, body), (200, b"{}"))
+
+    def test_signing_out_takes_the_cookie_back_at_once(self):
+        self.serve()
+        self.signed_in()
+        headers = self.ask("POST", "/api/signout", Cookie="panel=abc")[1]
+        self.assertEqual(headers["Set-Cookie"], "panel=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0")
+
+    def test_it_listens_on_every_address_of_the_kinds_the_host_has(self):
+        for dualstack, family, asked in ((True, socket.AF_INET6, "::"), (False, socket.AF_INET, "0.0.0.0")):
+            with self.subTest(dualstack=dualstack):
+                server = self.serve(dualstack)
+                self.assertEqual((server.socket.family, Loopback.asked), (family, [asked]))
+                self.assertEqual(self.ask("GET", "/")[0], 200)     # over IPv4, also where IPv6 sockets start IPv6-only
+
+    def test_more_than_allowed_are_closed_at_once_and_a_place_comes_free_again(self):
+        with mock.patch.object(panel, "MAX_AT_ONCE", 1):
+            self.serve()
+        silent = self.connect()
+        self.assertEqual(self.send(b"GET / HTTP/1.0\r\n\r\n"), b"")
+        silent.close()
+        for again in range(3):
+            end = time.monotonic() + 2
+            while not self.send(b"GET / HTTP/1.0\r\n\r\n"):
+                self.assertLess(time.monotonic(), end, f"no place free, request {again}")
+                time.sleep(0.01)
+
+    def test_a_thread_that_cannot_start_takes_no_place(self):
+        with mock.patch.object(panel, "MAX_AT_ONCE", 1):
+            self.serve()
+        with mock.patch.object(socketserver.ThreadingMixIn, "process_request", side_effect=RuntimeError("no thread")):
+            self.assertEqual(self.send(b"GET / HTTP/1.0\r\n\r\n"), b"")
+        self.assertEqual(self.ask("GET", "/")[0], 200)
+
+    def test_leaving_does_not_wait_for_an_open_connection(self):
+        self.patch(mock.patch.object(panel.Handler, "timeout", 3))
+        server = self.serve()
+        self.connect()
+        self.ask("GET", "/")                                        # so the silent one before it is being served
+        server.shutdown()
+        closing = threading.Thread(target=server.server_close, daemon=True)
+        closing.start()
+        closing.join(1)
+        self.assertFalse(closing.is_alive())
+
+
+class Address(unittest.TestCase):
+    def test_the_address_towards_others_is_found_without_sending_anything(self):
+        for down, want in ((False, ADDRESS), (True, "127.0.0.1")):
+            class Way:
+                to = None
+
+                def __init__(way, family, kind):
+                    self.assertEqual((family, kind), (socket.AF_INET, socket.SOCK_DGRAM))   # UDP: connecting sends nothing
+
+                def __enter__(way):
+                    return way
+
+                def __exit__(way, *exc):
+                    return None
+
+                def connect(way, address, down=down):
+                    if down or not all(part.isdigit() for part in address[0].split(".")):
+                        raise OSError("no route")
+                    way.to = address
+
+                def getsockname(way):
+                    return (ADDRESS if way.to else "0.0.0.0", 40000)
+            with self.subTest(down=down), mock.patch.object(socket, "socket", Way):
+                self.assertEqual(panel.own_address(), want)
+
+
+def fake_openssl(code=0):
+    """Writes what it is asked to as any program does (the umask alone decides who reads it), then ends with code."""
+    def run(cmd, **kw):
+        for option in "-keyout", "-out":
+            if option in cmd:
+                Path(cmd[cmd.index(option) + 1]).write_text(option)
+        return subprocess.CompletedProcess(cmd, code)
+    return run
+
+
+def hung_openssl(cmd, **kw):
+    if not kw.get("timeout"):
+        raise AssertionError("an openssl that never ends would hold the panel for good")
+    raise subprocess.TimeoutExpired(cmd, kw["timeout"])
+
+
+class Certificate(Folder):
+    def setUp(self):
+        super().setUp()
+        self.patch(mock.patch.object(socket, "gethostname", return_value="halle"))
+
+    def test_it_names_the_product_the_host_and_its_address(self):
+        for host, name in (("halle_1.example.com,x", "halle1.example.comx"), ("___", "localhost")):
+            with self.subTest(host=host), mock.patch.object(socket, "gethostname", return_value=host):
+                panel.CERT.unlink(missing_ok=True)
+                panel.KEY.unlink(missing_ok=True)
+                panel.certificate(panel.Door())
+                made = ssl._ssl._test_decode_cert(str(panel.CERT))
+                self.assertEqual(made["subject"], ((("commonName", "unifi-opnsense-sync"),),))
+                self.assertEqual(made["subjectAltName"], (("DNS", name), ("IP Address", ADDRESS)))
+
+    def test_openssl_says_nothing_in_the_log(self):
+        door = panel.Door()
+        with tempfile.TemporaryFile() as out:
+            sys.stdout.flush()
+            sys.stderr.flush()
+            kept = os.dup(1), os.dup(2)
+            try:
+                os.dup2(out.fileno(), 1)
+                os.dup2(out.fileno(), 2)
+                panel.certificate(door)                             # makes one
+                panel.certificate(door)                             # asks whether it ends soon
+            finally:
+                for fd, old in enumerate(kept, 1):
+                    os.dup2(old, fd)
+                    os.close(old)
+            out.seek(0)
+            self.assertEqual(out.read(), b"")
+
+    def test_it_is_made_in_config_and_the_key_is_for_its_owner_alone(self):
+        self.addCleanup(os.umask, os.umask(0o022))
+        moved, replace = [], os.replace
+
+        def move(source, target):
+            moved.append((Path(source).parent, Path(target)))
+            replace(source, target)
+        with mock.patch.object(subprocess, "run", fake_openssl()), mock.patch.object(os, "replace", move):
+            panel.certificate(panel.Door())
+        self.assertEqual(stat.S_IMODE(panel.KEY.stat().st_mode), 0o600)
+        for folder, target in moved:                                # one cut short there: the next start clears it
+            if target in (panel.CERT, panel.KEY):
+                self.assertEqual((folder.parent, folder.name.startswith(panel.UNDONE)), (self.tmp, True))
+        self.assertLessEqual({panel.CERT, panel.KEY}, {target for _, target in moved})
+
+    def test_someones_own_is_left_and_half_of_it_is_refused(self):
+        door = panel.Door()
+        for there in (panel.CERT,), (panel.KEY,), (panel.CERT, panel.KEY):
+            with self.subTest(there=[p.name for p in there]):
+                for path in panel.CERT, panel.KEY:
+                    path.unlink(missing_ok=True)
+                for path in there:
+                    path.write_text("own")
+                if len(there) == 2:
+                    panel.certificate(door)
+                else:
+                    with self.assertRaisesRegex(OSError, "panel.crt and panel.key go together"):
+                        panel.certificate(door)
+                self.assertEqual([p.read_text() for p in there], ["own"] * len(there))
+                self.assertEqual({p for p in self.tmp.iterdir()}, set(there))
+
+    def test_when_openssl_fails_nothing_is_put_in_place(self):
+        door = panel.Door()
+        with mock.patch.object(subprocess, "run", fake_openssl(1)), self.assertRaisesRegex(OSError, "made no certificate"):
+            panel.certificate(door)
+        self.assertEqual(list(self.tmp.iterdir()), [])
+
+    def test_its_own_is_still_known_after_a_restart(self):
+        panel.certificate(panel.Door())
+        made = panel.CERT.read_bytes()
+        with mock.patch.object(panel, "CERT_RENEW", panel.CERT_DAYS + 1):   # it ends soon
+            panel.certificate(panel.Door())
+        self.assertNotEqual(panel.CERT.read_bytes(), made)
+
+    def test_its_own_certificate_is_not_longer_than_browsers_take(self):
+        panel.certificate(panel.Door())
+        cert = ssl._ssl._test_decode_cert(str(panel.CERT))
+        lasts = ssl.cert_time_to_seconds(cert["notAfter"]) - ssl.cert_time_to_seconds(cert["notBefore"])
+        self.assertLessEqual(lasts, 825 * 86400)
+
+    def test_one_cut_short_anywhere_is_made_again_by_the_next_start(self):
+        replace, unlink = os.replace, Path.unlink
+        for renewed in False, True:
+            for at in range(1, 7):
+                steps = []
+
+                def step(real, *args, steps=steps, at=at, **kw):
+                    steps.append(real)
+                    if len(steps) >= at:
+                        raise KeyboardInterrupt
+                    return real(*args, **kw)
+                with self.subTest(renewed=renewed, at=at):
+                    for path in panel.CERT, panel.KEY, panel.STORE:
+                        path.unlink(missing_ok=True)
+                    if renewed:
+                        panel.certificate(panel.Door())
+                    with mock.patch.object(panel, "CERT_RENEW", panel.CERT_DAYS + 1), \
+                            mock.patch.object(os, "replace", lambda *a, step=step: step(replace, *a)), \
+                            mock.patch.object(Path, "unlink", lambda *a, step=step, **kw: step(unlink, *a, **kw)), \
+                            contextlib.suppress(KeyboardInterrupt):
+                        panel.certificate(panel.Door())
+                    door = panel.Door()
+                    panel.certificate(door)
+                    ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(panel.CERT, panel.KEY)     # a pair
+                    self.assertEqual(door.store["certificate"], panel.fingerprint(panel.CERT))          # known as ours
+            self.assertEqual(len(steps), 5)                         # the last one wasn't cut
+
+    def test_a_running_panel_takes_a_changed_one_and_outlives_one_it_cannot(self):
+        panel.CERT.write_text("first")
+        context, holder, loads = mock.Mock(), mock.Mock(), []
+        hours = iter([None, "second", OSError("disk full"), subprocess.TimeoutExpired("openssl", 60), "third"])
+        now = [None]
+
+        def wait(seconds):
+            self.assertEqual(seconds, 3600)
+            loads.append(context.load_cert_chain.call_count)
+            now[0] = next(hours, "stop")
+            return now[0] == "stop"
+
+        def certificate(door):
+            if isinstance(now[0], Exception):
+                raise now[0]
+            if now[0]:
+                panel.CERT.write_text(now[0])
+        holder.runner.stopping.wait = wait
+        with mock.patch.object(panel, "certificate", certificate):
+            panel.keep_certificate(holder, context)
+        self.assertEqual(loads, [0, 0, 1, 1, 1, 2])                 # an unchanged one isn't read again
+        self.assertEqual(context.load_cert_chain.call_args, mock.call(panel.CERT, panel.KEY))
+        self.assertEqual([line.partition(": ")[2].partition(":")[0] for line in self.said], ["certificate not renewed"] * 2)
+
+
+class Start(Folder):
+    """main(), with the runs' loop replaced."""
+
+    def setUp(self):
+        super().setUp()
+        for sig in signal.SIGTERM, signal.SIGINT:
+            self.addCleanup(signal.signal, sig, signal.getsignal(sig))
+        mask = os.umask(0o022)
+        self.addCleanup(os.umask, mask)
+        self.ran, self.kept = [], []
+        self.patch(mock.patch.object(socket, "gethostname", return_value="halle"))
+        self.patch(mock.patch.object(panel.Runner, "loop", lambda runner: self.loop()))
+        self.patch(mock.patch.object(panel, "keep_certificate",
+                                     lambda its, context: self.kept.append((its, context, threading.current_thread().daemon))))
+
+    def loop(self):
+        for thread in set(threading.enumerate()) - self.before:     # what main started has had its turn
+            thread.join(1)
+        self.ran.append(True)
+
+    def main(self, *argv, **env):
+        os.environ.update(env)
+        self.before = set(threading.enumerate())
+        return panel.main(list(argv))
+
+    def fake_server(self):
+        made, test = [], self
+
+        class Fake:
+            def __init__(fake, port, context):
+                made.append((port, context))
+
+            def serve_forever(fake):
+                test.serving = threading.current_thread().daemon
+
+            def shutdown(fake):
+                pass
+            server_close = shutdown
+        self.patch(mock.patch.object(panel, "Server", Fake))
+        return made
+
+    def test_asked_whether_it_is_wanted(self):
+        self.assertEqual((self.main("--wanted"), self.main("--wanted", PANEL="off"), self.ran), (0, 1, []))
+
+    def test_the_port(self):
+        made = self.fake_server()
+        for port in "x", "-1", "0", "65536":
+            with self.subTest(port=port):
+                self.said.clear()
+                self.assertEqual(self.main(PANEL_HTTP="on", PANEL_PORT=port), 1)
+                self.assertEqual((self.said, made), (["panel: PANEL_PORT must be a port number"], []))
+        for port, want in (("1", 1), ("65535", 65535), ("", 8443)):
+            with self.subTest(port=port):
+                self.assertEqual(self.main(PANEL_HTTP="on", PANEL_PORT=port), 0)
+                self.assertEqual(made.pop()[0], want)
+
+    def test_it_says_where_it_is_and_keeps_its_certificate_only_with_one(self):
+        made = self.fake_server()
+        for plain, config, scheme in (("on", False, "http"), ("", True, "https")):
+            with self.subTest(plain=plain):
+                self.said.clear()
+                self.kept.clear()
+                if config:
+                    panel.CONFIG.write_text("")
+                self.assertEqual(self.main(PANEL_HTTP=plain), 0)
+                context = made.pop()[1]
+                told = f"Panel: {scheme}://{ADDRESS}:8443 (or this host's address, where the container's port is published)"
+                self.assertIn(told, self.said)
+                self.assertEqual([line for line in self.said if line.startswith("No config.toml")], [] if config else [
+                    "No config.toml in /config yet. Set it up in the panel, or with: /app/entrypoint.sh --setup"])
+                # Both threads end with the process: left alone they would hold it, and the runs with it.
+                self.assertTrue(self.serving)
+                self.assertEqual([(got, daemon) for _, got, daemon in self.kept], [(context, True)] if context else [])
+                self.assertEqual(context is None, scheme == "http")
+
+    def test_what_keeps_it_from_starting_is_said(self):
+        for case, patcher, words in (
+                ("half a pair", None, "panel.crt and panel.key go together"),
+                ("openssl hangs", mock.patch.object(subprocess, "run", hung_openssl), "timed out"),
+                ("port taken", mock.patch.object(panel, "Server", side_effect=OSError("Address already in use")),
+                 "Address already in use")):
+            with self.subTest(case=case), patcher or contextlib.nullcontext():
+                panel.CERT.unlink(missing_ok=True)
+                if not patcher:
+                    panel.CERT.write_text("own")
+                self.said.clear()
+                self.assertEqual(self.main(PANEL_HTTP="on" if case == "port taken" else ""), 1)
+                self.assertTrue(self.said[0].startswith("panel: it can't start: "), self.said)
+                self.assertIn(words, self.said[0])
+                self.assertEqual(self.ran, [])
+
+    def test_what_a_cut_short_one_left_is_cleared_and_never_stops_the_start(self):
+        half, folder, stuck = (self.tmp / (panel.UNDONE + name) for name in ("file", "folder", "stuck"))
+        half.write_text("x")
+        for path in folder, stuck:
+            path.mkdir()
+            (path / "key").write_text("x")
+        stuck.chmod(0o500)                                          # what is in it can't be removed
+        self.addCleanup(stuck.chmod, 0o700)
+        self.assertEqual(self.main(PANEL_PORT="x"), 1)              # got as far as the port
+        self.assertEqual((half.exists(), folder.exists()), (False, False))
+
+    def test_when_it_leaves_it_leaves_nothing_listening(self):
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        answers, started = [], []
+
+        def loop():
+            started.extend(set(threading.enumerate()) - self.before)
+            with socket.create_connection(("127.0.0.1", port), timeout=3) as conn:
+                conn.sendall(b"GET /api/state HTTP/1.0\r\n\r\n")
+                answers.append(conn.recv(64))
+        self.loop = loop
+        with loopback():
+            self.assertEqual(self.main(PANEL_HTTP="on", PANEL_PORT=str(port)), 0)
+        self.assertTrue(answers[0].startswith(b"HTTP/1.0 200"), answers)
+        for thread in started:
+            thread.join(2)
+            self.assertFalse(thread.is_alive(), thread.name)
+        with self.assertRaises(ConnectionError):
+            socket.create_connection(("127.0.0.1", port), timeout=1).close()
 
 
 class PanelTest(test_sync.FakeServers):
@@ -322,7 +2020,8 @@ class PanelTest(test_sync.FakeServers):
         self.do("signin", password=PASSWORD)
         second = self.cookie
         self.do("signout")
-        for cookie, screen in (second, "signin"), (first, "panel"), ("panel=x", "signin"), ("panel", "signin"):
+        for cookie, screen in ((second, "signin"), (first, "panel"), ("panel=x", "signin"), ("panel", "signin"),
+                               ('other={"a": 1}; ' + first + "; b=2", "panel"), ("x" + first, "signin")):   # other apps' beside it
             self.cookie = cookie
             self.assertEqual(self.state()["screen"], screen)
         # Forgotten: a new code, a new password; the old sessions end.
@@ -355,6 +2054,18 @@ class PanelTest(test_sync.FakeServers):
         self.assertEqual((status, page), (200, Page.text))
         self.assertEqual((self.headers["X-Frame-Options"], self.headers["Cache-Control"]), ("DENY", "no-store"))
         self.assertIn("script-src 'sha256-", self.headers["Content-Security-Policy"])
+
+    def test_too_many_connections(self):
+        self.write()
+        self.start()
+        held = [socket.create_connection(("127.0.0.1", self.port)) for _ in range(panel.MAX_AT_ONCE)]
+        time.sleep(0.3)
+        with self.assertRaises((ConnectionError, http.client.HTTPException)):
+            self.state()
+        for sock in held:
+            sock.close()
+        time.sleep(0.3)
+        self.assertEqual(self.state()["screen"], "password")
 
     def test_its_own_certificate(self):
         self.start(PANEL_HTTP="")
@@ -391,7 +2102,7 @@ class PanelTest(test_sync.FakeServers):
 
     def test_the_whole_setup(self):
         self.signed_in()
-        self.assertEqual(self.state(), {"screen": "setup", "version": s.__version__, "setup": {}})
+        self.assertEqual(self.state(), {"screen": "setup", "version": s.__version__, "setup": {}, "minutes": 10})
         self.connect()
         setup = self.state()["setup"]
         self.assertEqual([(c["id"], c["on"]) for c in setup["opnsense"]["cards"]], [("igb0", False), ("igb1", True)])
@@ -399,6 +2110,9 @@ class PanelTest(test_sync.FakeServers):
         self.do("setup/jobs", vlans=True, names=True, aliases=False, parents=["igb1"])
         self.do("setup/alerts", ntfy=self.a_url + "/some-topic", token="tk_test", hc="", joins=True)
         self.assertEqual(self.state()["setup"]["alerts"], {"ntfy": True, "token": True, "joins": True, "hc": False})
+        self.do("setup/alerts", ntfy=self.a_url + "/other-topic")        # a token isn't sent to another address
+        self.assertEqual(self.state()["setup"]["alerts"], {"ntfy": True, "token": False, "joins": False, "hc": False})
+        self.do("setup/alerts", ntfy=self.a_url + "/some-topic", token="tk_test")
         self.do("setup/alerts", joins=True)                      # Back and on: what was typed stays
         result = self.do("setup/dry")
         self.assertEqual(result["kind"], "waiting", result)
@@ -460,6 +2174,17 @@ class PanelTest(test_sync.FakeServers):
         self.assertEqual((state["apply"], state["last"]["kind"], state["last"]["applied"]), (False, "waiting", False))
         self.assertTrue(test_sync.FakeUniFi.logouts)
 
+    def test_variables_on_the_container_that_win(self):
+        self.signed_in(SYNC_ARGS="--only vlans", UNIFI_USER="someone")
+        self.connect()                              # with a key: that admin isn't used
+        self.do("setup/jobs", vlans=True, names=True, parents=["igb1"])
+        self.do("setup/alerts")
+        self.assertEqual({c["job"] for c in self.do("setup/dry")["changes"]}, {"vlans"})        # as the runs will
+        self.refused("setup/finish", "", "changes stay off", apply=True)
+        self.assertFalse((self.config / "config.toml").exists())
+        self.do("setup/finish", apply=False)
+        self.assertEqual(self.last()["last"]["kind"], "waiting")
+
     def test_a_first_run_above_the_limit(self):
         test_sync.FakeOPNsense.state["vlans"] = [test_sync.opn_vlan(f"v{i}", "igb1", str(200 + i), f"Netz {i}") for i in range(60)]
         self.signed_in()
@@ -480,6 +2205,8 @@ class PanelTest(test_sync.FakeServers):
         self.signed_in()
         state = self.last()                                      # one at the start, as without the panel
         self.assertEqual((state["last"]["kind"], len(state["last"]["changes"]), state["apply"]), ("waiting", 2, False))
+        self.assertEqual(state["jobs"], {job: job == "vlans" for job in s.JOBS})
+        self.assertEqual((state["minutes"], state["problem"], state["paused"], state["version"]), (10, "", False, s.__version__))
         self.assertGreater(state["next"], time.time() + 500)
         self.do("run", what="apply")
         state = self.last(state["rev"])
@@ -639,6 +2366,12 @@ class PanelTest(test_sync.FakeServers):
         self.assertEqual((result["kind"], result["changes"]), ("quiet", []), result)
         self.assertEqual({p.name: p.read_text() for p in self.config.iterdir()}, before)
         self.assertEqual(self.state()["rev"], rev)
+        for minutes in "0", "0.5", "x", "123456", "":
+            self.refused("check", "run.minutes", "1 or more", values={"run.minutes": minutes})
+        # The jobs SYNC_ARGS keeps the runs to: no others in the check either.
+        env = self.config / "sync.env"
+        env.write_text(env.read_text() + "SYNC_ARGS=--only vlans\n")
+        self.assertEqual({c["job"] for c in self.do("check", values={"names.enabled": True})["changes"]}, {"vlans"})
         for values in {"unifi.api_key": "wrong"}, {"unifi.api_key": ""}:
             result = self.do("check", values=values)
             self.assertEqual(result["kind"], "failed", values)
@@ -646,24 +2379,25 @@ class PanelTest(test_sync.FakeServers):
 
     def test_settings_it_refuses(self):
         self.write("NTFY_TOKEN=tk\nNTFY_URL=https://ntfy.example/t\n", alerts={"ntfy_url": "env:NTFY_URL", "ntfy_token": "env:NTFY_TOKEN"})
-        self.signed_in(OPN_KEY="k")
+        self.signed_in(OPN_KEY="k", SYNC_INTERVAL="900")
         self.last()
         before = (self.config / "config.toml").read_text(), (self.config / "sync.env").read_text()
         for values, field, text in (
-                ({}, "", "Nothing"), ({"names.nothing": "x"}, "", "Nothing"), ({"run.minutes": "0"}, "run.minutes", "1 or more"),
+                ({}, "", "Nothing"), ({"names.nothing": "x"}, "", "Nothing"),
                 ({"opnsense.key": "x"}, "opnsense.key", "OPN_KEY is set on the container"),
                 ({"unifi.url": "https://unifi.example"}, "unifi.api_key", "again"),
                 ({"opnsense.url": "https://opnsense.example", "opnsense.secret": "s"}, "opnsense.url", "OPN_KEY is set"),
                 ({"alerts.ntfy_url": "https://other.example/t"}, "alerts.ntfy_token", "again"),
                 ({"unifi.url": "ftp://unifi.example"}, "unifi.url", ""), ({"alerts.ntfy_url": "https://x.example"}, "alerts.ntfy_url", "topic"),
-                ({"unifi.api_key": "a b"}, "unifi.api_key", "spaces"), ({"unifi.api_key": "a\nOPN_KEY=x"}, "unifi.api_key", ""),
+                ({"unifi.api_key": "a b"}, "unifi.api_key", "spaces"),
+                ({"unifi.api_key": "schl\u00fcssel"}, "unifi.api_key", "plain letters"), ({"run.minutes": "5"}, "run.minutes", "SYNC_INTERVAL is set"), ({"unifi.api_key": "a\nOPN_KEY=x"}, "unifi.api_key", ""),
                 ({"vlans.dhcp_guard": "fd00::{vlan}"}, "", "only IPv4"),
                 ({"names.networks": "x"}, "", "not an IPv4 network")):
             with self.subTest(values=values):
                 self.refused("save", field, text, values=values)
                 self.assertEqual(((self.config / "config.toml").read_text(), (self.config / "sync.env").read_text()), before)
         locked = [f["key"] for g in self.do("settings")["groups"] for f in g["fields"] if f.get("locked")]
-        self.assertEqual(locked, ["opnsense.key"])
+        self.assertEqual(locked, ["run.minutes", "opnsense.key"])
 
     # --- what must not get out
 
