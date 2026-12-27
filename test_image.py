@@ -117,8 +117,8 @@ class EntrypointTest(unittest.TestCase):
         (self.tmp / "app" / "panel.py").touch()
         write_exe(self.bin / "python", PYTHON_STUB.replace("shift\n", """case $2 in */panel.py)
     if [ "$3" = --wanted ]; then echo "$3 ${4:-}" >> asked; test -e wanted; exit; fi
-    echo panel >> out
     trap 'echo TERM >> out; exit 143' TERM
+    echo panel >> out
     while [ -e wanted ]; do /bin/sleep 0.1 & wait $!; done
     exit "${PANEL_RC:-0}" ;;
 esac
@@ -140,7 +140,7 @@ shift
                     (self.tmp / "wanted").touch()
                     if rc == "0":
                         self.wait_for("panel\n", times=2)                  # wanted again
-                        asked = self.read("asked").splitlines()           # why it isn't wanted: said at the start alone
+                        asked = self.read("asked").splitlines()           # --say: at the start and right after the panel leaves, not from then on
                         self.assertEqual((asked[0], asked[-1]), ("--wanted --say", "--wanted "))
                         assert self.loop
                         self.loop.send_signal(signal.SIGTERM)

@@ -16,7 +16,8 @@ function open(answers, protocol = "https:") {
     if (i < 0) return null;
     const start = html.lastIndexOf("<", i), stop = html.indexOf(">", i), tag = html.slice(start, stop + 1);
     const part = {id, tag, value: attr(tag, "value") ?? "", checked: / checked/.test(tag), focus() { if (!/ disabled[ >]/.test(tag)) active = part; }, scrollIntoView() {},
-      set innerHTML(v) { const at = html.indexOf(tag) + tag.length; html = html.slice(0, at) + v + html.slice(at); }};
+      selectionStart: 0, selectionEnd: 0, setSelectionRange(a, b) { part.selectionStart = a; part.selectionEnd = b; },
+      set innerHTML(v) { const at = html.indexOf(tag) + tag.length; html = html.slice(0, at) + v + html.slice(html.indexOf("</" + tag.match(/\w+/)[0], at)); }};
     if (tag.startsWith("<select")) {
       const options = html.slice(stop, html.indexOf("</select>", stop));
       part.value = (options.match(/value="([^"]*)" selected/) || options.match(/value="([^"]*)"/))[1];
@@ -39,10 +40,10 @@ function open(answers, protocol = "https:") {
     if (answer === "down") throw new TypeError("no connection");
     answer = JSON.parse(JSON.stringify(answer));
     const status = answer.status || 200;
-    return {ok: status < 400, status, json: async () => answer};
+    return {ok: status < 400, status, json: async () => { if (answer === "no JSON") throw new SyntaxError(answer); return answer; }};
   };
   new Function("document", "fetch", "location", "setTimeout", "addEventListener", src)(
-    document, fetch, {protocol}, (f, ms) => timers.push([f, ms]), () => {});
+    document, fetch, {protocol}, (f, ms) => timers.push([f, ms]), (name, f) => { handlers[name] = f; });
   const settle = async () => { for (let i = 0; i < 30; i++) await new Promise(r => setImmediate(r)); };
   const page = {
     answers, calls, find, settle, sent: what => calls.filter(c => c[0] === what).map(c => c[1]),
@@ -58,9 +59,13 @@ function open(answers, protocol = "https:") {
       assert.ok(found, `no button: ${label}`);
       await page.click({do: found[1]});
     },
-    async type(dataset, value, how = "input", more = {}) {
+    async type(dataset, value, how = "input", more = {}) {        // only in what is on the page and can be filled in
+      const [name, key] = Object.entries(dataset).map(([k, v]) => ["data-" + k, v])[0] ?? ["id", more.id];
+      const tag = html.match(new RegExp(`<(?:input|select|textarea)[^>]* ${name}="${key}"[^>]*>`))?.[0];
+      assert.ok(tag && !/ disabled[ >]/.test(tag), `no field to fill in: ${key}`);
       handlers[how]({target: {dataset, value, type: "text", tagName: "INPUT", ...more}}); await settle();
     },
+    leave() { let asks = false; handlers.beforeunload({preventDefault() { asks = true; }}); return asks; },
     async timer() { const [f] = timers.shift(); f(); await settle(); },
     card(title) { return plain(html.split('<div class="job">').find(part => part.includes(`<b>${title}</b>`))); },
   };
@@ -68,7 +73,7 @@ function open(answers, protocol = "https:") {
 }
 
 // What the panel answers.
-const change = {job: "names", op: "update", text: "Halle"};
+const change = {job: "names", text: "Halle"};
 const run = (more = {}) => ({t: NOW - 60, took: 2, kind: "quiet", why: "", changes: [], more: 0, made: 0, limit: false, applied: true,
   planned: true, notes: [], jobs: ["vlans", "names", "wifi"], not_done: [], ...more});
 const state = (last, more = {}) => ({screen: "panel", version: "1", now: NOW, running: "", paused: false, next: NOW + 300, problem: "",
@@ -114,6 +119,68 @@ const CASES = {
     await page.click({do: "back"});
     assert.ok(!page.find("f-opnsense_url"));
     assert.match(page.text, /Step 1 of 5/);
+  },
+  async "Back leaves a change of an alert address as it was, unless something is typed"() {
+    const page = await open({state: setup({jobs, alerts: {ntfy: true, token: true, joins: true, hc: false}})});
+    await page.click({do: "back"});
+    await page.click({open: "alerts.ntfy_url"});
+    await page.click({do: "back"});
+    await page.click({do: "jobs"});
+    assert.ok(!page.find("f-alerts_ntfy_url"));
+    await page.click({do: "alerts"});
+    assert.deepEqual(page.sent("setup/alerts"), [{joins: true, hc: ""}]);
+    await page.click({do: "back"});
+    await page.click({open: "alerts.ntfy_url"});
+    await page.type({v: "alerts.ntfy_url"}, "u");
+    await page.click({do: "back"});
+    await page.click({do: "jobs"});
+    assert.equal(page.find("f-alerts_ntfy_url").value, "u");
+  },
+  async "an error is gone once the connection is changed"() {
+    const answers = {state: setup(), "setup/site": {status: 400, error: "No Site Admin"}};
+    const page = await open(answers);
+    await page.click({do: "back"});
+    page.find("site").value = "halle";
+    await page.click({do: "next"});
+    assert.match(page.text, /No Site Admin/);
+    await page.click({do: "redo-unifi"});
+    assert.doesNotMatch(page.text, /No Site Admin/);
+    await page.click({do: "back"});
+    answers["setup/unifi"] = {status: 400, error: "Wrong"};
+    await page.click({do: "back"});
+    await page.click({do: "redo-opn"});
+    answers["setup/opnsense"] = {status: 400, error: "Refused"};
+    await page.click({do: "try-opn"});
+    assert.match(page.text, /Refused/);
+    await page.click({do: "back"});
+    assert.doesNotMatch(page.text, /Refused/);
+  },
+  async "new devices are ticked once a local admin can read names"() {
+    const answers = {state: setup({...NO_NAMES, jobs, alerts: {ntfy: false, token: false, joins: false, hc: false}}),
+      "setup/unifi"() { answers.state = setup({unifi: {...unifi, admin: true}, jobs, alerts: {ntfy: false, token: false, joins: false, hc: false}}); return {}; }};
+    const page = await open(answers);
+    await page.click({do: "back"});
+    assert.ok(!page.find("f-joins").checked);
+    await page.click({do: "back"});
+    await page.click({do: "back"});
+    await page.click({do: "redo-unifi"});
+    await page.click({do: "try-unifi"});
+    await page.click({do: "next"});
+    await page.click({do: "jobs"});
+    assert.ok(page.find("f-joins").checked);
+  },
+  async "what to sync is shown as it was answered"() {
+    const page = await open({state: setup({jobs: {vlans: false, names: false, aliases: true, parents: ["igb1"]}, alerts: {}})});
+    await page.click({do: "back"});
+    await page.click({do: "back"});
+    assert.deepEqual(["vlans", "names", "aliases"].map(k => page.find("f-" + k).checked), [false, false, true]);
+  },
+  async "a dry run that left a job out doesn't say all matches"() {
+    for (const [not_done, title] of [[["names"], /Not everything was checked/], [[], /Everything already matches/]]) {
+      const page = await open({state: setup({jobs, alerts: {}}), "setup/dry": run({not_done})});
+      await page.press("Try it");
+      assert.match(page.text, title);
+    }
   },
   async "a panel that forgot the answers starts the setup again"() {
     const answers = {state: setup({jobs, alerts: {ntfy: false, token: false, joins: false, hc: false}})};
@@ -194,7 +261,7 @@ const CASES = {
       [false, "Turn on changes", {apply: true, force: false}], [true, "Keep changes off", {apply: false, force: false}]]) {
       const page = await open({state: setup({jobs, alerts: {}}), "setup/dry": run({kind: limit ? "failed" : "waiting", limit, changes: [change]})});
       await page.press("Try it");
-      assert.equal(page.text.includes("a run starts now, then every 10 minutes"), !limit);
+      assert.equal(page.text.includes("A run starts now, then every 10 minutes"), !limit);
       await page.press(label);
       assert.deepEqual(page.sent("setup/finish"), [body]);
     }
@@ -236,7 +303,9 @@ const CASES = {
     for (let i = 0; i < 3; i++) await page.click({do: "back"});
     await page.click({do: "redo-opn"});
     await page.click({do: "try-opn"});              // another OPNsense: what to sync is asked again, this isn't
-    for (const button of ["next", "next", "jobs"]) await page.click({do: button});
+    for (const button of ["next", "next"]) await page.click({do: button});
+    assert.deepEqual(ticked(), [true, true, false, true]);
+    await page.click({do: "jobs"});
     assert.ok(!page.find("f-joins").checked);
     await page.type({pick: "joins"}, "", "change", tick);
     await page.click({do: "back"});
@@ -265,8 +334,23 @@ const CASES = {
     await page.click({do: "try-unifi"});
     assert.deepEqual(page.sent("setup/unifi"), [{url: "https://u", user: "u", password: "p"}]);
     await page.click({do: "redo-unifi"});
+    assert.equal(page.find("f-unifi_password").value, "");          // what was sent is forgotten
+    assert.match(page.text, /port 11443, a self-hosted Network Application 8443\./);
     await page.click({do: "mode"});
     assert.ok(page.find("f-unifi_api_key") && !page.find("f-unifi_username"));
+    assert.match(page.text, /port 11443\./);
+    await page.type({v: "unifi.api_key"}, "k");
+    await page.click({do: "try-unifi"});
+    await page.click({do: "redo-unifi"});
+    await page.click({do: "mode"});
+    assert.equal(page.find("f-unifi_api_key").value, "");
+    await page.click({do: "back"});
+    await page.click({do: "back"});
+    await page.click({do: "redo-opn"});
+    for (const k of ["key", "secret"]) await page.type({v: "opnsense." + k}, "x");
+    await page.click({do: "try-opn"});
+    await page.click({do: "redo-opn"});
+    assert.deepEqual(["key", "secret"].map(k => page.find("f-opnsense_" + k).value), ["", ""]);
   },
   async "cards are typed where OPNsense lists none"() {
     const page = await open({state: setup({opnsense: {url: "https://o", certificate: "", cards: []}})});
@@ -305,6 +389,23 @@ const CASES = {
   async "a page over plain http says so"() {
     for (const [protocol, said] of [["http:", true], ["https:", false]])
       assert.equal((await open({state: {screen: "signin"}}, protocol)).text.includes("isn't encrypted (http)"), said);
+    const says = page => assert.match(page.text, /isn't encrypted \(http\)/);
+    says(await open({state: {screen: "password", new: true}}, "http:"));
+    for (const more of [{opnsense: undefined}, {unifi: undefined}, {jobs}]) says(await open({state: setup(more)}, "http:"));
+    const page = await open({state: state(run()), history: entries, settings: {groups: fields}}, "http:");
+    await page.click({tab: "adv"});
+    says(page);
+  },
+  async "an answer that isn't the panel's is none"() {
+    const page = await open({state: "no JSON"});         // a proxy's own page
+    assert.match(page.text, /No connection The panel doesn't answer/);
+  },
+  async "signed out meanwhile: the sign-in, without an error"() {
+    const page = await panelWith(run());
+    page.answers.pause = () => { page.answers.state = {screen: "signin"}; return {status: 401, error: "Sign in first."}; };
+    await page.press("Pause");
+    assert.match(page.text, /Sign in/);
+    assert.doesNotMatch(page.text, /Sign in first/);
   },
 
   async "the page is drawn again only when something changed"() {
@@ -324,6 +425,9 @@ const CASES = {
     await page.timer();
     assert.equal(page.draws, draws + 1);
     assert.match(page.text, /The panel doesn't answer/);
+    page.answers.state = state(run());
+    await page.timer();
+    assert.doesNotMatch(page.text, /doesn't answer/);
   },
   async "Advanced isn't drawn again under what is typed"() {
     const page = await panelWith(run());
@@ -335,19 +439,15 @@ const CASES = {
     assert.equal(page.draws, draws);
   },
   async "a minute passes: Overview is drawn again, Runs isn't"() {
-    const real = Date.now, noon = Math.floor(new Date().setHours(12, 0, 10, 0) / 1000);        // no new day in it
-    try {
-      for (const [tab, more] of [["over", 1], ["runs", 0]]) {
-        Date.now = real;
-        const page = await panelWith(run(), {now: noon});
-        await page.click({tab});
-        const draws = page.draws;
-        Date.now = () => real() + 60000;
-        page.answers.state.now += 60;
-        await page.timer();
-        assert.equal(page.draws, draws + more, tab);
-      }
-    } finally { Date.now = real; }
+    const noon = Math.floor(new Date().setHours(12, 0, 10, 0) / 1000);        // no new day in it
+    for (const [tab, more] of [["over", 1], ["runs", 0]]) {
+      const page = await panelWith(run(), {now: noon});
+      await page.click({tab});
+      const draws = page.draws;
+      page.answers.state.now += 60;
+      await page.timer();
+      assert.equal(page.draws, draws + more, tab);
+    }
   },
   async "a page opened while the panel was down goes on by itself"() {
     const page = await open({state: "down"});
@@ -370,6 +470,7 @@ const CASES = {
     for (const [last, more, title] of [
       [null, {}, "No run yet"], [run(), {}, "Everything is in sync"], [run(), {running: "run"}, "Running"],
       [run({kind: "waiting", applied: false, changes: [change]}), {}, "1 change waiting"],
+      [run({kind: "waiting", changes: [{...change, left: 1}]}), {}, "1 change not made"],
       [run({kind: "changed", made: 1, changes: [change]}), {}, "Everything is in sync"],
       [run({kind: "changed", made: 1, changes: [change, {...change, left: 1}]}), {}, "1 change not made"],
       [run({kind: "failed", why: "down"}), {}, "The last run failed"],
@@ -383,6 +484,15 @@ const CASES = {
     for (const [more, text] of [[{}, /Next at /], [{next: NOW}, /The next one starts now/], [{paused: true}, /no runs on their own/]])
       assert.match((await panelWith(run(), more)).text, text);
     assert.doesNotMatch((await panelWith(run(), {running: "run", next: NOW})).text, /starts now|Next at/);
+  },
+  async "Overview's run buttons"() {
+    const waits = run({kind: "waiting", applied: false, changes: [change]});
+    for (const [last, label, what] of [[run(), "Run now", "run"], [run(), "Dry run", "dry"], [waits, "Make these changes", "apply"], [waits, "Run now", "run"]]) {
+      const page = await panelWith(last);
+      await page.press(label);
+      assert.deepEqual(page.sent("run"), [{what}]);
+    }
+    assert.doesNotMatch((await panelWith(run({kind: "waiting", changes: [{...change, left: 1}]}))).text, /Make these changes/);
   },
   async "a run past a limit is named for what it does"() {
     const last = run({kind: "failed", limit: true, applied: false});
@@ -408,6 +518,9 @@ const CASES = {
     const only = await panelWith(run(), {jobs: {...state(run()).jobs, aliases: true}, only: ["vlans", "names", "wifi"]});
     assert.match(only.card("Aliases"), /SYNC_ARGS has --only without it Not checked/);
     assert.match((await panelWith(run(), {jobs: {...state(run()).jobs, aliases: true}})).card("Aliases"), /^ Aliases UniFi tags to OPNsense Not checked $/);
+    assert.match((await panelWith(run({kind: "changed", made: 1, changes: [{...change, left: 1}]}))).card("Names"), /Halle.* 1 waiting/);
+    const cut = await panelWith(run({kind: "waiting", applied: false, changes: [change], more: 3, beyond: ["vlans"]}));      // past those it gets
+    assert.match(cut.card("Networks"), /Waiting/);
     assert.match(page.text, /Notes \(2\)/);
     assert.match((await panelWith(run(), {problem: "Line 3", jobs: {}})).card("Networks"), /Not checked/);
     assert.match((await panelWith(run({kind: "waiting", applied: false, changes: [change]}))).card("Names"), /Halle.* 1 waiting/);
@@ -424,6 +537,8 @@ const CASES = {
     assert.doesNotMatch(page.text, /No changes at/);
     await page.type({}, "vlans", "change", {id: "job", value: "vlans"});
     assert.match(page.text, /No runs like that/);
+    await page.type({}, "names", "change", {id: "job", value: "names"});
+    assert.match(page.text, /This run failed/);
     await page.click({filter: "all"});
     await page.type({}, "", "change", {id: "job", value: ""});
     assert.match(page.text, /No changes at/);
@@ -442,6 +557,10 @@ const CASES = {
   async "a run on the bar opens in Runs"() {
     const failed = {t: NOW - 60, took: 1, kind: "failed", why: "down", changes: [], more: 0, made: 0, log: ""};
     const page = await panelWith(run({kind: "failed", why: "down"}), {recent: [[NOW - 60, "failed"]]}, [failed]);
+    await page.click({tab: "runs"});
+    await page.click({filter: "chg"});
+    await page.type({}, "names", "change", {id: "job", value: "names"});
+    await page.click({tab: "over"});
     await page.click({ev: failed.t});
     assert.match(page.html, new RegExp(`class="card sel" id="r${failed.t}"`));
   },
@@ -491,6 +610,30 @@ const CASES = {
     await page.type({key: "unifi.site"}, "halle");
     await page.press("Check changes");
     safe(page);
+    const refused = {status: 400, error: HOSTILE};              // an error can hold a server's words
+    const site = await open({state: setup(), "setup/site": refused});
+    await site.click({do: "back"});
+    site.find("site").value = "halle";
+    await site.click({do: "next"});
+    safe(site);
+    const key = await open({state: setup({unifi: undefined}), "setup/unifi": {...refused, field: "unifi.url"}});
+    await key.click({do: "try-unifi"});
+    safe(key);
+    const saves = await panelWith(run());
+    Object.assign(saves.answers, {settings: {groups: fields}, check: refused, save: refused});
+    await saves.click({tab: "adv"});
+    await saves.type({key: "unifi.site"}, "halle");
+    await saves.press("Check changes");
+    safe(saves);
+    saves.answers.check = run();
+    await saves.press("Check changes");
+    assert.ok(!saves.html.includes("&lt;img"));
+    await saves.press("Save");
+    safe(saves);
+    saves.answers.settings = {groups: [{name: "Runs", fields: [{...fields[0].fields[2], kind: "pick", value: HOSTILE}]}]};
+    await saves.press("Discard");
+    await saves.click({tab: "adv"});
+    safe(saves);
   },
 
   async "Advanced reads the settings again after signing out"() {
@@ -508,6 +651,55 @@ const CASES = {
     assert.ok(page.find("f-unifi_site"));
     assert.doesNotMatch(page.text, /Loading/);
     assert.equal(page.sent("settings").length, 2);
+    assert.equal(page.sent("history").length, 2);
+    await page.type({key: "unifi.site"}, "halle");
+    page.answers.state = {screen: "signin"};        // signed out by the panel, with something typed
+    await page.timer();
+    page.answers.state = state(run());
+    await page.click({do: "signin"});
+    await page.click({tab: "adv"});
+    assert.equal(page.sent("settings").length, 3);
+  },
+  async "a setting set on the container can't be changed"() {
+    const page = await panelWith(run()), f = {help: "", choices: [], locked: "X is set on the container."};
+    page.answers.settings = {groups: [{name: "Runs", fields: [{...f, key: "unifi.site", label: "Site", kind: "text", value: "default"},
+      {...f, key: "unifi.api_key", label: "Key", kind: "secret", set: true}]}]};
+    await page.click({tab: "adv"});
+    assert.match(page.find("f-unifi_site").tag, / disabled/);
+    assert.doesNotMatch(page.html, /data-(open|drop)=/);
+    assert.match(page.text, /X is set on the container/);
+  },
+  async "a choice that is none of the listed ones is shown as it is"() {
+    const page = await panelWith(run()), pick = {key: "names.name_from", label: "From", help: "", kind: "pick", choices: [["host", "Host name"]]};
+    for (const [value, first] of [["hostname", "<option selected disabled>hostname</option>"], ["host", '<option value="host" selected>']]) {
+      page.answers.settings = {groups: [{name: "Names", fields: [{...pick, value}]}]};
+      await page.click({tab: "adv"});
+      assert.equal(page.html.match(/data-key="names.name_from"[^>]*>(<option[^>]*>(?:hostname<\/option>)?)/)[1], first);
+    }
+  },
+  async "a click on a secret's name presses nothing"() {
+    const page = await panelWith(run());
+    page.answers.settings = {groups: fields};
+    await page.click({tab: "adv"});
+    assert.doesNotMatch(page.html, /<label [^>]*for="f-unifi_api_key"/);
+    assert.match(page.find("f-unifi_api_key").tag, /aria-label="Replace Key"/);
+    assert.match(page.html, /<label for="f-unifi_site"/);
+    await page.click({open: "unifi.api_key"});
+    assert.match(page.html, /<label for="f-unifi_api_key"/);
+    await page.type({key: "unifi.api_key"}, "x");
+    await page.press("Discard");
+    await page.click({drop: "unifi.api_key"});
+    assert.equal(page.focused, "f-unifi_api_key");              // its own button is gone
+  },
+  async "a group shows that something in it is changed, and leaving asks first"() {
+    const page = await panelWith(run()), dot = () => /class="chg"/.test(page.html.match(/id="g-0".*?<\/button>/)[0]);
+    page.answers.settings = {groups: fields};
+    await page.click({tab: "adv"});
+    assert.deepEqual([dot(), page.leave()], [false, false]);
+    await page.type({key: "unifi.site"}, "halle");
+    assert.deepEqual([dot(), page.leave()], [true, true]);
+    await page.type({key: "unifi.site"}, "default");
+    assert.deepEqual([dot(), page.leave()], [false, false]);
   },
   async "a key typed and erased again is no change, one removed is"() {
     const page = await panelWith(run());
@@ -557,6 +749,21 @@ const CASES = {
     await page.type({key: "unifi.site"}, "other");  // what was checked is no longer what would be saved
     assert.match(page.text, /Check changes/);
     assert.doesNotMatch(page.text, /Nothing would change/);
+    await page.click({do: "check"});
+    await page.press("Discard");
+    assert.match(page.text, /No unsaved changes/);
+    page.answers.save = {};
+    await page.type({key: "unifi.site"}, "halle");
+    await page.click({do: "check"});
+    const read = page.sent("settings").length;
+    await page.press("Save");
+    assert.match(page.text, /Saved\. The next run uses the new settings\./);
+    assert.match(page.html, /data-do="discard" disabled/);
+    assert.equal(page.sent("settings").length, read + 1);
+    page.answers.check = run({not_done: ["names"]});
+    await page.type({key: "unifi.site"}, "halle");
+    await page.click({do: "check"});
+    assert.match(page.text, /Not everything was checked/);
   },
   async "a refused setting is shown where it is"() {
     const page = await panelWith(run()), url = {key: "unifi.url", label: "Address", help: "", kind: "text", choices: [], value: "u"};
@@ -611,9 +818,12 @@ const CASES = {
     pages.push(door.html, unifi2.html);
     other.answers.settings = {groups: fields};
     for (const tab of ["runs", "adv"]) { await other.click({tab}); pages.push(other.html); }
+    pages.push((await panelWith(run(), {apply: false})).html);
+    pages.push((await open({state: setup({opnsense: {url: "https://o", certificate: "", cards: []}})})).html);
+    for (const [tag] of pages.join("").matchAll(/<summary[^>]*>/g)) assert.match(tag, / id="/);
     let seen = 0;
     for (const [tag] of pages.join("").matchAll(/<(?:button|input|select|textarea)[^>]* data-(?:pick|key|v|filter|group|tab|open|do|ev)="[^>]*>/g)) {
-      if (/class="link" data-(?:do="add-admin|tab="runs)"/.test(tag)) continue;     // they lead to another page
+      if (/class="link" data-do="add-admin"/.test(tag)) continue;     // it leads to another page
       assert.match(tag, / id="/);
       seen++;
     }
@@ -627,6 +837,12 @@ const CASES = {
     assert.equal(other.find("d-notes").open, true);
     await other.click({do: "pause"});               // disabled meanwhile: found again after it
     assert.equal(other.focused, "b-pause");
+    const typed = await open({state: setup({unifi: undefined})});
+    typed.find("f-unifi_url").focus();
+    typed.find("f-unifi_url").setSelectionRange(2, 3);
+    await typed.click({do: "mode"});
+    const url = typed.find("f-unifi_url");
+    assert.deepEqual([typed.focused, url.selectionStart, url.selectionEnd], ["f-unifi_url", 2, 3]);
   },
 };
 

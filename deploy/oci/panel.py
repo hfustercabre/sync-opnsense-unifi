@@ -6,7 +6,8 @@ one at a time, as entrypoint.sh's loop would; when it ends, that loop goes on wi
 
 /config holds what it keeps, beside config.toml and sync.env (*.panel.bak: each of those two before its own last change):
   panel.json     the password's hash, who is signed in, which certificate is the panel's own
-  history.json   what the runs did, 90 days (runs in a row that ended the same way are one entry, from the first of them)
+  history.json   what the runs did, 90 days, 4 MiB at most (runs in a row that ended
+                 the same way are one entry, from the first of them)
   panel.crt/.key the certificate it makes (put your own two there instead, if you have them)
   paused         there while the runs are paused
 
@@ -47,7 +48,7 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 HERE = Path(__file__).resolve().parent
-sys.path[:0] = [str(HERE), str(HERE.parent.parent)]         # in the image next to the script; in the repository two up
+sys.path += [str(HERE), str(HERE.parent.parent)]            # in the image next to the script; in the repository two up
 import unifi_opnsense_sync as sync
 
 DIR = Path(os.environ.get("UNIFISYNC_ROOT", "") + "/config")
@@ -80,7 +81,7 @@ class Bad(Exception):
 def log(text: str) -> None:
     # Not sys.stdout: the script's functions take that away for a moment, from every thread.
     with contextlib.suppress(OSError):              # nobody reads it any more
-        print(text, file=sys.__stdout__, flush=True)
+        print(text + "\n", end="", file=sys.__stdout__, flush=True)        # in one write: several threads log
 
 
 # --------------------------------------------------------------------------- settings
@@ -102,9 +103,10 @@ GROUPS: tuple[tuple[str, tuple[Field, ...]], ...] = (
         ("opnsense.verify_tls", "Check OPNsense's certificate", "", "tls", ()),
         ("unifi.url", "UniFi address",
          "A new address needs the key and local admin again, whichever are set. With http they go unencrypted.", "text", ()),
-        ("unifi.site", "UniFi site", "", "text", ()),
+        ("unifi.site", "UniFi site", "Its short name, like default.", "text", ()),
         ("unifi.api_key", "UniFi API key", "", "secret", ()),
-        ("unifi.username", "UniFi local admin", "Only if the key can't read device names, or without a key.", "secret", ()),
+        ("unifi.username", "UniFi local admin", "Only without a key, or if UniFi refuses the key for names (reading or changing them).",
+         "secret", ()),
         ("unifi.password", "UniFi local admin's password", "", "secret", ()),
         ("unifi.verify_tls", "Check UniFi's certificate", "", "tls", ()),
         ("unifi.unifi_os", "UniFi's kind", "Only for a sign-in without a key.", "pick",
@@ -114,23 +116,26 @@ GROUPS: tuple[tuple[str, tuple[Field, ...]], ...] = (
         ("vlans.parents", "OPNsense cards with VLANs", "Separate several with commas. Empty: every card.", "commas", ()),
         ("vlans.exclude_tags", "VLANs to leave out", "Their numbers, with commas.", "commas", ()),
         ("vlans.rename", "Rename in UniFi",
-         "Each run gives networks the VLAN's description in OPNsense, else its interface's name. Off: only new ones get it.", "bool", ()),
+         ("Each run gives networks the VLAN's description in OPNsense, else its interface's name, else VLAN and its number (VLAN204). "
+          "Off: only new ones get it."), "bool", ()),
         ("vlans.dhcp_guard", "Only allow this DHCP server",
-         "OPNsense's address in each VLAN, like 192.168.{vlan}.1, with commas. Empty: no change. A wrong one stops DHCP there.",
-         "commas", ()),
+         ("OPNsense's address in each VLAN, like 192.168.{vlan}.1, with commas. Empty: no change. A wrong one stops DHCP there. "
+          "Needs a UniFi API key."), "commas", ()),
         ("vlans.default_name", "UniFi's default network", "When its name differs from OPNsense's.", "pick",
          (("off", "Do nothing"), ("warn", "Tell me"), ("rename", "Rename it"))),
         ("vlans.default_card", "Card of the default network", "Empty: the card above, if there is only one.", "text", ()),
-        ("vlans.delete_unused", "Delete unused networks", "Also ones made by hand in UniFi.", "bool", ()))),
+        ("vlans.delete_unused", "Delete unused networks",
+         "Networks OPNsense no longer has and nothing uses, also ones made by hand in UniFi. Needs a UniFi API key.", "bool", ()))),
     ("Names", (
         ("names.enabled", "Keep names in step", "", "bool", ()),
-        ("names.direction", "Who owns the names", "", "pick",
+        ("names.direction", "Who owns the names",
+         "UniFi (the old direction): runs write into OPNsense's Dnsmasq Hosts, so its API user must be allowed to write.", "pick",
          (("opnsense_to_unifi", "OPNsense"), ("unifi_to_opnsense", "UniFi"))),
         ("names.name_from", "Name comes from", OPNSENSE_OWNS, "pick", (("host", "Host name"), ("description", "Description"))),
         ("names.create_missing", "Add devices UniFi hasn't seen", OPNSENSE_OWNS, "bool", ()),
-        ("names.clear_names", "Clear names of removed entries",
+        ("names.clear_names", "Clear names of removed Hosts entries",
          "Also removes devices the sync added that never connected. " + OPNSENSE_OWNS, "bool", ()),
-        ("names.list_unreserved", "List devices without an entry", OPNSENSE_OWNS, "bool", ()),
+        ("names.list_unreserved", "List devices without a Hosts entry", OPNSENSE_OWNS, "bool", ()),
         ("names.networks", "Networks that aren't /24", "Like 172.16.0.0/16, with commas. " + OPNSENSE_OWNS, "commas", ()),
         ("names.domain", "Domain", UNIFI_OWNS, "text", ()),
         ("names.reserve_ip", "Reserve the current address", UNIFI_OWNS, "bool", ()),
@@ -145,7 +150,7 @@ GROUPS: tuple[tuple[str, tuple[Field, ...]], ...] = (
         ("joins.enabled", "Tell me about new devices", "Needs an ntfy address under Alerts.", "bool", ()),
         ("joins.exclude_networks", "Networks to leave out", "One per line.", "lines", ()))),
     ("Wi-Fi", (
-        ("wifi.enabled", "Check Wi-Fi networks", "", "bool", ()),
+        ("wifi.enabled", "Check Wi-Fi networks", "Needs a UniFi API key.", "bool", ()),
         ("wifi.networks", "Expected networks", "One per line: Wi-Fi name = network. The same name again for a second one.",
          "map", ()))),
     ("Alerts", (
@@ -254,7 +259,7 @@ def end_comment(line: str) -> str:
 
 
 def parses(line: str) -> bool:
-    """Whether a commented-out line is a setting, not a sentence."""
+    """Whether a line, commented out or not, is a whole setting: not a sentence, nor the start of a value over several lines."""
     with contextlib.suppress(tomllib.TOMLDecodeError):
         return bool(tomllib.loads(re.sub(r"^\s*#\s*", "", line)))
     return False
@@ -290,6 +295,10 @@ def edit_toml(text: str, changes: dict[tuple[str, str], Any]) -> str:
                 break
         else:
             end = cut
+            # A comment block right over the next [section], after an empty line, is that one's.
+            above = next((i for i in range(end - 1, at - 1, -1) if not lines[i].lstrip().startswith("#")), None)
+            if above is not None and not lines[above].strip():
+                end = above
             while end > at and not lines[end - 1].strip():
                 end -= 1
             lines.insert(end, new)
@@ -358,14 +367,14 @@ def read_json(path: Path) -> dict[str, Any]:
 
 
 def env_file() -> dict[str, str]:
-    """sync.env's values; none while it can't be read (a run says why)."""
+    """sync.env's values; none while it can't be opened, only PANEL's while the runs refuse it (a run says why)."""
     try:
         return sync.read_env_file(str(ENV_FILE))
     except OSError:
         return {}
     except sync.ConfigError:                        # PANEL's lines still count: another line mustn't turn the page on or off
         text = ENV_FILE.read_text(encoding="utf-8-sig", errors="replace")
-        return dict(re.findall(r"""(?m)^[ \t]*(PANEL(?:_HTTP|_PORT)?)[ \t]*=[ \t]*["']?(\w*)["']?[ \t]*$""", text))
+        return dict(re.findall(r"""(?m)^[ \t]*(?:export[ \t]+)?(PANEL(?:_HTTP|_PORT)?)[ \t]*=[ \t]*["']?(\w*)["']?[ \t]*$""", text))
 
 
 def env_checked() -> tuple[str, dict[str, str]]:
@@ -392,7 +401,7 @@ PARSING = threading.Lock()
 
 
 def sync_args(text: str) -> argparse.Namespace | None:
-    """SYNC_ARGS by the script's own parser; None: it refuses them, or they ask for its help."""
+    """SYNC_ARGS by the script's own parser; None: it refuses them, or they ask for its help or version."""
     # One at a time: the redirects are the whole process's, and two that overlap would leave them so.
     with PARSING, contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
         try:
@@ -468,17 +477,25 @@ class Door:
         with self.hashing:
             hashed = password_hash(password, salt)
         with self.lock:
+            old = dict(self.store)
             self.store.update(salt=salt.hex(), hash=hashed, signed_in={})
             self.wrong.clear()
+        try:
+            token = self._session(hashed)
+        except OSError:                             # not on disk: not set
+            with self.lock:
+                self.store = old
+            raise
         log("panel: password set")
-        return self._session(hashed)
+        return token
 
     def sign_in(self, password: str, address: str) -> str:
         with self.lock:
             count, last = self.wrong.get(address, (0, 0.0))
             wait = last + SLOW - time.monotonic() if count >= SLOW_AFTER else 0
             if wait > 0:
-                raise Bad(f"Too many wrong passwords. Try again in {int(wait) + 1} seconds.", "password", 429)
+                left = int(wait) + 1
+                raise Bad(f"Too many wrong passwords. Try again in {left} second{'' if left == 1 else 's'}.", "password", 429)
             # Counted before the slow part, so that tries sent together count too.
             if len(self.wrong) > 1000:
                 self.wrong.clear()
@@ -642,6 +659,7 @@ class Runner:
                     return
                 if result["rc"] and not result["applied"]:         # it ended before them
                     result["changes"] = [c | {"left": 1} for c in result["changes"]]
+                result["why"] = result["why"] or "; ".join(fails(result["lines"]))[:2000]       # --check in SYNC_ARGS
                 self.history.add({k: v for k, v in result.items() if k not in ("rc", "killed", "lines")})
         finally:
             self.running = ""
@@ -695,7 +713,8 @@ class Runner:
             cmd += ["--env-file", str(ENV_FILE)]
         try:
             child = subprocess.Popen([*cmd, *options], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                     stderr=subprocess.STDOUT, pass_fds=(write,), env=env)
+                                     stderr=subprocess.STDOUT, pass_fds=(write,), env=env,
+                                     start_new_session=True)        # a terminal's Ctrl-C is the panel's: the run gets its TERM
         except BaseException:
             os.close(read)
             raise
@@ -757,12 +776,11 @@ class Runner:
                    for c in data.get("changes", [])]
         why = ""
         errors = [line.removeprefix("error: ") for line in lines if line.startswith("error: ")]
-        cut = ["Stopped by Ctrl-C."] if data.get("cut") else []
-        if rc < 0 and data.get("planned") and not (errors or late or data.get("stop") or cut):
+        if rc < 0 and data.get("planned") and not (errors or late or data.get("stop")):
             rc = 0                                  # stopped while it sent its alerts: the run itself was over
         if rc:
             why = ("The run took over 5 minutes and was stopped." if late else FORCE_RE.sub("", data.get("stop", ""))
-                   or (errors or cut or [line for line in lines if line.strip()] or [f"It ended with {rc}."])[-1])
+                   or (errors or [line for line in lines if line.strip()] or [f"It ended with {rc}."])[-1])
             if not errors and not late and any(line.startswith("FAIL") for line in lines):     # --check: these say it
                 why = ""
         elif not data.get("planned"):               # --help, --version or --check in SYNC_ARGS
@@ -770,10 +788,12 @@ class Runner:
         made = sum("left" not in c for c in changes) if applied else 0
         notes = data.get("notes", [])
         if over := notes[200:]:
+            notes = sorted(notes, key=lambda n: not n.startswith("Wi-Fi '"))         # the page counts these: they stay
             notes = [*notes[:200], f"and {len(over)} more"]
         kind = "failed" if rc or why else "changed" if made else "waiting" if changes else "quiet"
         return {"t": int(started), "took": round(took, 1), "kind": kind, "why": why[:2000], "changes": changes[:500],
-                "more": max(0, len(changes) - 500), "limit": rc == 2 and "--force" in data.get("stop", ""),
+                "more": max(0, len(changes) - 500), "beyond": list({c["job"] for c in changes[500:] if not applied or "left" in c}),
+                "limit": rc == 2 and "--force" in data.get("stop", ""),
                 "applied": applied, "made": made, "planned": bool(data.get("planned")), "notes": notes,
                 "jobs": data.get("jobs", []), "not_done": data.get("not_done", []),
                 "log": "\n".join(lines)[-8000:], "rc": rc, "killed": self.stopping.is_set() and rc != 0, "lines": lines}
@@ -853,10 +873,15 @@ class Settings:
             if key == "run.apply":
                 return out | {"value": applies(variable("SYNC_ARGS"))}
             if key == "run.minutes":
-                return out | {"value": f"{minutes:g}" if minutes else ""}
+                return out | {"value": f"{round(minutes, 3):.10g}" if minutes else ""}
             if kind == "secret":
                 return out | {"set": self._variable(cfg, key)[1] is not None}
-            return out | {"value": as_text(kind, self._value(cfg, key))}
+            value = self._value(cfg, key)
+            if key in ("opnsense.url", "unifi.url") and "@" in str(value):
+                value = ""                          # a password in it, which the runs refuse: never sent
+            if kind == "tls" and value == "":
+                value = True                        # as the runs take it
+            return out | {"value": as_text(kind, value)}
         return {"groups": [{"name": name, "fields": [one(f) for f in fields]} for name, fields in GROUPS]}
 
     def changed(self, given: Any) -> tuple[str, dict[str, str], str]:
@@ -876,7 +901,7 @@ class Settings:
             elif key == "run.minutes":
                 if not isinstance(value, str) or not re.fullmatch(r"[0-9]{1,5}([.][0-9]{1,3})?", value.strip()) \
                         or round(float(value) * 60) < 60:
-                    raise Bad("A number of minutes, 1 or more.", key)
+                    raise Bad("A number of minutes, 1 or more (up to 99999, at most 3 decimals).", key)
                 env["SYNC_INTERVAL"] = str(round(float(value) * 60))
             elif FIELDS[key][3] == "secret":
                 name = self._variable(cfg, key)[0]
@@ -888,6 +913,9 @@ class Settings:
                 if key in ("opnsense.url", "unifi.url"):
                     new = sync.https_address("UniFi" if key == "unifi.url" else "OPNsense", address(new, key))
                 config[split_key(key)] = new
+        if given.get("alerts.ntfy_token", "").strip() and not given.get(
+                "alerts.ntfy_url", self._variable(cfg, "alerts.ntfy_url")[1] or "").strip():
+            raise Bad("The ntfy token needs the ntfy address.", "alerts.ntfy_token")
         self._sent_elsewhere(cfg, given, config)
         try:
             new_text = edit_toml(text, config)
@@ -901,7 +929,7 @@ class Settings:
         return new_text, {**old, **env}, edit_env(env_text, env)
 
     def _sent_elsewhere(self, cfg: dict[str, Any], given: dict[str, Any], config: dict[tuple[str, str], Any]) -> None:
-        """A new address gets no key that was typed for the old one: whoever has the password could read it there."""
+        """A new address gets no key that was typed for the old one: whoever has the panel's password could read it there."""
         for key, its in SENT_TO.items():
             if not given.get(key):
                 continue
@@ -923,6 +951,8 @@ class Settings:
         words = [w for w in sync.sync_args_words(env_file().get("SYNC_ARGS", "")) if w != "--apply"]
         if applies(" ".join(words)):
             raise Bad("SYNC_ARGS in sync.env has a shortened --apply (like --app): write it out, or take it out there.", "run.apply")
+        if apply and not applies(" ".join(["--apply", *words])):       # --check, say
+            raise Bad("SYNC_ARGS in sync.env doesn't go with --apply: take the rest out there.", "run.apply")
         return " ".join(["--apply", *words] if apply else words)
 
     def check(self, given: Any) -> dict[str, Any]:
@@ -943,14 +973,18 @@ class Settings:
                     if env != old:
                         write_file(ENV_FILE, old)
                     raise
-        log(f"panel: settings changed: {', '.join(sorted(k.strip('.') for k in given))}")
+        names = {"run.apply": "SYNC_ARGS", "run.minutes": "SYNC_INTERVAL"}
+        log(f"panel: settings changed: {', '.join(sorted(names.get(k, k.strip('.')) for k in given))}")
         self.runner.wake.set()
+
+
+def fails(lines: list[str]) -> list[str]:
+    return [re.sub(r"^FAIL\s*", "", line) for line in lines if line.startswith("FAIL")]
 
 
 def shown(result: dict[str, Any]) -> dict[str, Any]:
     """A check's result, for the page."""
-    return {k: result[k] for k in ("kind", "why", "changes", "more", "limit", "notes")} | {
-        "fails": [re.sub(r"^FAIL\s*", "", line) for line in result["lines"] if line.startswith("FAIL")]}
+    return {k: result[k] for k in ("kind", "why", "changes", "more", "limit", "notes", "not_done")} | {"fails": fails(result["lines"])}
 
 
 def secret(key: str, value: Any, empty_ok: bool = True) -> str:
@@ -1100,7 +1134,7 @@ class Setup:
         self._take({**found, "site": reads or refs[0], "reads_names": bool(reads)})
 
     def _take(self, unifi: dict[str, Any]) -> None:
-        """This sign-in and site; answers that need the names go with one that can't read them."""
+        """This sign-in and site; if it can't read device names, the answers that need them are dropped."""
         self.unifi = unifi
         if not unifi["reads_names"]:
             if self.jobs.get("names") or self.jobs.get("aliases"):
@@ -1144,7 +1178,7 @@ class Setup:
                 raise Bad(refused_login(err, u["url"]), login_field(err)) from err
             except sync.ApiError as err:
                 if err.status not in (401, 403):
-                    raise Bad(f"UniFi: {err}", "unifi.url") from err
+                    raise Bad(sync.not_reached(u["url"], err) if err.status in sync.BUSY else f"UniFi: {err}", "unifi.url") from err
         if u["user"]:
             where = f"the site \u201c{dict(u['sites'])[sites[0]]}\u201d" if len(sites) == 1 else "a site"
             raise Bad(f"This admin can't read device names: give it Site Admin on {where}.", "unifi.password")
@@ -1165,40 +1199,44 @@ class Setup:
 
     def what(self, given: dict[str, Any]) -> None:
         """What to sync, and the cards."""
-        if not self.opn or not self.unifi:
-            raise Bad("Connect OPNsense and UniFi first.")
-        on = {name: given.get(name) is True for name in ("vlans", "names", "aliases")}
-        parents = given.get("parents")
-        if not any(on.values()):
-            raise Bad("Pick at least one.")
-        if not isinstance(parents, list) or not all(isinstance(p, str) and p.strip() and not sync.CONTROL_RE.search(p)
-                                                    for p in parents):
-            raise Bad("Pick the cards.")
-        if on["vlans"] and not parents:
-            raise Bad("Pick the card that carries the VLANs.", "parents")
-        if (on["names"] or on["aliases"]) and not self.unifi["reads_names"]:
-            raise Bad("This UniFi key can't read device names. Names and Aliases also need a local admin.", "admin")
-        self.jobs = {**on, "parents": list(dict.fromkeys(p.strip() for p in parents)) if on["vlans"] else []}
+        with self.lock:
+            if not self.opn or not self.unifi:
+                raise Bad("Connect OPNsense and UniFi first.")
+            on = {name: given.get(name) is True for name in ("vlans", "names", "aliases")}
+            parents = given.get("parents")
+            if not any(on.values()):
+                raise Bad("Pick at least one.")
+            if not isinstance(parents, list) or not all(isinstance(p, str) and p.strip() and not sync.CONTROL_RE.search(p)
+                                                        for p in parents):
+                raise Bad("Pick the cards.")
+            if on["vlans"] and not parents:
+                raise Bad("Pick the card that carries the VLANs.", "parents")
+            if (on["names"] or on["aliases"]) and not self.unifi["reads_names"]:
+                raise Bad("This UniFi key can't read device names. Names and Aliases also need a local admin.", "admin")
+            self.jobs = {**on, "parents": list(dict.fromkeys(p.strip() for p in parents)) if on["vlans"] else []}
 
     def tell(self, given: dict[str, Any]) -> None:
         """The alerts, and whether to tell of new devices."""
-        if not self.opn or not self.unifi:
-            raise Bad("Connect OPNsense and UniFi first.")
-        old = self.alerts or {"ntfy": "", "token": "", "hc": ""}
-        new: dict[str, Any] = {}
-        for name, key in (("ntfy", "alerts.ntfy_url"), ("token", "alerts.ntfy_token"), ("hc", "alerts.healthchecks_url")):
-            # Not sent: as it was. The page never had it.
-            new[name] = self._own(key, secret(key, given[name])) if name in given else old[name]
-        if new["ntfy"] != old["ntfy"] and "token" not in given and new["token"]:
-            if new["ntfy"]:
-                raise Bad("A new address needs the ntfy token again.", "alerts.ntfy_token")
-            new["token"] = ""
-        if new["token"] and not new["ntfy"]:
-            raise Bad("The ntfy token needs the ntfy address.", "alerts.ntfy_token")
-        new["joins"] = given.get("joins") is True and bool(new["ntfy"])
-        if new["joins"] and not self.unifi.get("reads_names"):
-            raise Bad("This UniFi key can't read device names: new devices need a local admin.", "admin")
-        self.alerts = new
+        with self.lock:
+            if not self.opn or not self.unifi:
+                raise Bad("Connect OPNsense and UniFi first.")
+            old = self.alerts or {"ntfy": "", "token": "", "hc": ""}
+            new: dict[str, Any] = {}
+            for name, key in (("ntfy", "alerts.ntfy_url"), ("token", "alerts.ntfy_token"), ("hc", "alerts.healthchecks_url")):
+                # Not sent: as it was. The page never had it.
+                new[name] = self._own(key, secret(key, given[name])) if name in given else old[name]
+            if "ntfy" in given and new["ntfy"] == old["ntfy"] and not new["token"]:         # the page sends both when either is opened
+                new["token"] = old["token"]
+            if new["ntfy"] != old["ntfy"] and "token" not in given and new["token"]:
+                if new["ntfy"]:
+                    raise Bad("A new address needs the ntfy token again.", "alerts.ntfy_token")
+                new["token"] = ""
+            if new["token"] and not new["ntfy"]:
+                raise Bad("The ntfy token needs the ntfy address.", "alerts.ntfy_token")
+            new["joins"] = given.get("joins") is True and bool(new["ntfy"])
+            if new["joins"] and not self.unifi["reads_names"]:
+                raise Bad("This UniFi key can't read device names: new devices need a local admin.", "admin")
+            self.alerts = new
 
     def _files(self) -> tuple[str, dict[str, str]]:
         if not (self.opn and self.unifi and self.jobs and self.alerts is not None):
@@ -1284,7 +1322,7 @@ class Panel:
         its = sync_args(args)
         return {"screen": "panel", "version": sync.__version__, "now": time.time(),
                 "running": runner.running or runner.asked, "paused": PAUSED.exists(), "next": runner.next, "problem": problem, "jobs": jobs,
-                "only": sync.jobs_of(its.only) if its else sync.JOBS, "apply": applies(args), "last": runner.history.last,
+                "only": sync.jobs_of(its.only) if its else sync.JOBS, "apply": bool(its and its.apply), "last": runner.history.last,
                 "recent": runner.history.recent, "rev": runner.history.rev, "minutes": runner.minutes()}
 
 
@@ -1364,7 +1402,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def _body(self) -> dict[str, Any]:
         length = self.headers.get("Content-Length") or ""
         if not re.fullmatch(r"[0-9]{1,9}", length) or int(length) > MAX_BODY:
-            raise Bad("Too long.", status=413)
+            raise Bad("No length given, or too long.", status=413)
         try:
             given = json.loads(self.rfile.read(int(length)) or b"{}")
         except (ValueError, RecursionError) as err:
@@ -1488,6 +1526,9 @@ def certificate(door: Door) -> None:
                        f"subjectAltName=DNS:{host},IP:{own_address()}", "-keyout", str(key), "-out", str(crt)):
             raise OSError("openssl made no certificate")
         os.chmod(key, 0o600)
+        for new in crt, key:                        # on disk before they count
+            with open(new, "rb") as f:
+                os.fsync(f.fileno())
         # In this order: cut short anywhere, there is no certificate or ours without its key, and the next start makes one.
         KEY.unlink(missing_ok=True)
         CERT.unlink(missing_ok=True)
@@ -1589,7 +1630,7 @@ def keep_certificate(panel: Panel, context: ssl.SSLContext) -> None:
                 load_pair(context)
                 seen = fingerprint(CERT)
         except (OSError, subprocess.SubprocessError) as err:
-            log(f"panel: certificate not renewed: {err}")
+            log(f"panel: certificate not changed: {err}")
 
 
 if __name__ == "__main__":

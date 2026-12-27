@@ -154,11 +154,11 @@ Before each `--apply`, run the same without it and read the list of changes:
 
 ## TLS
 
-The setup tests each address before it asks for a key or password. If the certificate is valid for
-that address, it checks it from then on and writes `verify_tls = true`; if not (a self-signed one),
-it says so and writes `verify_tls = false`, which `--check` notes: any certificate is accepted. A
-device on the LAN that gets between the sync and a server (ARP or DNS spoofing) could then read the
-OPNsense key and secret and the UniFi key or password, and answer in the server's place. To check the
+The setup tests each address before it sends a key or password; `--setup` says the result before it asks for them, the
+panel once it has connected. If the certificate is valid for that address, it checks it from then on and writes
+`verify_tls = true`; if not (a self-signed one), it says so and writes `verify_tls = false`, which `--check` notes: any
+certificate is accepted. A device on the LAN that gets between the sync and a server (ARP or DNS spoofing) could then
+read the OPNsense key and secret and the UniFi key or password, and answer in the server's place. To check the
 certificate:
 
 1. Save the server's certificate (or the CA that signed it) as a PEM file, e.g. from the
@@ -303,7 +303,7 @@ Notes:
 
 `ghcr.io/hfustercabre/sync-opnsense-unifi`, for amd64 and arm64: the official Python image with the script, as user
 65534 (`nobody`). It needs no privileges, only the volume `/config`, and port 8443 for its [panel](#the-panel)
-(Docker: `-p 8443:8443`).
+(Docker: `-p 8443:8443`; another host port works too, say when a self-hosted UniFi application has 8443).
 
 | Tag | What |
 |---|---|
@@ -331,12 +331,13 @@ run with these options.
 
 #### The panel
 
-A web page in the container image, at port 8443: what the runs did, a dry run or a run now, a pause, and every setting
-of `config.toml` under Advanced, where "Check changes" shows what the next run would do before you save.
+A web page in the container image, at port 8443: what its runs did (not ones started in the console), a dry run or a run
+now, a pause, and under Advanced every setting of `config.toml`, whether runs make changes and how often they run;
+"Check changes" shows what the next run would do before you save.
 
-- It is on in a new container, and stays on once its password is set. With a `config.toml` made without it, and no
-  password yet, it is off until `PANEL=on` is set, on the container or in `sync.env`. `PANEL=off`: never.
-  `PANEL_PORT=<port>`: another port. After a change to one of these or to `PANEL_HTTP`, restart the container.
+- It is on while `/config` has no `config.toml`, and stays on once its password is set. With a `config.toml` made
+  without it, and no password yet, it is off until `PANEL=on` is set, on the container or in `sync.env`. `PANEL=off`:
+  never. `PANEL_PORT=<port>`: another port. After a change to one of these or to `PANEL_HTTP`, restart the container.
 - It makes its own certificate, so the browser warns. To use yours, put it in `/config` as `panel.crt` and
   `panel.key` (without a passphrase), readable by user 65534; a running panel takes it within an hour. Behind a proxy
   that has one: `PANEL_HTTP=on`, then the panel speaks plain http. The proxy has to pass the `Host` header on (nginx:
@@ -345,15 +346,16 @@ of `config.toml` under Advanced, where "Check changes" shows what the next run w
 - A pause also holds while the panel is off or can't start: it is the file `/config/paused`.
 - "Dry run", "Check changes" and the setup's dry run send no alert and no ping; "Run now" does, like a scheduled run.
 - "Check changes" doesn't test whether the keys may write: after switching a job on, run `--check` in the container.
-- Before you turn changes on, make the backups of [First real run](#first-real-run).
-- Password forgotten: "Forgot it" prints a new code in the container's log. Who can read that log can set the password.
-  If you delete `/config/panel.json`, set `PANEL=on`, or the panel stays off, and delete the `panel.crt` and `panel.key`
-  it made too, or they aren't renewed.
+- "Make these changes" on Overview makes the waiting changes once, also while changes are off.
+- Before you turn changes on, back up both servers ([First real run](#first-real-run)).
+- Password forgotten: "Forgot it" prints a new code in the container's log. Anyone who can read that log can set the
+  password. If you delete `/config/panel.json`, also delete the `panel.crt` and `panel.key` the panel made (or they
+  aren't renewed), set `PANEL=on` if there is a `config.toml` (or the panel stays off), and restart the container.
 - Keys, passwords, tokens and alert addresses are never shown again. The ones typed in the panel are kept in `sync.env`
   in plain text, as the runs need them.
-- Saving keeps the old files as `config.toml.panel.bak` and `sync.env.panel.bak`, each until that file changes again.
-  Comments in `config.toml` stay, unless it can't be changed line by line (a value over several lines, say): then all
-  of them go.
+- Saving keeps the old files as `config.toml.panel.bak` and `sync.env.panel.bak`, each until the panel changes that file
+  again. Comments in `config.toml` stay, unless it can't be changed line by line (say the changed value was written over
+  several lines): then all of them go.
 - Don't make it reachable from the internet.
 
 ### Remove it

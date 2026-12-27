@@ -2202,7 +2202,8 @@ def excluded_changed(exclude: dict[str, str], nets: list[dict], plan: Plan, opn_
 def plan_wifi(broadcasts: list[dict], nets: list[dict], cfg: dict, earlier: Plan, opn_tags: Callable[[], set[int]]) -> Plan:
     """The wifi job: a note for each Wi-Fi name of wifi.networks that is missing, turned off or on another
     network. One name can be several Wi-Fi networks (other access points, another band): its setting then lists
-    their networks. earlier: the plan so far, for the names it gives; opn_tags: as meant has it."""
+    their networks. earlier: the plan so far, for the names it gives; opn_tags: as meant has it.
+    Each note starts with "Wi-Fi '": the panel counts them by it."""
     plan, new_names = Plan(), renamed(earlier)
     expected = setting(cfg, "wifi", "networks")
     if not expected:
@@ -3216,8 +3217,8 @@ def drop_codes(a: Action, classic: UniFiClassic) -> bool:
 
 
 def send_join(a: Action, classic: UniFiClassic, official: UniFiOfficial | None, ntfy: tuple[str, str | None]) -> bool:
-    """The joins job's message, then its code in each device's note: not sent (False), no code, and the next run tries
-    again. A code not written is an error at the end: that device would be told of again."""
+    """The joins job's message, then its code in each device's note. ntfy didn't take it (False) or refuses it (an error):
+    no code, and the next run tries again. A code not written is an error at the end: that device would be told of again."""
     if not may_write_notes(classic, official):              # each run would send it again
         raise ApiError("joins: no message sent: the UniFi sign-in is read-only, so the devices told of can't be marked")
     clients_by_mac(classic)                                 # nor one while UniFi doesn't answer: no code could be written
@@ -5568,7 +5569,7 @@ def write_report(fd: int, report: dict[str, Any]) -> None:
     plan = report.pop("plan", None)
     if plan:
         report["notes"] = [printable(n) for n in plan.notes]
-        report["changes"] = [{"job": a.job, "op": a.op, "text": printable(a.summary), "made": a.made,
+        report["changes"] = [{"job": a.job, "text": printable(a.summary), "made": a.made,
                               "lines": [printable(line) for line in a.payload.get("lines", ())]} for a in plan.actions]
     with contextlib.suppress(OSError), os.fdopen(fd, "w") as f:
         json.dump(report, f)            # ASCII only
@@ -5753,12 +5754,6 @@ def main(argv: list[str] | None = None) -> int:
         say(f"error: unexpected {type(err).__name__}: {printable(err)}", file=sys.stderr)
         alert(cfg, False, f"unexpected {type(err).__name__}: {err}")
         return 1
-    except KeyboardInterrupt:                       # no alert, but what it made is told
-        if args.report_fd is not None:
-            if rc < 0:                              # else it came after run returned: that run was over
-                report["cut"] = True
-            write_report(args.report_fd, report)
-        raise
     try:
         alert(cfg, rc == 0, (ok_text[-1] if ok_text else "ok") if rc == 0
                     else "stopped: " + ("; ".join(stops) or f"exit code {rc}"))

@@ -7598,13 +7598,14 @@ class RefusedChanges(Shapes):
             report = self.report(*args, rc=1 if args else 0, wifi={"enabled": True, "networks": {"Haus": "Büro"}})
             self.assertEqual((report["planned"], report.get("applied")), (True, applied))
             self.assertEqual((report["jobs"], report["not_done"], "stop" in report), (["vlans", "names", "wifi"], [], False))
-            self.assertEqual({(c["job"], c["op"]) for c in report["changes"]}, {("vlans", "create"), ("names", "update")})
-            self.assertEqual({c["text"].partition("'")[2].partition("'")[0] or c["job"]: c["made"] for c in report["changes"]},
+            self.assertEqual({c["job"] for c in report["changes"]}, {"vlans", "names"})
+            self.assertEqual({c["text"].partition("'")[2].partition("'")[0]: c["made"] for c in report["changes"]},
                              {"Presse": False, "Lager": bool(args), "kasse": bool(args)})
 
     def report(self, *args, rc=0, **cfg):
         read, write = os.pipe()
         self.go("--report-fd", str(write), *args, rc=rc, **cfg)
+        os.set_blocking(read, False)                # without a report: an error, no wait for one
         with os.fdopen(read, encoding="utf-8") as f:
             return json.load(f)
 
@@ -7618,31 +7619,26 @@ class RefusedChanges(Shapes):
             self.go("--report-fd", str(write))
         self.assertEqual([report["planned"] for report in got], [True])
 
-    def test_the_report_of_a_run_ended_by_ctrl_c(self):
-        read, write = os.pipe()
-
-        def run(*args, report, **kwargs):
+    def test_no_alerts_and_a_report_however_the_run_ends(self):
+        def term(*args, report, **kwargs):
             report.update(planned=True, applied=True)
-            raise KeyboardInterrupt
-        with mock.patch.object(s, "run", run), mock.patch.object(s, "send_alerts") as sent, self.assertRaises(KeyboardInterrupt):
-            self.go("--report-fd", str(write))
-        os.set_blocking(read, False)                # without a report: an error, no wait for one
-        with os.fdopen(read, encoding="utf-8") as f:
-            self.assertEqual(json.load(f), {"planned": True, "applied": True, "cut": True})
-        self.assertFalse(sent.called)
+            signal.raise_signal(signal.SIGTERM)
 
-    def test_the_report_of_a_run_that_was_over_when_ctrl_c_came(self):
-        read, write = os.pipe()
-
-        def run(*args, report, **kwargs):
-            report.update(planned=True, applied=True)
-            return 0
-        with mock.patch.object(s, "run", run), mock.patch.object(s, "sign_out", side_effect=KeyboardInterrupt), \
-                self.assertRaises(KeyboardInterrupt):
-            self.go("--report-fd", str(write))
-        os.set_blocking(read, False)
-        with os.fdopen(read, encoding="utf-8") as f:
-            self.assertEqual(json.load(f), {"planned": True, "applied": True})
+        def broken(*args, report, **kwargs):
+            report.update(planned=True)
+            raise KeyError("x")
+        sent = len(FakeAlerts.got)
+        for name, run, rc, cfg, want in (("refused config", s.run, 1, {"nonsense": 1}, {}),
+                                         ("SIGTERM", term, 143, {}, {"planned": True, "applied": True}),
+                                         ("unexpected", broken, 1, {}, {"planned": True})):
+            with self.subTest(name), mock.patch.object(s, "run", run):
+                read, write = os.pipe()
+                self.addCleanup(os.close, read)
+                os.set_blocking(read, False)        # without a report: an error, no wait for one
+                code, out, err = self.run_main(dict(self.cfg, **cfg), "--report-fd", str(write), "--no-alerts")
+                self.assertEqual(code, rc, out + err)
+                self.assertEqual(json.loads(os.read(read, 65536)), want)
+        self.assertEqual(len(FakeAlerts.got), sent)
 
     def test_the_report_names_the_jobs_not_done(self):
         # Also those that don't fail the run: the panel would show them as in sync.
@@ -7684,15 +7680,15 @@ class RefusedChanges(Shapes):
         plan.notes.append("Büro\x1b")
         plan.actions += [s.Action("joins", "send", "2 devices\x1b", {"lines": ["Kiste\x1b", "Halle"]}), s.Action("names", "update", "x", {})]
         got = report({"plan": plan})
-        self.assertEqual([(c["job"], c["op"], c["text"], c["made"]) for c in got["changes"]],
-                         [("joins", "send", s.printable("2 devices\x1b"), False), ("names", "update", "x", False)])
+        self.assertEqual([(c["job"], c["text"], c["made"]) for c in got["changes"]],
+                         [("joins", s.printable("2 devices\x1b"), False), ("names", "x", False)])
         self.assertEqual((got["notes"], [c["lines"] for c in got["changes"]]),
                          ([s.printable("Büro\x1b")], [[s.printable("Kiste\x1b"), "Halle"], []]))
         read, write = os.pipe()
         os.close(read)
         s.write_report(write, {})                               # nobody reads it any more: no error
 
-    def test_the_report_of_a_run_cut_short_and_without_it(self):
+    def test_the_report_of_a_stopped_or_failed_run_and_none_unasked(self):
         got = self.report("--apply", rc=2, max_changes=1)
         self.assertIn("limit 1", got["stop"])
         self.assertEqual((got["planned"], "applied" in got, len(got["changes"])), (True, False, 3))
