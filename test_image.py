@@ -1,4 +1,4 @@
-"""Tests for the container image: deploy/oci/ and tools/oci-image/tags.sh.
+"""Tests for the container image: deploy/oci/ (its panel: test_panel.py) and tools/oci-image/tags.sh.
 
 The start script runs under sh and dash with a stub python and timeout, in a
 temp folder (UNIFISYNC_ROOT). ImageTest runs a built image against
@@ -157,6 +157,18 @@ shift
                     self.start(shell, SYNC_ARGS="--apply", SYNC_INTERVAL="600")
                     self.wait_for("\n")
                     self.assertEqual(self.read("out"), f"run {want} --apply\n")
+
+    def test_a_pause_of_the_panel_holds_without_it(self) -> None:
+        (self.config / "config.toml").touch()
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                (self.config / "paused").touch()
+                self.start(shell, SYNC_INTERVAL="1")
+                self.wait_for("Runs are paused: delete /config/paused to go on\n", "log")
+                time.sleep(1.2)
+                self.assertEqual(self.read("out"), "")
+                (self.config / "paused").unlink()
+                self.wait_for(f"run {self.options}\n")
 
     def test_a_sync_env_it_cannot_read_is_left_to_the_run(self) -> None:
         # The run's own message says which line is wrong; the loop goes on, every 10 minutes.

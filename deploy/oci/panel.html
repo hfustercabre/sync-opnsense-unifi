@@ -12,12 +12,12 @@
 :root{
   --bg:#eef1f4; --card:#fff; --ink:#17202a; --mute:#566370; --line:#d3dae1; --edge:#8593a0; --field:#fff; --quiet:#b4c0ca;
   --act:#1d57ad; --on-act:#fff; --ok:#0f7053; --ok-bg:#e0f2eb; --warn:#8f4e00; --warn-bg:#fbeed9; --bad:#ac231b; --bad-bg:#fbe6e4;
-  --chg:#1d57ad; --chg-bg:#e2ebf8; --mono:ui-monospace,"SF Mono",Menlo,Consolas,monospace;
+  --chg:#1d57ad; --mono:ui-monospace,"SF Mono",Menlo,Consolas,monospace;
 }
 @media (prefers-color-scheme:dark){:root{
   --bg:#11161b; --card:#1a2128; --ink:#e7ecf1; --mute:#9aa8b5; --line:#303b46; --edge:#6c7a87; --field:#131920; --quiet:#43505c;
   --act:#86b4ff; --on-act:#0c1a30; --ok:#63cfa8; --ok-bg:#16332a; --warn:#f2b862; --warn-bg:#38290f; --bad:#ff958b; --bad-bg:#3d1c1a;
-  --chg:#86b4ff; --chg-bg:#1b2c47;
+  --chg:#86b4ff;
 }}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
@@ -42,7 +42,7 @@ p{margin:0}
 .btn:disabled,.btn.main:disabled{background:none;border-color:var(--line);color:var(--mute);cursor:default;font-weight:400}
 .btns{display:flex;gap:8px;flex-wrap:wrap}
 .tag{font-size:13px;font-weight:600;padding:2px 8px;border-radius:4px;white-space:nowrap}
-.tag.ok{background:var(--ok-bg)} .tag.warn{background:var(--warn-bg)} .tag.bad{background:var(--bad-bg)} .tag.chg{background:var(--chg-bg)}
+.tag.ok{background:var(--ok-bg)} .tag.warn{background:var(--warn-bg)} .tag.bad{background:var(--bad-bg)}
 .tag.off{color:var(--mute);border:1px solid var(--line);padding:1px 7px}
 .changes{margin:0;padding:0;list-style:none}
 .changes li{padding:9px 0;border-top:1px solid var(--line);display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 14px;overflow-wrap:anywhere}
@@ -92,7 +92,7 @@ details>.in{padding:0 20px 18px}
 .groups button[aria-current]{background:var(--bg);font-weight:650}
 .set{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,280px);gap:4px 24px;padding:13px 0;border-top:1px solid var(--line);align-items:center}
 .set:first-of-type{border-top:0}
-.set label,.set .lab{font-weight:550}
+.set label{font-weight:550}
 .help{display:block;font-size:13.5px;color:var(--mute);font-weight:400}
 .set code{display:block;font:12px/1.5 var(--mono);color:var(--mute)}
 input[type=text],input[type=password],input[type=number],textarea,.set select,.f select{width:100%;background:var(--field);border:1px solid var(--edge);border-radius:5px;padding:7px 9px;min-height:40px}
@@ -104,7 +104,7 @@ input:disabled,select:disabled,textarea:disabled{opacity:.6}
 .why{color:var(--bad);font-size:14px;margin-top:5px;overflow-wrap:anywhere}
 .save{position:sticky;bottom:0;background:var(--card);border-top:1px solid var(--line);padding:12px 20px;border-radius:0 0 8px 8px}
 .save>div{display:flex;flex-wrap:wrap;gap:10px;justify-content:space-between;align-items:center}
-.save .out{max-height:40vh;overflow:auto;margin-bottom:10px;display:block}
+.save .out{max-height:40vh;overflow:auto;margin-bottom:10px}
 /* password and setup */
 .gate{max-width:420px;margin:36px auto} .gate h1{font-size:26px}
 .f{margin-top:16px} .f label{font-weight:550;display:block} .f input,.f select,.f .sec{margin-top:6px;min-height:44px}
@@ -145,11 +145,11 @@ const $=id=>document.getElementById(id), frame=$("frame");
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const n1=(n,w)=>`${n} ${w}${n===1?"":"s"}`;
 const JOBS={vlans:["Networks","OPNsense VLANs to UniFi"],names:["Names","Device names"],aliases:["Aliases","UniFi tags to OPNsense"],
- joins:["New devices","A message for each one"],wifi:["Wi-Fi","Expected networks"]};
+ joins:["New devices","A message about new ones"],wifi:["Wi-Fi","Expected networks"]};
 const KIND={quiet:"ok",changed:"chg",waiting:"warn",failed:"bad"};
 
 // ---- what the page knows
-let st=null, hist=null, histRev=-1, skew=0, lost=false;      // the server's state and history
+let st=null, hist=[], histRev="", skew=0, lost=false;      // the server's state and history
 let tab="over", filter="all", job="", hit=0, said="";
 let sets=null, group=0, edits={}, checked=null;              // Advanced
 let step=0, ended="", V={}, open={}, mode="key", dry=null, pick=null;   // setup: V holds what is typed until it is sent
@@ -165,8 +165,9 @@ async function api(what,body){
 
 async function load(){
  st=await api("state");lost=false;
- if(st.screen!=="panel"){hist=sets=null;histRev=-1}
- else{skew=st.now-Date.now()/1000;if(st.rev!==histRev){hist=(await api("history",{})).entries;histRev=st.rev}}}
+ if(st.screen!=="panel"){hist=[];sets=null;histRev="";tab="over"}
+ else{skew=st.now-Date.now()/1000;const rev=`${st.rev} ${st.last?.t}`;      // the count starts again with the panel
+  if(rev!==histRev){hist=(await api("history",{})).entries;histRev=rev}}}
 
 // One thing asked for by a click: its button says so, an error shows at its field.
 async function act(name,run){
@@ -191,9 +192,9 @@ const id=k=>"f-"+k.replace(/\W/g,"_");
 const mark=k=>err.error&&err.field===k?`aria-invalid="true" aria-describedby="${id(k)}-e"`:"";
 const rest=()=>`<div id="rest"></div>`;       // for an error without a field on the screen: draw fills it
 const field=(k,label,help,o={})=>`<div class="f"><label for="${id(k)}">${label}${help?`<span class="help">${help}</span>`:""}</label><input id="${id(k)}" type="${o.pw?"password":"text"}" class="${o.cls||""}" data-v="${k}" value="${esc(V[k])}" placeholder="${o.ph||""}" autocomplete="${o.auto||"off"}" autocapitalize="off" spellcheck="false" ${mark(k)}>${why(k)}</div>`;
-const more=(rows,n=12,extra=0)=>`<ul class="changes">${rows.slice(0,n).join("")}</ul>${rows.length>n?`<details class="plain" id="d-more"><summary>${rows.length-n+extra} more</summary><ul class="changes">${rows.slice(n).join("")}${extra?`<li class="mute">and ${extra} more</li>`:""}</ul></details>`:""}`;
+const more=(rows,n,extra,id)=>`<ul class="changes">${rows.slice(0,n).join("")}</ul>${rows.length>n?`<details class="plain" id="${id}"><summary>${rows.length-n+extra} more</summary><ul class="changes">${rows.slice(n).join("")}${extra?`<li class="mute">and ${extra} more</li>`:""}</ul></details>`:""}`;
 const change=c=>`<li><span>${esc(c.text)}</span><span class="mute">${c.left?"Not made":(JOBS[c.job]||[c.job])[0]}</span>${(c.lines||[]).length?`<small>${c.lines.map(esc).join("<br>")}</small>`:""}</li>`;
-const changes=r=>more((r.changes||[]).map(change),12,r.more||0);
+const changes=(r,id="d-more")=>more((r.changes||[]).map(change),12,r.more||0,id);
 const reason=r=>`${r.why?`<p>${esc(r.why)}</p>`:""}${(r.fails||[]).length?`<ul class="changes">${r.fails.map(x=>`<li>${esc(x)}</li>`).join("")}</ul>`:""}`;
 const count=r=>(r.changes||[]).length+(r.more||0);
 const head=(right="")=>`<div class="top"><span class="name">unifi-opnsense-sync<small>${esc(st?.version)}</small></span>${right}</div>`;
@@ -211,36 +212,38 @@ function bar(){
   return `<button class="ev num ${KIND[e.kind]}" style="left:${x(t)}%" data-ev="${e.t}" aria-label="${esc(when(t))}: ${headOf(e)}" title="${esc(when(t))}: ${headOf(e)}">${show?`<span>${clock(t)}</span>`:""}<i></i></button>`}).join("")}</div>
  <div class="ends"><span>${esc(when(from))}</span><span>Now</span></div></section>`}
 function over(){
- const r=st.last, k=r?.kind, off=!!busy||!!st.running||!!st.problem, wait=k==="waiting"&&!r.applied;
- const title=st.problem?["bad","No runs"]:st.running?["","Running\u2026"]:!r?["","No run yet"]:k==="failed"?["bad",r.limit?"The last run stopped at a limit":"The last run failed"]:k==="waiting"?["warn",headOf(r)]:["ok","Everything is in sync"];
- const last=(hist||[]).find(e=>e.kind==="changed");
- const next=st.paused?"Paused. No runs until you resume.":st.next<now()+5?"The next one starts now.":`Next at ${when(st.next)}.`;
- const sub=st.problem?esc(st.problem):[r?`Last run ${when(r.t)}, ${took(r.took)}.`:"",next,last&&k!=="failed"?`Last change ${when(last.to||last.t)}.`:""].filter(Boolean).join(" ");
- const main=wait?button("Make these changes","apply",{main:1,off}):r?.limit?button("Allow this once","force",{main:1,off}):button("Run now","run",{main:1,off});
- const rows=(hist||[]).filter(e=>e.kind==="changed").flatMap(e=>(e.changes||[]).filter(c=>!c.left).map(c=>[c,e])).slice(0,4);
+ const r=st.last, k=r?.kind, off=!!st.running||!!st.problem, wait=k==="waiting"&&!r.applied;
+ const undone=(r?.changes||[]).filter(c=>c.left).length, wrote=e=>e.kind==="changed"||e.made;
+ const title=st.problem?["bad",Object.keys(st.jobs).length?"No runs":"config.toml can't be read"]:st.running?["","Running\u2026"]:!r?["","No run yet"]:k==="failed"?["bad",r.limit?"The last run stopped at a limit":"The last run failed"]:k==="waiting"?["warn",headOf(r)]:undone?["warn",`${n1(undone,"change")} not made`]:["ok","Everything is in sync"];
+ const last=hist.find(wrote);
+ const next=st.paused?"Paused: no runs on their own until you resume.":st.running?"":st.next<now()+5?"The next one starts now.":`Next at ${when(st.next)}.`;
+ const sub=st.problem?esc(st.problem):[r?`Last run ${when(r.t)}, ${took(r.took)}.`:"",next,last&&k!=="failed"?`Last change ${when(last.t)}.`:""].filter(Boolean).join(" ");
+ const main=wait?button("Make these changes","apply",{main:1,off}):r?.limit?button(st.apply?"Allow this once":"Make these changes anyway","force",{main:1,off}):button("Run now","run",{main:1,off});
+ const rows=hist.filter(wrote).flatMap(e=>(e.changes||[]).filter(c=>!c.left).map(c=>[c,e])).slice(0,4);
  return `<div class="state"><div role="status"><h1 class="${title[0]}">${title[1]}</h1><p>${sub}</p>${st.apply||st.problem?"":`<p class="mute">Changes are off: each run only shows what it would change. <button class="link" data-group="0">Turn them on</button></p>`}</div>
  <div class="btns">${main}${wait||r?.limit?button("Run now","run",{off}):""}${st.apply||r?.limit?button("Dry run","dry",{off}):""}${button(st.paused?"Resume":"Pause","pause")}</div></div>
  ${rest()}${k==="failed"&&!st.running?`<div class="card pad gap">${reason(r)}${r.limit?`<div style="margin-top:8px">${changes(r)}</div>`:""}</div>`:""}
  ${bar()}
  <section class="card pad gap"><h2>Latest changes</h2>${rows.length?`<ul class="changes">${rows.map(([c,e])=>`<li><span>${esc(c.text)}</span><span class="mute num">${esc(when(e.t))}</span></li>`).join("")}</ul>`:`<p class="mute">None yet.</p>`}<button class="link" data-tab="runs">All runs</button></section>
  <section class="card">${Object.keys(JOBS).map(j=>jobRow(j,r)).join("")}</section>
- ${r?.notes?.length?`<details class="card" style="margin-top:14px" id="d-notes"><summary>Left out (${r.notes.length})</summary><div class="in"><ul class="changes">${r.notes.map(x=>`<li class="mute">${esc(x)}</li>`).join("")}</ul></div></details>`:""}`}
+ ${r?.notes?.length?`<details class="card" style="margin-top:14px" id="d-notes"><summary>Notes (${r.notes.length})</summary><div class="in"><ul class="changes">${r.notes.map(x=>`<li class="mute">${esc(x)}</li>`).join("")}</ul></div></details>`:""}`}
 function jobRow(j,r){
  const its=(r?.changes||[]).filter(c=>c.job===j&&(!r.applied||c.left));
  const unknown=!r||!r.planned||(r.not_done||[]).includes(j)||!r.jobs.includes(j);
- const [cls,tag,what]=!st.jobs[j]?["off","Off","Switched off in Advanced"]:unknown?[r?.kind==="failed"?"bad":"off","Not checked",""]:
+ const said=j==="wifi"?(r?.notes||[]).filter(x=>x.startsWith("Wi-Fi '")):[];      // it only tells
+ const [cls,tag,what]=!(j in st.jobs)?["off","Not checked",""]:!st.jobs[j]?["off","Off","Switched off in Advanced"]:unknown?[r?.kind==="failed"?"bad":"off","Not checked",""]:
   its.length?["warn",`${its.length} waiting`,its.slice(0,5).map(c=>`<div>${esc(c.text)}</div>`).join("")+(its.length>5?`<div class="mute">and ${its.length-5} more</div>`:"")]:
-  ["ok","In sync",""];
- return `<div class="job"><div><b>${JOBS[j][0]}</b><div class="mute small">${JOBS[j][1]}</div></div><div class="what ${its.length?"":"mute"}">${what}</div><span class="tag ${cls}">${tag}</span></div>`}
+  said.length?["warn",`${said.length} to check`,said.map(x=>`<div>${esc(x)}</div>`).join("")]:["ok","In sync",""];
+ return `<div class="job"><div><b>${JOBS[j][0]}</b><div class="mute small">${JOBS[j][1]}</div></div><div class="what ${its.length||said.length?"":"mute"}">${what}</div><span class="tag ${cls}">${tag}</span></div>`}
 
 // ---- Runs
 function runs(){
- const fits=e=>(filter==="all"||(filter==="bad"?e.kind==="failed":e.kind==="changed"||e.kind==="waiting"))&&(!job||(e.changes||[]).some(c=>c.job===job));
+ const fits=e=>(filter==="all"||(filter==="bad"?e.kind==="failed":e.made||e.kind==="changed"||e.kind==="waiting"))&&(!job||(e.changes||[]).some(c=>c.job===job));
  const L=hist.filter(fits);let d="";
  const rows=L.map(e=>{const end=e.to||e.t, h=day(end)!==d?`<h3>${esc(d=day(end))}</h3>`:"", span=e.n>1?`${n1(e.n,"run")}, ${esc(when(e.t))} to ${esc(date(e.t)===date(end)?clock(end):when(end))}`:"";
   if(e.kind==="quiet")return h+`<div class="ent"><span></span><span class="q">${e.n>1?`${e.n} runs in sync, ${span.replace(/^.*?, /,"")}`:`In sync at ${clock(e.t)}`}</span></div>`;
-  return h+`<div class="ent"><span class="tm num">${clock(end)}</span><article class="card ${hit===e.t?"sel":""}" id="r${e.t}"><div class="ttl"><b class="${KIND[e.kind]}">${headOf(e)}</b><span class="mute num small">${span||took(e.took)}</span></div>${reason(e)}${count(e)?changes(e).replace("d-more",`m${e.t}`):""}${e.log?`<details class="plain logbox" id="l${e.t}"><summary>Log of ${e.n>1?"the last":"this"} run</summary><pre>${esc(e.log)}</pre></details>`:""}</article></div>`});
- return `<div class="filters"><div class="seg" role="group" aria-label="Show">${[["all","All"],["chg","Changed"],["bad","Failed"]].map(([k,l])=>`<button data-filter="${k}" aria-pressed="${filter===k}">${l}</button>`).join("")}</div><select id="job" aria-label="Job"><option value="">All jobs</option>${Object.entries(JOBS).map(([k,[l]])=>`<option value="${k}" ${job===k?"selected":""}>${l}</option>`).join("")}</select></div>
+  return h+`<div class="ent"><span class="tm num">${clock(end)}</span><article class="card ${hit===e.t?"sel":""}" id="r${e.t}"><div class="ttl"><b class="${KIND[e.kind]}">${headOf(e)}</b><span class="mute num small">${span||took(e.took)}</span></div>${reason(e)}${count(e)?changes(e,`m${e.t}`):""}${e.log?`<details class="plain logbox" id="l${e.t}"><summary>Log of ${e.n>1?"the last":"this"} run</summary><pre>${esc(e.log)}</pre></details>`:""}</article></div>`});
+ return `<div class="filters"><div class="seg" role="group" aria-label="Show">${[["all","All"],["chg","Changed"],["bad","Failed"]].map(([k,l])=>`<button id="flt-${k}" data-filter="${k}" aria-pressed="${filter===k}">${l}</button>`).join("")}</div><select id="job" aria-label="Job"><option value="">All jobs</option>${Object.entries(JOBS).map(([k,[l]])=>`<option value="${k}" ${job===k?"selected":""}>${l}</option>`).join("")}</select></div>
  ${rows.length?`<div class="feed">${rows.join("")}</div>`:`<p class="card pad mute">No runs like that in the last 90 days.</p>`}`}
 
 // ---- Advanced
@@ -250,26 +253,26 @@ function control(f){
  if(f.kind==="bool")return `<input type="checkbox" ${a} ${v?"checked":""}>`;
  if(f.kind==="pick")return `<select ${a}>${f.choices.map(([k,l])=>`<option value="${k}" ${k===v?"selected":""}>${l}</option>`).join("")}</select>`;
  if(f.kind==="tls"){const file=v!=="true"&&v!=="false";
-  return `<div><select ${a}><option value="true" ${v==="true"?"selected":""}>Yes</option><option value="false" ${v==="false"?"selected":""}>No</option><option value="file" ${file?"selected":""}>Against this CA file</option></select>${file?`<input type="text" style="margin-top:6px" data-key="${esc(f.key)}" id="${id(f.key)}-file" aria-label="CA file" placeholder="/config/ca.pem" value="${esc(v)}">`:""}</div>`}
+  return `<div><select ${a}><option value="true" ${v==="true"?"selected":""}>Yes</option><option value="false" ${v==="false"?"selected":""}>No</option><option value="file" ${file?"selected":""}>Against this CA file</option></select>${file?`<input type="text" style="margin-top:6px" data-key="${esc(f.key)}" id="${id(f.key)}-file" aria-label="CA file" placeholder="/config/ca.pem" value="${esc(v)}" ${f.locked||busy?"disabled":""}>`:""}</div>`}
  if(f.kind==="secret"){
   if(open[f.key])return `<input type="password" ${a} value="${esc(edits[f.key]||"")}" autocomplete="new-password">`;
-  return `<span class="sec"><span class="mute">${edits[f.key]===""?"Will be removed":f.set?"Set, never shown":"Not set"}</span>${f.locked?"":`<span><button class="btn" id="${id(f.key)}" data-open="${esc(f.key)}">${f.set?"Replace":"Add"}</button>${f.set&&!f.key.startsWith("opnsense.")&&edits[f.key]!==""?` <button class="link" data-drop="${esc(f.key)}" aria-label="Remove ${esc(f.label)}">Remove</button>`:""}</span>`}</span>`}
+  return `<span class="sec"><span class="mute">${edits[f.key]===""?"Will be removed":f.set?"Set, never shown":"Not set"}</span>${f.locked?"":`<span><button class="btn" id="${id(f.key)}" data-open="${esc(f.key)}" ${busy?"disabled":""}>${f.set?"Replace":"Add"}</button>${f.set&&!f.key.startsWith("opnsense.")&&edits[f.key]!==""?` <button class="link" data-drop="${esc(f.key)}" ${busy?"disabled":""} aria-label="Remove ${esc(f.label)}">Remove</button>`:""}</span>`}</span>`}
  if(f.kind==="lines"||f.kind==="map")return `<textarea rows="3" ${a} spellcheck="false">${esc(v)}</textarea>`;
  return `<input type="${f.kind==="number"&&f.key!=="run.minutes"?"number":"text"}" ${f.kind==="number"?'inputmode="decimal"':""} ${a} value="${esc(v)}" autocomplete="off" spellcheck="false">`}
-const setting=f=>`<div class="set"><label for="${id(f.key)}">${esc(f.label)}${f.help?`<span class="help">${esc(f.help)}</span>`:""}${f.locked?`<span class="help">Set on the container (${esc(f.locked)}): change it there.</span>`:""}<code>${esc(f.key.replace(/^\./,"").replace("run.apply","SYNC_ARGS").replace("run.minutes","SYNC_INTERVAL"))}</code></label><div>${control(f)}${why(f.key)}</div></div>`;
+const setting=f=>`<div class="set"><label for="${id(f.key)}">${esc(f.label)}${f.help?`<span class="help">${esc(f.help)}</span>`:""}${f.locked?`<span class="help">${esc(f.locked)}</span>`:""}<code>${esc(f.key.replace(/^\./,"").replace("run.apply","SYNC_ARGS").replace("run.minutes","SYNC_INTERVAL"))}</code></label><div>${control(f)}${why(f.key)}</div></div>`;
 function saveBar(){
  const dirty=Object.keys(edits).length;
  if(checked){const bad=checked.kind==="failed", n=count(checked);
-  return `<div class="save"><div class="out" role="status">${bad?`<b class="bad">With these settings the next run would fail</b>${reason(checked)}`:n?`<b>${st.apply||edits["run.apply"]?`The next run would make ${n1(n,"change")}`:`${n1(n,"change")} would be waiting`}</b>${changes(checked)}`:`<b class="ok">These settings work. Nothing would change.</b>`}</div><div><span></span><span class="btns">${button("Discard","discard")}${button(bad?"Save anyway":"Save","save",{main:1,wait:"Saving\u2026"})}</span></div></div>`}
+  return `<div class="save"><div class="out" role="status">${bad?`<b class="bad">With these settings the next run would fail</b>${reason(checked)}${checked.limit?changes(checked):""}`:n?`<b>${edits["run.apply"]??st.apply?`The next run would make ${n1(n,"change")}`:`${n1(n,"change")} would be waiting`}</b>${changes(checked)}`:`<b class="ok">Nothing would change with these settings.</b>`}${checked.notes.length?`<details class="plain" id="d-check"><summary>Notes (${checked.notes.length})</summary><ul class="changes">${checked.notes.map(x=>`<li class="mute">${esc(x)}</li>`).join("")}</ul></details>`:""}</div>${err.error&&!err.field?`<p class="why" role="alert">${esc(err.error)}</p>`:""}<div><span></span><span class="btns">${button("Discard","discard")}${button(bad?"Save anyway":"Save","save",{main:1,wait:"Saving\u2026"})}</span></div></div>`}
  return `<div class="save">${err.error&&!err.field?`<p class="why" role="alert">${esc(err.error)}</p>`:""}<div><span class="mute" role="status">${busy==="check"?"Trying them without changing anything\u2026":said||(dirty?`${n1(dirty,"setting")} not saved yet.`:"No unsaved changes.")}</span><span class="btns">${button("Discard","discard",{off:!dirty})}${button("Check changes","check",{main:1,off:!dirty,wait:"Checking\u2026"})}</span></div></div>`}
 function adv(){
  if(!sets)return rest()+(err.error?"":`<p class="mute">Loading…</p>`);
- return `<div class="advgrid"><nav class="card groups" aria-label="Groups">${sets.map((g,i)=>`<button data-group="${i}" ${i===group?'aria-current="true"':""}>${esc(g.name)}${g.fields.some(f=>f.key in edits)?` <span class="chg" aria-label="changed">\u2022</span>`:""}</button>`).join("")}</nav>
- <section class="card"><div class="pad"><h2>${esc(sets[group].name)}</h2>${sets[group].fields.map(setting).join("")}</div>${saveBar()}</section></div>`}
+ return `<div class="advgrid"><nav class="card groups" aria-label="Groups">${sets.map((g,i)=>`<button id="g-${i}" data-group="${i}" ${i===group?'aria-current="true"':""}>${esc(g.name)}${g.fields.some(f=>f.key in edits)?` <span class="chg" aria-label="changed">\u2022</span>`:""}</button>`).join("")}</nav>
+ <section class="card"><div class="pad"><h2>${esc(sets[group].name)}</h2>${sets[group].fields.map(setting).join("")}${sets[group].fields.some(f=>f.kind==="secret")?HTTP():""}</div>${saveBar()}</section></div>`}
 async function getSettings(){sets=(await api("settings",{})).groups}
 function edit(key,v){
  const f=sets.flatMap(g=>g.fields).find(x=>x.key===key);
- if(f.kind!=="secret"&&v===f.value)delete edits[key];else edits[key]=v;
+ if(f.kind==="secret"?!v.trim()&&open[key]:v===f.value)delete edits[key];else edits[key]=v;
  checked=null;said="";err={}}
 
 // ---- the password
@@ -277,7 +280,7 @@ const HTTP=()=>location.protocol==="http:"?`<p class="note">This page isn't encr
 function door(){
  if(st.screen==="signin"&&gate!=="forgot")return `<form class="card pad gate" data-form="signin"><h1>Sign in</h1>${field("password","Password","",{pw:1,auto:"current-password"})}${rest()}${HTTP()}<div class="foot"><button type="button" class="link" data-do="forgot">Forgot it</button>${button("Sign in","signin",{main:1})}</div></form>`;
  const forgot=st.screen==="signin";
- return `<form class="card pad gate" data-form="password"><h1>${forgot?"Choose a new password":st.new?"Set up the sync":"Choose the panel's password"}</h1><p>${forgot?"A new code is in the container's log.":st.new?"First, a password for this panel. Then the addresses and keys.":"Your settings and keys stay as they are."}</p>
+ return `<form class="card pad gate" data-form="password"><h1>${forgot?"Choose a new password":st.new?"Set up the sync":"Choose the panel's password"}</h1><p>${forgot?"The code is in the container's log.":st.new?"First, a password for this panel. Then the addresses and keys.":"Your settings and keys stay as they are."}</p>
  ${field("code","Code from the container's log","",{cls:"code",ph:"XXXX-XXXX",auto:"one-time-code"})}
  <p class="small mute" style="margin-top:6px">It's valid for 30 minutes. <button type="button" class="link" data-do="code">Print a new one</button>${said?` <span role="status">${said}</span>`:""}</p>
  ${field("password","Password","At least 12 characters.",{pw:1,auto:"new-password"})}${field("again","Password again","",{pw:1,auto:"new-password"})}${rest()}${HTTP()}
@@ -289,40 +292,40 @@ const host=u=>u.replace(/^https?:\/\//i,"");
 const result=rows=>`<ul class="res">${rows.map(([k,v,s])=>`<li><span>${k}</span><span>${v}${s?`<small>${s}</small>`:""}</span></li>`).join("")}</ul>`;
 const cert=(c,who)=>c===""?["Certificate",`<span class="ok">Valid</span>`,"Checked at every run."]:c==="no https"?["Certificate","None",`The address is http: what is sent to ${who} isn't encrypted.`]:["Certificate","Not checked",`It isn't valid (${esc(c)}), so the sync can't tell if another device answers in ${who}'s place.`];
 const foot=(main,name,o={})=>`<div class="foot">${o.back===false?"<span></span>":`<button type="button" class="btn" data-do="back" ${busy?"disabled":""}>Back</button>`}<span class="btns">${o.x||""}${button(main,name,{main:1,wait:o.wait||"Trying\u2026",off:o.off})}</span></div>`;
-const chk=(k,b,s,on,extra="")=>`<label class="chk"><input type="checkbox" data-pick="${esc(k)}" ${on?"checked":""} ${extra}><span><b>${b}</b>${s?`<small>${s}</small>`:""}</span></label>`;
+const chk=(k,b,s,on,extra="")=>`<label class="chk"><input type="checkbox" id="${id(k)}" data-pick="${esc(k)}" ${on?"checked":""} ${extra}><span><b>${b}</b>${s?`<small>${s}</small>`:""}</span></label>`;
 const done=()=>st.setup;
 const secretField=(k,label,help,set)=>set&&!open[k]?`<div class="f"><label>${label}</label><div class="sec"><span class="mute">Set, not shown again</span><button type="button" class="btn" data-open="${k}">Change</button></div></div>`:field(k,label,help,{pw:1});
 const PAGES=[null,
  ()=>{const o=done().opnsense;
   if(o&&!open.opn)return `<h1>Connect OPNsense</h1>${result([["Address",esc(host(o.url))],cert(o.certificate,"OPNsense"),["Key",`<span class="ok">Accepted</span>`,"Not shown again."]])}${foot("Continue","next",{back:false,x:button("Change","redo-opn")})}`;
-  return `<h1>Connect OPNsense</h1><p class="mute">The key comes from System &gt; Access &gt; Users, in the user's API keys.</p>${field("opnsense.url","Address","",{ph:"https://192.168.1.1"})}${field("opnsense.key","API key","",{pw:1})}${field("opnsense.secret","API secret","",{pw:1})}${rest()}${HTTP()}${foot("Connect","try-opn",{back:false})}`},
+  return `<h1>Connect OPNsense</h1><p class="mute">The key comes from System &gt; Access &gt; Users, in the user's API keys.</p>${field("opnsense.url","Address","",{ph:"https://192.168.1.1"})}${field("opnsense.key","API key","",{pw:1})}${field("opnsense.secret","API secret","",{pw:1})}${rest()}${HTTP()}${foot("Connect","try-opn",{back:!!o})}`},
  ()=>{const u=done().unifi;
   if(u&&!open.unifi)return `<h1>Connect UniFi</h1>${result([["Address",esc(host(u.url))],cert(u.certificate,"UniFi"),[u.key&&u.admin?"Key and admin":u.key?"Key":"Admin",`<span class="ok">Accepted</span>`,"Not shown again."],...(u.sites.length>1?[]:[["Site",esc(u.sites[0][1])]])])}${u.sites.length>1?`<div class="f"><label for="site">Site</label><select id="site">${u.sites.map(([r,n])=>`<option value="${esc(r)}" ${r===u.site?"selected":""}>${esc(n)}</option>`).join("")}</select></div>`:""}${rest()}${foot("Continue","next",{x:button("Change","redo-unifi")})}`;
   const both=mode==="both", admin=both||mode==="admin";
-  return `<h1>Connect UniFi</h1><p class="mute">${both?"The API key stays. This local-only admin, without two-step login, is just for device names.":admin?"Use a local-only admin without two-step login.":"The key comes from UniFi Network &gt; Integrations &gt; Create API Key."}</p>${both?"":field("unifi.url","Address","UniFi OS Server uses port 11443.",{ph:"https://192.168.1.20:11443"})}
+  return `<h1>Connect UniFi</h1><p class="mute">${both?"The API key stays. This local-only admin, without two-step login, does what the key can't.":admin?"Use a local-only admin without two-step login.":"The key comes from UniFi Network &gt; Integrations &gt; Create API Key."}</p>${both?"":field("unifi.url","Address","UniFi OS Server uses port 11443.",{ph:"https://192.168.1.20:11443"})}
   ${admin?field("unifi.username","Username","")+field("unifi.password","Password","",{pw:1}):field("unifi.api_key","API key","",{pw:1})}
   ${both?"":`<button type="button" class="link" data-do="mode" style="margin-top:8px">${admin?"Use an API key instead":"No API key? Use a local admin"}</button>`}${rest()}${HTTP()}${foot("Connect","try-unifi")}`},
  ()=>{const cards=done().opnsense.cards, p=pick;
   return `<h1>What to sync</h1><p class="mute" style="margin-bottom:8px">You can change this later in Advanced.</p>
   ${chk("vlans","Networks","OPNsense's VLANs become networks in UniFi, with the same names.",p.vlans)}
-  ${p.vlans?`<div class="sub"><p class="lab" id="cards" style="margin-top:4px;font-weight:550">Which OPNsense cards carry them?</p>${cards.length?cards.map(c=>chk("card:"+c.id,esc(c.text||c.id),c.vlans.length?esc(c.vlans.join(", ")):"",p.parents.includes(c.id),mark("parents"))).join(""):`<input type="text" data-v="cards" aria-labelledby="cards" placeholder="igb1" value="${esc(V.cards)}" ${mark("parents")}>`}${why("parents")}</div>`:""}
+  ${p.vlans?`<div class="sub"><p id="cards" style="margin-top:4px;font-weight:550">Which OPNsense cards carry them?</p>${cards.length?cards.map(c=>chk("card:"+c.id,esc(c.text||c.id),c.vlans.length?esc(c.vlans.join(", ")):"",p.parents.includes(c.id),mark("parents"))).join(""):`<input type="text" data-v="cards" aria-labelledby="cards" placeholder="igb1" value="${esc(V.cards)}" ${mark("parents")}>`}${why("parents")}</div>`:""}
   ${chk("names","Names","Devices in OPNsense's Hosts get the same name in UniFi.",p.names)}
   ${chk("aliases","Aliases","OPNsense aliases made from #tags in UniFi's device notes.",p.aliases)}
   ${(p.names||p.aliases)&&!done().unifi.reads_names?ADMIN("Names and Aliases also need"):rest()}${foot("Continue","jobs",{off:(p.names||p.aliases)&&!done().unifi.reads_names})}`},
  ()=>{const a=done().alerts||{};
   return `<h1>Alerts</h1><p class="mute">All optional. Leave a field empty to go without.</p>
   ${secretField("alerts.ntfy_url","ntfy address","A message when a run fails. Like https://ntfy.sh/your-topic.",a.ntfy)}
-  ${secretField("alerts.ntfy_token","ntfy token","Only for a protected topic.",a.token)}
+  ${secretField("alerts.ntfy_token","ntfy token",open["alerts.ntfy_url"]&&a.token?"A new address needs it again.":"Only for a protected topic.",a.token)}
   <div style="margin-top:6px">${chk("joins","Also tell me about new devices","Needs the ntfy address. The message has the device's name, MAC and IP address, network and maker.",pick.joins,done().unifi.reads_names?"":"disabled")}</div>${done().unifi.reads_names?"":ADMIN("New devices also need")}
-  ${secretField("alerts.healthchecks_url","healthchecks.io ping address","Warns you when the runs stop.",a.hc)}${rest()}${foot("Continue","alerts")}`},
+  ${secretField("alerts.healthchecks_url","healthchecks.io ping address","Warns you when the runs stop.",a.hc)}${rest()}${HTTP()}${foot("Continue","alerts")}`},
  ()=>{
   if(!dry)return `<h1>Dry run</h1><p class="mute" role="status">${busy?"Looking at what the first run would change. This can take a minute\u2026":"It shows what the first run would change, without changing anything."}</p>${rest()}${busy?"":foot("Try it","dry")}`;
   const n=count(dry);
   if(dry.kind==="failed"&&!dry.limit)return `<h1 class="bad">The dry run failed</h1><p class="mute">Nothing has been changed or saved.</p><div style="margin-top:12px">${reason(dry)}</div>${rest()}${foot("Try again","dry")}`;
   return `<h1>${n?`The first run would make ${n1(n,"change")}`:"Everything already matches"}</h1><p class="mute">Nothing has been changed yet.</p>${n?`<div class="card" style="padding:4px 16px;margin-top:14px">${changes(dry)}</div>`:""}
   ${dry.limit?`<p class="note">${esc(dry.why)} If the list looks right, allow it for this run only.</p>`:""}
-  ${dry.notes.length?`<details class="plain" id="d-dry"><summary>Left out (${dry.notes.length})</summary><ul class="changes">${dry.notes.map(x=>`<li class="mute">${esc(x)}</li>`).join("")}</ul></details>`:""}
-  <p style="margin-top:14px">${dry.limit?`After that, runs start every ${n1(st.minutes||10,"minute")} and keep to the limit.`:`With changes on, this runs now and then every ${n1(st.minutes||10,"minute")}. With changes off, each run only shows what it would do.`}</p>
+  ${dry.notes.length?`<details class="plain" id="d-dry"><summary>Notes (${dry.notes.length})</summary><ul class="changes">${dry.notes.map(x=>`<li class="mute">${esc(x)}</li>`).join("")}</ul></details>`:""}
+  <p style="margin-top:14px">${!st.minutes?"SYNC_INTERVAL must be a number of seconds over 0: no runs until it is.":dry.limit?`After that, runs start every ${n1(+st.minutes.toFixed(1),"minute")} and keep to the limit.`:`With changes on, this runs now and then every ${n1(+st.minutes.toFixed(1),"minute")}. With changes off, each run only shows what it would do.`}</p>
   ${rest()}${foot(dry.limit?"Allow once and turn on":"Turn on changes","finish",{x:button("Keep changes off","finish-off"),wait:"Saving\u2026"})}`}];
 const ADMIN=what=>`<div class="note bad">This UniFi key can't read device names. ${what} a local admin.<br><button type="button" class="link" data-do="add-admin">Add a local admin</button></div>`;
 function answer(i){const s=done();
@@ -343,24 +346,24 @@ const DO={
  code:()=>act("code",async()=>{await api("code",{});said="Done, look at the log."}),
  forgot:()=>act("forgot",async()=>{gate="forgot";V={};await api("code",{})}),
  signinpage(){gate="";err={};V={};draw()},
- signin:()=>act("signin",async()=>{await api("signin",{password:V.password||""});V={};await load();if(st.screen==="setup")begin()}),
+ signin:()=>act("signin",async()=>{await api("signin",{password:V.password||""});V={};await load()}),
  password:()=>act("password",async()=>{
   if((V.password||"")!==(V.again||""))throw{error:"The two passwords differ.",field:"again"};
-  await api("password",{code:V.code||"",password:V.password||""});V={};gate="";await load();if(st.screen==="setup")begin()}),
- signout:()=>act("signout",async()=>{await api("signout",{});edits={};checked=null;sets=null;await load()}),
+  await api("password",{code:V.code||"",password:V.password||""});V={};gate="";await load()}),
+ signout:()=>act("signout",async()=>{await api("signout",{});edits={};open={};checked=null;await load()}),
  ...Object.fromEntries(["run","dry","apply","force"].map(w=>[w,()=>act(w,async()=>{await api("run",{what:w});await load()})])),
  pause:()=>act("pause",async()=>{await api("pause",{on:!st.paused});await load()}),
  discard(){edits={};open={};checked=null;err={};said="";draw()},
  check:()=>act("check",async()=>{checked=await api("check",{values:edits})}),
- save:()=>act("save",async()=>{await api("save",{values:edits});edits={};open={};checked=null;await getSettings();await load();said="Saved. The next run goes by it."}),
+ save:()=>act("save",async()=>{await api("save",{values:edits});edits={};open={};checked=null;await getSettings();await load();said="Saved. The next run uses it."}),
  // the setup
- back(){step--;err={};dry=null;draw()},
- next:()=>act("next",async()=>{const s=$("site");
-  if(step===2&&s&&s.value!==done().unifi.site){await api("setup/site",{site:s.value});await load();choose()}step++}),
+ back(){if(step===1||(step===2&&open.unifi&&done().unifi))open.opn=open.unifi=false;else step--;err={};dry=null;draw()},
+ next(){const site=$("site")?.value;                 // read before act() draws the page anew
+  return act("next",async()=>{if(step===2&&site&&site!==done().unifi.site){await api("setup/site",{site});await load();choose()}step++})},
  mode(){mode=mode==="key"?"admin":"key";err={};draw()},
  "redo-opn"(){open.opn=true;V["opnsense.url"]=done().opnsense.url;draw()},
  "redo-unifi"(){open.unifi=true;mode="key";V["unifi.url"]=done().unifi.url;draw()},
- "add-admin"(){step=2;open.unifi=true;mode=done().unifi.key?"both":"admin";err={};draw()},
+ "add-admin"(){step=2;open.unifi=true;mode="both";err={};draw()},
  "try-opn":()=>act("try-opn",async()=>{await api("setup/opnsense",send("opnsense.url","opnsense.key","opnsense.secret"));V["opnsense.key"]=V["opnsense.secret"]="";open.opn=false;await load();choose()}),
  "try-unifi":()=>act("try-unifi",async()=>{const url=V["unifi.url"]||"",user=V["unifi.username"]||"",password=V["unifi.password"]||"";
   await api("setup/unifi",mode==="key"?{url,key:V["unifi.api_key"]||""}:mode==="both"?{keep:true,user,password}:{url,user,password});
@@ -369,19 +372,20 @@ const DO={
   await api("setup/jobs",{vlans:pick.vlans,names:pick.names,aliases:pick.aliases,parents});await load();step=4}),
  alerts:()=>act("alerts",async()=>{const body={joins:pick.joins},a=done().alerts||{};
   for(const [n,k,set] of [["ntfy","alerts.ntfy_url",a.ntfy],["token","alerts.ntfy_token",a.token],["hc","alerts.healthchecks_url",a.hc]])if(!set||open[k])body[n]=V[k]||"";
-  await api("setup/alerts",body);for(const k in V)if(k.startsWith("alerts."))V[k]="";open={};await load();dry=null;step=5;busy="";setTimeout(DO["dry-first"])}),
+  await api("setup/alerts",body);for(const k in V)if(k.startsWith("alerts."))V[k]="";open={};await load();dry=null;step=5;setTimeout(DO["dry-first"])}),
  "dry-first":()=>act("dry",async()=>{dry=null;dry=await api("setup/dry",{})}),
  finish:()=>finish(true),"finish-off":()=>finish(false),
- overview:()=>act("overview",async()=>{ended="";tab="over";await load()}),
+ overview:()=>act("overview",async()=>{await load();ended=""}),
 };
-const finish=apply=>act(apply?"finish":"finish-off",async()=>{await api("setup/finish",{apply,force:apply&&dry.limit});ended=apply?"on":"off";V={};dry=null;step=0});
-const end=()=>`<section class="card pad gate"><h1 class="${ended==="on"?"ok":""}">${ended==="on"?"Setup done, first run started":"Setup done, changes are off"}</h1><p>${ended==="on"?"Overview shows its changes when it finishes.":"Overview shows what each run would change. Turn changes on in Advanced when you're ready."}</p><div class="foot"><span></span>${button("Open Overview","overview",{main:1})}</div></section>`;
+const finish=apply=>act(apply?"finish":"finish-off",async()=>{await api("setup/finish",{apply,force:apply&&dry.limit});ended=apply?"on":"off";V={};dry=null;step=0;await load()});
+const end=()=>`<section class="card pad gate"><h1 class="${ended==="on"?"ok":""}">${ended==="on"?st.problem?"Setup done, no runs yet":"Setup done, first run started":"Setup done, changes are off"}</h1><p>${st.problem?esc(st.problem):ended==="on"?"Overview shows its changes when it finishes.":"Overview shows what each run would change. Turn changes on in Advanced when you're ready."}</p><div class="foot"><span></span>${button("Open Overview","overview",{main:1})}</div></section>`;
 
 // ---- drawing: all of it each time, with the focus and the opened parts kept
 function draw(){
  const a=document.activeElement, keep=a&&a.id, sel=keep&&"selectionStart" in a?[a.selectionStart,a.selectionEnd]:null;
  const opened=[...document.querySelectorAll("details[open][id]")].map(d=>d.id);
  let h;
+ if(!ended&&st?.screen==="setup"&&(!step||(step>1&&!done().opnsense)||(step>2&&!done().unifi)))begin();     // also after a restart of the panel
  if(ended)h=head()+end();
  else if(!st)h=`<div class="card pad gate"><h1>No connection</h1><p>${esc(err.error||"")}</p></div>`;
  else if(st.screen==="setup")h=head(`<span class="mute small">No settings are saved until the last step.</span>`)+wizard();
@@ -399,10 +403,10 @@ document.addEventListener("click",e=>{
  hit=0;
  if(d.ev){hit=+d.ev;tab="runs";filter="all";job=""}
  else if(d.filter)filter=d.filter;
- else if(d.open){open[d.open]=true;draw();$(id(d.open))?.focus();return}
+ else if(d.open){open[d.open]=true;if(d.open==="alerts.ntfy_url"&&st.setup?.alerts?.token)open["alerts.ntfy_token"]=true;draw();$(id(d.open))?.focus();return}
  else if(d.drop)edit(d.drop,"");
  else{if(d.group!==undefined){group=+d.group;tab="adv"}else tab=d.tab;err={};
-  if(tab==="adv"&&!sets){draw();getSettings().catch(x=>{err=x}).then(draw);return}}
+  if(tab==="adv"&&(!sets||!Object.keys(edits).length)){draw();getSettings().catch(x=>{err=x}).then(draw);return}}
  draw();if(hit)$("r"+hit)?.scrollIntoView({block:"center"})});
 document.addEventListener("submit",e=>e.preventDefault());         // Enter clicks the form's main button
 document.addEventListener("input",e=>{const t=e.target,d=t.dataset;
@@ -415,13 +419,14 @@ document.addEventListener("change",e=>{const t=e.target,d=t.dataset;
 addEventListener("beforeunload",e=>{if(Object.keys(edits).length)e.preventDefault()});
 
 // Overview and Runs follow the runs; the other screens change only by what is done on them.
+const seen=()=>JSON.stringify([{...st,now:0},lost,Math.floor(now()/60)]);
 async function follow(){
- if(!document.hidden&&!busy&&!ended&&st?.screen==="panel"){
-  const before=JSON.stringify([st,lost,Math.floor(now()/60)]),n0=st;
-  try{await load()}catch(e){if(e.error===undefined)throw e;st=st||n0;lost=true}
-  if(!busy&&(st.screen!=="panel"||(tab!=="adv"&&JSON.stringify([st,lost,Math.floor(now()/60)])!==before)))draw()}
+ if(!document.hidden&&!busy&&!ended&&(!st||st.screen==="panel")){
+  const before=seen(), first=!st;
+  try{await load();if(first)err={}}catch(e){if(e.error===undefined)throw e;lost=true}
+  if(!busy&&st&&(st.screen!=="panel"||(tab!=="adv"&&seen()!==before)))draw()}
  setTimeout(follow,st?.running?1500:6000)}
-load().then(()=>{if(st.screen==="setup")begin()}).catch(e=>{if(e.error===undefined)throw e;err=e}).then(()=>{draw();follow()});
+load().catch(e=>{if(e.error===undefined)throw e;err=e}).then(()=>{draw();follow()});
 </script>
 </body>
 </html>

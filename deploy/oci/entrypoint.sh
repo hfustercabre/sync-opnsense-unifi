@@ -74,6 +74,8 @@ while :; do
         problem="No config.toml in /config yet. Put it there with sync.env, or run the setup in this container: /app/entrypoint.sh --setup"
     elif [ -n "$wrong" ]; then
         problem="SYNC_INTERVAL must be a number of seconds over 0: no runs until it is"
+    elif [ -e "$DIR/paused" ]; then         # by the panel, which may not run now
+        problem="Runs are paused: delete /config/paused to go on"
     else
         problem=
     fi

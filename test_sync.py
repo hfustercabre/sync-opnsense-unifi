@@ -7606,6 +7606,28 @@ class RefusedChanges(Shapes):
             self.assertEqual({c["text"].partition("'")[2].partition("'")[0] or c["job"]: c["made"] for c in report["changes"]},
                              {"Presse": False, "Lager": bool(args), "kasse": bool(args)})
 
+    def report(self, *args, rc=0, **cfg):
+        read, write = os.pipe()
+        with mock.patch.object(s.atexit, "register") as at_end:
+            self.go("--report-fd", str(write), *args, rc=rc, **cfg)
+        at_end.call_args[0][0](*at_end.call_args[0][1:])
+        with os.fdopen(read, encoding="utf-8") as f:
+            return json.load(f)
+
+    def test_the_report_names_the_jobs_not_done(self):
+        # Also those that don't fail the run: the panel would show them as in sync.
+        for given, rc, want in (({"wifi": {"enabled": True}}, 0, []), ({"joins": {"enabled": True}}, 0, []),
+                                ({"joins": {"enabled": True}, "alerts": {}}, 0, ["joins"]),
+                                ({"joins": {"enabled": True}, "alerts": {"ntfy_url": "env:NTFY_NONE"}}, 0, ["joins"])):
+            with self.subTest(given=given):
+                self.assertEqual(self.report(rc=rc, **given)["not_done"], want)
+        with mock.patch.object(s, "CLIENTS_CUT", len(FakeUniFi.state["users"])):
+            self.assertEqual(self.report(aliases={"enabled": True})["not_done"], ["aliases"])
+        FakeUniFi.state["users"] = []
+        self.assertEqual(self.report(rc=1, aliases={"enabled": True})["not_done"], ["names", "aliases"])
+        self.with_password()
+        self.assertEqual(self.report(vlans={"enabled": False}, names={"enabled": False}, wifi={"enabled": True})["not_done"], ["wifi"])
+
     def test_what_the_report_holds(self):
         def report(given):
             read, write = os.pipe()
@@ -7615,8 +7637,10 @@ class RefusedChanges(Shapes):
         self.assertEqual(report({"stop": "x"}), {"stop": "x"})          # no plan was made
         plan = s.Plan()
         plan.notes.append("Büro\x1b")
-        plan.actions += [s.Action("joins", "send", "2 devices", {"lines": ["Kiste\x1b", "Halle"]}), s.Action("names", "update", "x", {})]
+        plan.actions += [s.Action("joins", "send", "2 devices\x1b", {"lines": ["Kiste\x1b", "Halle"]}), s.Action("names", "update", "x", {})]
         got = report({"plan": plan})
+        self.assertEqual([(c["job"], c["op"], c["text"], c["made"]) for c in got["changes"]],
+                         [("joins", "send", s.printable("2 devices\x1b"), False), ("names", "update", "x", False)])
         self.assertEqual((got["notes"], [c["lines"] for c in got["changes"]]),
                          ([s.printable("Büro\x1b")], [[s.printable("Kiste\x1b"), "Halle"], []]))
 
@@ -11314,6 +11338,26 @@ class Joins(Shapes):
                 out = self.go("--apply", rc=rc)
                 self.assertEqual(f"warning: UniFi didn't change the note of {self.A}; left as is" in out, rc == 0)
                 self.assertNotIn(s.SEEN_MARK, self.note(self.B))
+
+    def test_what_counts_as_made(self):
+        def made(rc=0):
+            plans, real = [], s.apply
+
+            def noted(plan, *args, **kwargs):
+                plans.append(plan)
+                return real(plan, *args, **kwargs)
+            with mock.patch.object(s, "apply", noted):
+                self.go("--apply", rc=rc)
+            return [(a.op, a.made) for a in plans[0].actions]
+        def refused(classic, ref, fields):
+            raise s.ApiError("no such client", 400)
+        with mock.patch.object(s.UniFiClassic, "update_client", refused):
+            self.assertEqual(made(rc=1), [("send", True)])                        # the message is out, the code isn't written
+        self.go("--apply")
+        FakeOPNsense.state["hosts"].append(opn_host("a", "waage", "172.18.5.20", self.A))
+        with mock.patch.object(s.UniFiClassic, "update_client", refused):
+            self.assertEqual(made(), [("update", False)])
+        self.assertEqual(made(), [("update", True)])
 
     def test_a_copied_code_does_not_count(self):
         FakeUniFi.state["users"][1]["note"] = f"tisch unifi-seen:{s.seen_code(self.A)}"

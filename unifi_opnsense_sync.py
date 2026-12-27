@@ -3192,18 +3192,21 @@ def may_write_notes(classic: UniFiClassic, official: UniFiOfficial | None) -> bo
     return right is not False
 
 
-def drop_codes(a: Action, classic: UniFiClassic) -> None:
-    """The joins job's code off the notes of the devices that have a Hosts entry now."""
+def drop_codes(a: Action, classic: UniFiClassic) -> bool:
+    """The joins job's code off the notes of the devices that have a Hosts entry now. False: UniFi took none."""
+    taken = False
     clients = clients_by_mac(classic)
     for c in (clients[mac] for mac in a.payload["macs"] if mac in clients):
         note = c.get("note") or ""
         if SEEN_MARK_RE.search(note):
             try:
                 classic.update_client(c["_id"], {"note": without_mark(note, SEEN_MARK_RE)})
+                taken = True
             except ApiError as err:
                 if not not_taken(err):
                     raise
                 say(f"warning: UniFi didn't change the note of {norm_mac(c.get('mac'))}; left as is: {err}", file=sys.stderr)
+    return taken
 
 
 def send_join(a: Action, classic: UniFiClassic, official: UniFiOfficial | None, ntfy: tuple[str, str | None]) -> bool:
@@ -3220,6 +3223,7 @@ def send_join(a: Action, classic: UniFiClassic, official: UniFiOfficial | None, 
     if not taken:
         say("  ntfy didn't take the message: no code written, the next run tries again")
         return False
+    a.made = True                                           # also when a code isn't written
     marks = a.payload["marks"]
     failed: list[ApiError] = []
     try:
@@ -3361,7 +3365,7 @@ def apply(plan: Plan, opn: OPNsense, classic: UniFiClassic, nets_api: Any, direc
                     as_planned = False
             elif a.job == "joins":
                 if a.op != "send":
-                    drop_codes(a, classic)
+                    made = drop_codes(a, classic)
                 elif ntfy and not as_planned:        # it could tell of a network in joins.exclude_networks
                     errors.append("joins: no message, as UniFi refused a network or its name; the next run tries again")
                     say(f"warning: {errors[-1]}", file=sys.stderr)
@@ -4304,7 +4308,7 @@ def with_scheme(url: str) -> str:
 
 def alert_answer(answer: str, topic: bool = False) -> tuple[str, str | None]:
     """A typed alert address as runs will take it (https:// added when missing), and why they won't. topic: ntfy's,
-    which needs one."""
+    which needs one. The panel checks its server addresses with it too."""
     url = with_scheme(answer)
     problem = alert_url_problem(url)
     # A mistyped or other scheme ("htps://", "https//", "ftp://") would become the host.
@@ -4757,7 +4761,7 @@ def config_text(a: dict[str, Any]) -> str:
 
     login_note = "# Only needed if the API key is refused on the classic API (client names) or there is no key:"
     return "\n".join([
-        "# unifi-opnsense-sync config, written by --setup; config.example.toml explains every key.",
+        "# unifi-opnsense-sync config, written by the setup; config.example.toml explains every key.",
         '# Values written as "env:NAME" are read from environment variables: the secrets are in sync.env.',
         "",
         "max_deletes = 10          # safety brake: stop if a run would delete or empty more than this",
@@ -4846,7 +4850,7 @@ def env_text(values: dict[str, str], keep: dict[str, str] | None = None) -> str:
     keep = keep or {}
     lines = [f"SYNC_ARGS={keep.get('SYNC_ARGS', '')}",
              "# Above: empty = dry runs (the plan only); SYNC_ARGS=--apply once the plan looks right.",
-             "# Secrets for unifi-opnsense-sync, written by --setup. Keep this file private (chmod 600):",
+             "# Secrets for unifi-opnsense-sync, written by the setup. Keep this file private (chmod 600):",
              "# no quotes or backslashes, no spaces around \"=\", no spaces inside a value (but between",
              "# SYNC_ARGS options).",
              ""]
@@ -5269,8 +5273,9 @@ def run(cfg: dict, jobs: list[str], *, do_apply: bool, force: bool,
     opn, classic, official = build_clients(cfg)
     nets_api = official or classic
     total = Plan()
+    unchecked: list[str] = []                     # the jobs left out, also those that don't fail the run
     if report is not None:
-        report.update(jobs=list(jobs), plan=total, not_done=not_done, planned=False)
+        report.update(jobs=list(jobs), plan=total, not_done=unchecked, planned=False)
     ntfy = None
     if official:                                  # unifi.site may be the site's name or id; a wrong one stops here
         classic.site = official.short_name()
@@ -5315,6 +5320,7 @@ def run(cfg: dict, jobs: list[str], *, do_apply: bool, force: bool,
         """A job that can't be done: a note, and the other jobs go on. failed: once they are done, the
         run is an error, or it would say that all is well for as long as the job doesn't work."""
         total.notes.append(f"{job}: {why}")
+        unchecked.extend(job.split(" and "))
         if failed:
             not_done.append(f"{job}: {why}")
 
@@ -5387,7 +5393,9 @@ def run(cfg: dict, jobs: list[str], *, do_apply: bool, force: bool,
 
     aliases: list[dict] = []
     aliases_cfg = cfg.get("aliases", {})
-    if "aliases" in jobs and not cut_short(clients):
+    if "aliases" in jobs and cut_short(clients):
+        unchecked.append("aliases")
+    elif "aliases" in jobs:
         try:
             groups = classic.client_groups() if setting(aliases_cfg, "aliases", "groups") else []
         except ApiError as err:                     # their aliases can't be told from those nothing fills
@@ -5403,6 +5411,8 @@ def run(cfg: dict, jobs: list[str], *, do_apply: bool, force: bool,
                 total.notes.append("joins: no messages: alerts.ntfy_url is not set")
         except ConfigError as err:
             total.notes.append(f"joins: no messages: {err}")
+        if ntfy is None:
+            unchecked.append("joins")
     if ntfy:
         joins_cfg = cfg.get("joins", {})
         try:
@@ -5422,6 +5432,7 @@ def run(cfg: dict, jobs: list[str], *, do_apply: bool, force: bool,
     if "wifi" in jobs:
         if official is None:
             total.notes.append("wifi: the Wi-Fi names check needs the official API (unifi.api_key)")
+            unchecked.append("wifi")
         else:
             broadcasts = None
             try:
