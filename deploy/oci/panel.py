@@ -913,9 +913,6 @@ class Settings:
                 if key in ("opnsense.url", "unifi.url"):
                     new = sync.https_address("UniFi" if key == "unifi.url" else "OPNsense", address(new, key))
                 config[split_key(key)] = new
-        if given.get("alerts.ntfy_token", "").strip() and not given.get(
-                "alerts.ntfy_url", self._variable(cfg, "alerts.ntfy_url")[1] or "").strip():
-            raise Bad("The ntfy token needs the ntfy address.", "alerts.ntfy_token")
         self._sent_elsewhere(cfg, given, config)
         try:
             new_text = edit_toml(text, config)
@@ -926,6 +923,9 @@ class Settings:
             sync.check_settings(new_cfg, [j for j in sync.JOBS if j in jobs and sync.job_enabled(new_cfg, j)])
         except (sync.ConfigError, tomllib.TOMLDecodeError) as err:
             raise Bad(str(err).removeprefix("config: ")) from err
+        if given.get("alerts.ntfy_token", "").strip() and not given.get(
+                "alerts.ntfy_url", self._variable(cfg, "alerts.ntfy_url")[1] or "").strip():
+            raise Bad("The ntfy token needs the ntfy address.", "alerts.ntfy_token")
         return new_text, {**old, **env}, edit_env(env_text, env)
 
     def _sent_elsewhere(self, cfg: dict[str, Any], given: dict[str, Any], config: dict[tuple[str, str], Any]) -> None:

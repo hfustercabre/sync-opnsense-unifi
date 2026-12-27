@@ -2203,7 +2203,7 @@ def plan_wifi(broadcasts: list[dict], nets: list[dict], cfg: dict, earlier: Plan
     """The wifi job: a note for each Wi-Fi name of wifi.networks that is missing, turned off or on another
     network. One name can be several Wi-Fi networks (other access points, another band): its setting then lists
     their networks. earlier: the plan so far, for the names it gives; opn_tags: as meant has it.
-    Each note starts with "Wi-Fi '": the panel counts them by it."""
+    Each note about a name starts with "Wi-Fi '": the panel counts them by it."""
     plan, new_names = Plan(), renamed(earlier)
     expected = setting(cfg, "wifi", "networks")
     if not expected:

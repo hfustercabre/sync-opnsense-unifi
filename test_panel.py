@@ -1202,6 +1202,8 @@ class SettingsPage(Folder):
         self.assertEqual(self.settings.changed({"alerts.ntfy_token": "tk"})[1]["NTFY_TOKEN"], "tk")
         self.refused({"alerts.ntfy_token": "tk", "alerts.ntfy_url": ""}, "alerts.ntfy_token", "needs the ntfy address")
         self.assertEqual(self.settings.changed({"alerts.ntfy_token": ""})[1]["NTFY_TOKEN"], "")
+        panel.CONFIG.write_text(CONFIG + "[alerts]\nntfy_url = 5\n")
+        self.refused({"alerts.ntfy_token": "tk"}, "", "alerts.ntfy_url must be")
 
     def test_a_secret_is_set_or_not_wherever_it_is_written(self):
         for written, env, want in (('"env:OPN_KEY"', {}, True), ('"env:OTHER"', {}, False), ('"env:OTHER"', {"OTHER": "k"}, True),

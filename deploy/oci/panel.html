@@ -215,7 +215,7 @@ function bar(){
 function over(){
  const r=st.last, k=r?.kind, off=!!st.running||!!st.problem, wait=k==="waiting"&&!r.applied;
  const undone=(r?.changes||[]).filter(c=>c.left).length, wrote=e=>e.kind==="changed"||e.made, tags=Object.keys(JOBS).map(j=>jobState(j,r)[1]);
- const title=st.problem?["bad",Object.keys(st.jobs).length?"No runs":"config.toml can't be read"]:st.running?["","Running\u2026"]:!r?["","No run yet"]:k==="failed"?["bad",r.limit?"The last run stopped at a limit":"The last run failed"]:k==="waiting"?["warn",headOf(r)]:undone?["warn",`${n1(undone,"change")} not made`]:tags.some(t=>t.endsWith("to check"))?["warn","Wi-Fi to check"]:tags.includes("Not checked")?["","Not everything was checked"]:["ok","Everything is in sync"];
+ const title=st.problem?["bad",Object.keys(st.jobs).length?"No runs":"config.toml can't be read"]:st.running?["","Running\u2026"]:!r?["","No run yet"]:k==="failed"?["bad",r.limit?"The last run stopped at a limit":"The last run failed"]:k==="waiting"?["warn",headOf(r)]:r.beyond?.length?["warn","Some changes not made"]:undone?["warn",`${n1(undone,"change")} not made`]:tags.some(t=>t.endsWith("to check"))?["warn","Wi-Fi to check"]:tags.includes("Not checked")?["","Not everything was checked"]:["ok","Everything is in sync"];
  const last=hist.find(wrote);
  const next=st.paused?"Paused: no runs on their own until you resume.":st.running?"":st.next<now()+5?"The next one starts now.":`Next at ${when(st.next)}.`;
  const sub=st.problem?esc(st.problem):[r?`Last run ${when(r.t)}, ${took(r.took)}.`:"",next,last&&k!=="failed"?`Last change ${when(last.t)}.`:""].filter(Boolean).join(" ");
@@ -233,7 +233,7 @@ function jobState(j,r){
  const unknown=!r||!r.planned||((r.not_done||[]).includes(j)&&!its.length)||!r.jobs.includes(j);
  const told=j==="wifi"?(r?.notes||[]).filter(x=>x.startsWith("Wi-Fi '")):[];      // it only tells
  return !(j in st.jobs)?["off","Not checked",""]:!st.jobs[j]?["off","Off","Switch it on in Advanced"]:unknown?[r?.kind==="failed"?"bad":"off","Not checked",st.only.includes(j)?"":"SYNC_ARGS has --only without it"]:
-  its.length?["warn",`${its.length} waiting`,its.slice(0,5).map(c=>`<div>${esc(c.text)}</div>`).join("")+(its.length>5?`<div class="mute">and ${its.length-5} more</div>`:"")]:(r.beyond||[]).includes(j)?["warn","Waiting",""]:      // past those the panel keeps
+  its.length?["warn",`${its.length} ${its.some(c=>c.left)?"not made":"waiting"}`,its.slice(0,5).map(c=>`<div>${esc(c.text)}</div>`).join("")+(its.length>5?`<div class="mute">and ${its.length-5} more</div>`:"")]:(r.beyond||[]).includes(j)?["warn",r.applied||r.kind==="failed"?"Not made":"Waiting",""]:      // past those the panel keeps
   told.length?["warn",`${told.length} to check`,told.map(x=>`<div>${esc(x)}</div>`).join("")]:["ok","In sync",""]}
 function jobRow(j,r){const [cls,tag,what]=jobState(j,r);
  return `<div class="job"><div><b>${JOBS[j][0]}</b><div class="mute small">${JOBS[j][1]}</div></div><div class="what ${cls==="warn"?"":"mute"}">${what}</div><span class="tag ${cls}">${tag}</span></div>`}
@@ -363,7 +363,7 @@ const DO={
  check:()=>act("check",async()=>{checked=await api("check",{values:edits})}),
  save:()=>act("save",async()=>{await api("save",{values:edits});edits={};open={};checked=null;await getSettings();await load();said="Saved. The next run uses the new settings."}),
  // the setup
- back(){if(step===1||(step===2&&open.unifi&&done().unifi))open.opn=open.unifi=false;else step--;for(const k in open)if(k.startsWith("alerts.")&&!V[k])delete open[k];      // "Change" with nothing typed
+ back(){if(step===1||(step===2&&open.unifi&&done().unifi))open.opn=open.unifi=false;else step--;for(const k in open)if(k.startsWith("alerts.")&&!V[k]&&!(k==="alerts.ntfy_token"&&V["alerts.ntfy_url"]))delete open[k];      // "Change" with nothing typed; a new address needs its token
   err={};dry=null;draw()},
  next(){const site=V.site=$("site")?.value;          // read before act() draws the page anew
   return act("next",async()=>{if(step===2&&site&&site!==done().unifi.site){await api("setup/site",{site});await load();again()}step++})},

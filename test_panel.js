@@ -135,6 +135,8 @@ const CASES = {
     await page.click({do: "back"});
     await page.click({do: "jobs"});
     assert.equal(page.find("f-alerts_ntfy_url").value, "u");
+    await page.click({do: "alerts"});               // the token stays open with it, and goes along
+    assert.deepEqual(page.sent("setup/alerts")[1], {joins: true, ntfy: "u", token: "", hc: ""});
   },
   async "an error is gone once the connection is changed"() {
     const answers = {state: setup(), "setup/site": {status: 400, error: "No Site Admin"}};
@@ -473,6 +475,7 @@ const CASES = {
       [run({kind: "waiting", changes: [{...change, left: 1}]}), {}, "1 change not made"],
       [run({kind: "changed", made: 1, changes: [change]}), {}, "Everything is in sync"],
       [run({kind: "changed", made: 1, changes: [change, {...change, left: 1}]}), {}, "1 change not made"],
+      [run({kind: "changed", made: 500, changes: [change], more: 3, beyond: ["vlans"]}), {}, "Some changes not made"],
       [run({kind: "failed", why: "down"}), {}, "The last run failed"],
       [run({kind: "failed", limit: true}), {}, "The last run stopped at a limit"],
       [run(), {problem: "SYNC_INTERVAL"}, "No runs"], [run(), {problem: "Line 3", jobs: {}}, "config.toml can't be read"]]) {
@@ -518,9 +521,11 @@ const CASES = {
     const only = await panelWith(run(), {jobs: {...state(run()).jobs, aliases: true}, only: ["vlans", "names", "wifi"]});
     assert.match(only.card("Aliases"), /SYNC_ARGS has --only without it Not checked/);
     assert.match((await panelWith(run(), {jobs: {...state(run()).jobs, aliases: true}})).card("Aliases"), /^ Aliases UniFi tags to OPNsense Not checked $/);
-    assert.match((await panelWith(run({kind: "changed", made: 1, changes: [{...change, left: 1}]}))).card("Names"), /Halle.* 1 waiting/);
+    assert.match((await panelWith(run({kind: "changed", made: 1, changes: [{...change, left: 1}]}))).card("Names"), /Halle.* 1 not made/);
     const cut = await panelWith(run({kind: "waiting", applied: false, changes: [change], more: 3, beyond: ["vlans"]}));      // past those it gets
     assert.match(cut.card("Networks"), /Waiting/);
+    for (const more of [{kind: "changed", made: 500}, {kind: "failed", applied: false}])
+      assert.match((await panelWith(run({more: 3, beyond: ["vlans"], ...more}))).card("Networks"), /Not made/);
     assert.match(page.text, /Notes \(2\)/);
     assert.match((await panelWith(run(), {problem: "Line 3", jobs: {}})).card("Networks"), /Not checked/);
     assert.match((await panelWith(run({kind: "waiting", applied: false, changes: [change]}))).card("Names"), /Halle.* 1 waiting/);
