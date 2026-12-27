@@ -351,9 +351,9 @@ now, a pause, and under Advanced every setting of `config.toml`, whether runs ma
   more or other changes than listed.
 - Before you turn changes on, back up both servers ([First real run](#first-real-run)).
 - Password forgotten: "Forgot it" prints a new code in the container's log. Anyone who can read that log can set the
-  password. If you delete `/config/panel.json`, set `PANEL=on` if there is a `config.toml` (or the panel stays off).
-  Then, or when it was broken as a new password was set, also delete the `panel.crt` and `panel.key` the panel made (or
-  they aren't renewed), and restart the container.
+  password. If you delete `/config/panel.json`, set `PANEL=on` if there is a `config.toml` (or the panel stays off). In
+  that case, or when `panel.json` was broken as a new password was set, also delete the `panel.crt` and `panel.key` the
+  panel made (or they aren't renewed), and restart the container.
 - Keys, passwords, tokens and alert addresses are never shown again. The ones typed in the panel are kept in `sync.env`
   in plain text, as the runs need them.
 - Saving keeps the old files as `config.toml.panel.bak` and `sync.env.panel.bak`, each until the panel changes that file
