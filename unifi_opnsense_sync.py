@@ -5399,9 +5399,7 @@ def run(cfg: dict, jobs: list[str], *, do_apply: bool, force: bool,
 
     aliases: list[dict] = []
     aliases_cfg = cfg.get("aliases", {})
-    if "aliases" in jobs and cut_short(clients):
-        total.not_done.append("aliases")
-    elif "aliases" in jobs:
+    if "aliases" in jobs and not cut_short(clients):
         try:
             groups = classic.client_groups() if setting(aliases_cfg, "aliases", "groups") else []
         except ApiError as err:                     # their aliases can't be told from those nothing fills
@@ -5452,12 +5450,14 @@ def run(cfg: dict, jobs: list[str], *, do_apply: bool, force: bool,
                 left_out("wifi", f"not checked: UniFi Network {old}: it needs 10.0 or later" if old else
                          f"not checked: {err}", not may_not_read(err) and not no_list)
 
+    cut = cut_short(kept.get("known clients", []))
+    if cut:                                         # they hold back what a client missing from the list would need
+        total.not_done += [j for j in ("names", "aliases", "joins") if j in jobs and j not in total.not_done]
     if report is not None:
         report["planned"] = True
     for n in total.notes:
         say(f"note: {printable(n)}")
     if not total.actions:
-        cut = cut_short(kept.get("known clients", []))
         return done("No changes to make." if not_done or cut else "Everything is in sync.")
     say(f"{len(total.actions)} change(s):")
     for a in total.actions:

@@ -1452,12 +1452,27 @@ class Choices(Steps):
                 got = self.setup.show()
                 self.assertEqual(("jobs" in got, got["alerts"]["joins"], got["alerts"]["ntfy"]), (left, False, True))
 
+    def test_alerts_need_both_connections(self):
+        for opn, uni in ((False, False), (True, False), (False, True)):         # as after a restart of the panel
+            with self.subTest(opn=opn, uni=uni):
+                self.setup.opn, self.setup.unifi = {}, {}
+                if opn:
+                    self.opn()
+                if uni:
+                    self.uni()
+                self.refused(self.setup.tell, {"ntfy": "https://ntfy.example.com/t", "joins": True}, "", "Connect OPNsense and UniFi first")
+                self.assertIsNone(self.setup.alerts)
+
     def test_a_token_typed_with_a_new_address_is_taken(self):
+        self.opn()
+        self.uni()
         for topic in ("one", "two"):
             self.setup.tell({"ntfy": f"https://ntfy.example.com/{topic}", "token": "tk_x"})
             self.assertTrue(self.setup.show()["alerts"]["token"], topic)
 
     def test_a_token_does_not_go_to_a_new_address(self):
+        self.opn()
+        self.uni()
         self.setup.tell({"ntfy": "https://ntfy.example.com/one", "token": "tk_x"})
         self.refused(self.setup.tell, {"ntfy": "https://ntfy.example.com/two"}, "alerts.ntfy_token", "again")
         self.assertEqual(self.setup.alerts["ntfy"], "https://ntfy.example.com/one")
@@ -1548,6 +1563,14 @@ class Finish(Steps):
                 self.answered()
                 self.setup.finish({"apply": apply})
                 self.assertFalse(s.read_env_file(str(panel.ENV_FILE)).get("SYNC_ARGS"))
+                panel.CONFIG.unlink()
+        for args, apply, old, want in (("", False, "--apply --only vlans", ""), ("", False, "--only vlans", "--only vlans"),
+                                       ("--apply", True, "--only vlans", "--only vlans"), ("--apply", True, "--apply", "--apply")):
+            with self.subTest(args=args, old=old), mock.patch.dict(os.environ, {"SYNC_ARGS": args}):
+                panel.ENV_FILE.write_text(f"SYNC_ARGS={old}\n")
+                self.answered()
+                self.setup.finish({"apply": apply})
+                self.assertEqual(s.read_env_file(str(panel.ENV_FILE)).get("SYNC_ARGS", ""), want)
                 panel.CONFIG.unlink()
 
     def test_a_config_made_meanwhile_is_left_alone(self):

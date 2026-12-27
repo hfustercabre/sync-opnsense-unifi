@@ -7634,7 +7634,10 @@ class RefusedChanges(Shapes):
         FakeUniFi.official_deny = set()
         self.assertEqual(self.report(names={"create_missing": True})["not_done"], [])
         with mock.patch.object(s, "CLIENTS_CUT", len(FakeUniFi.state["users"])):
-            self.assertEqual(self.report(aliases={"enabled": True})["not_done"], ["aliases"])
+            self.assertEqual(self.report(aliases={"enabled": True})["not_done"], ["names", "aliases"])
+            self.assertEqual(self.report(names={"direction": "unifi_to_opnsense"})["not_done"], ["names"])
+            self.assertEqual(self.report(**only_joins)["not_done"], ["joins"])
+            self.assertEqual(self.report(**only_joins | {"alerts": {}, "aliases": {"enabled": True}})["not_done"], ["joins", "aliases"])
         FakeUniFi.state["users"] = []
         self.assertEqual(self.report(rc=1, aliases={"enabled": True})["not_done"], ["names", "aliases"])
         self.with_password()

@@ -1099,6 +1099,8 @@ class Setup:
         self.jobs = {**on, "parents": list(dict.fromkeys(p.strip() for p in parents)) if on["vlans"] else []}
 
     def tell(self, given: dict[str, Any]) -> None:
+        if not self.opn or not self.unifi:
+            raise Bad("Connect OPNsense and UniFi first.")
         old = self.alerts or {"ntfy": "", "token": "", "hc": ""}
         new: dict[str, Any] = {}
         for name, key in (("ntfy", "alerts.ntfy_url"), ("token", "alerts.ntfy_token"), ("hc", "alerts.healthchecks_url")):
@@ -1142,6 +1144,8 @@ class Setup:
                           "Change it there first.")
             if "SYNC_ARGS" not in os.environ:       # else the container's wins, and says the same
                 env["SYNC_ARGS"] = Settings._sync_args(apply)
+            elif not apply and applies(env_file().get("SYNC_ARGS", "")):
+                env["SYNC_ARGS"] = ""               # changes stay off once the container's is gone
             old = env_checked()[0] or sync.env_text({})
             write_file(ENV_FILE, edit_env(old, env), keep=True)
             write_file(CONFIG, text, 0o644)
