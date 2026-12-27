@@ -284,7 +284,7 @@ function door(){
  const forgot=st.screen==="signin";
  return `<form class="card pad gate"><h1>${forgot?"Choose a new password":st.new?"Set up the sync":"Choose the panel's password"}</h1><p>${forgot?"The code is in the container's log.":st.new?"First, a password for this panel. Then the addresses and keys.":"Your settings and keys stay as they are."}</p>
  ${field("code","Code from the container's log","",{cls:"code",ph:"XXXX-XXXX",auto:"one-time-code"})}
- <p class="small mute" style="margin-top:6px">It's valid for 30 minutes. <button type="button" class="link" data-do="code">Print a new one</button>${said?` <span role="status">${said}</span>`:""}</p>
+ <p class="small mute" style="margin-top:6px">It's valid for 30 minutes. <button type="button" class="link" id="b-code" data-do="code">Print a new one</button>${said?` <span role="status">${said}</span>`:""}</p>
  ${field("password","Password","At least 12 characters.",{pw:1,auto:"new-password"})}${field("again","Password again","",{pw:1,auto:"new-password"})}${rest()}${HTTP()}
  <div class="foot">${forgot?`<button type="button" class="btn" id="b-signinpage" data-do="signinpage">Back</button>`:"<span></span>"}${button(st.new?"Continue":"Save password","password",{main:1})}</div></form>`}
 
@@ -306,7 +306,7 @@ const PAGES=[null,
   const both=mode==="both", admin=both||mode==="admin";
   return `<h1>Connect UniFi</h1><p class="mute">${both?"The API key stays. This local-only admin, without two-step login, does what the key can't.":admin?"Use a local-only admin without two-step login.":"The key comes from UniFi Network &gt; Integrations (before 11: Settings &gt; Control Plane &gt; Integrations) &gt; Create API Key."}</p>${both?"":field("unifi.url","Address","UniFi OS Server uses port 11443.",{ph:"https://192.168.1.20:11443"})}
   ${admin?field("unifi.username","Username","")+field("unifi.password","Password","",{pw:1}):field("unifi.api_key","API key","",{pw:1})}
-  ${both?"":`<button type="button" class="link" data-do="mode" style="margin-top:8px">${admin?"Use an API key instead":"No API key? Use a local admin"}</button>`}${rest()}${HTTP()}${foot("Connect","try-unifi")}`},
+  ${both?"":`<button type="button" class="link" id="b-mode" data-do="mode" style="margin-top:8px">${admin?"Use an API key instead":"No API key? Use a local admin"}</button>`}${rest()}${HTTP()}${foot("Connect","try-unifi")}`},
  ()=>{const cards=done().opnsense.cards, p=pick, short=(p.names||p.aliases)&&!done().unifi.reads_names;p.seen=true;
   return `<h1>What to sync</h1><p class="mute" style="margin-bottom:8px">You can change this later in Advanced.</p>
   ${chk("vlans","Networks","OPNsense's VLANs become networks in UniFi, with the same names.",p.vlans)}
@@ -342,7 +342,8 @@ function choose(){const s=st.setup;if(!s.unifi||!s.opnsense)return;
  pick={vlans:j.vlans,names:j.names,aliases:j.aliases,parents:[...j.parents],joins:s.alerts?s.alerts.joins:s.unifi.reads_names};
  V.cards=s.opnsense.cards.length?"":j.parents.join(", ")}
 // After UniFi or its site changed: what was ticked but not sent yet stays.
-function again(){const p=pick,c=V.cards;choose();if(p?.seen){const{vlans,names,aliases,parents,seen}=p;Object.assign(pick,{vlans,names,aliases,parents,seen});V.cards=c}}
+function again(){const p=pick,c=V.cards;choose();if(p?.asked!=null){pick.asked=p.asked;pick.joins=p.asked&&st.setup.unifi.reads_names}
+ if(p?.seen){const{vlans,names,aliases,parents,seen}=p;Object.assign(pick,{vlans,names,aliases,parents,seen});V.cards=c}}
 const send=(...ks)=>Object.fromEntries(ks.map(k=>[k.split(".")[1],V[k]||""]));
 
 // ---- what the buttons do
@@ -419,7 +420,7 @@ document.addEventListener("input",e=>{const t=e.target,d=t.dataset;
  else if(d.key&&t.type!=="checkbox"&&t.tagName!=="SELECT"){edit(d.key,t.value);document.querySelector(".save").outerHTML=saveBar()}});
 document.addEventListener("change",e=>{const t=e.target,d=t.dataset;
  if(t.id==="job"){job=t.value;draw()}
- else if(d.pick){const k=d.pick;if(k.startsWith("card:")){const c=k.slice(5);pick.parents=pick.parents.filter(x=>x!==c);if(t.checked)pick.parents.push(c)}else pick[k]=t.checked;err={};draw()}
+ else if(d.pick){const k=d.pick;if(k.startsWith("card:")){const c=k.slice(5);pick.parents=pick.parents.filter(x=>x!==c);if(t.checked)pick.parents.push(c)}else{pick[k]=t.checked;if(k==="joins")pick.asked=t.checked}err={};draw()}
  else if(d.key&&(t.type==="checkbox"||t.tagName==="SELECT")){
   const v=sets.flatMap(g=>g.fields).find(f=>f.key===d.key).value;       // the CA file it had
   edit(d.key,t.type==="checkbox"?t.checked:t.value!=="file"?t.value:v==="true"||v==="false"?"":v);draw()}});

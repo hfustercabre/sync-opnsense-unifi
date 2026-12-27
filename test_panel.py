@@ -149,6 +149,12 @@ class Keys(unittest.TestCase):
                 (("failed", [], "9 deletions."), result(2, stop="9 deletions. Check the list, then re-run with --force if that is intended.")),
                 (("failed", [], ""), result(1, ["ok    one", "FAIL  two -> do", "1 problem"])),         # each FAIL is shown
                 (("failed", [], "no"), result(1, ["FAIL  two -> do", "error: no"])),
+                # stopped while it sent its alerts, the report was out: as if it had ended by itself
+                (("changed", [shown], ""), result(-15, ["Done."], stopping=True, changes=[done], applied=True)),
+                (("failed", [], "x"), result(-15, ["x"], stopping=True, planned=False)),
+                (("failed", [], "no"), result(-15, ["error: no"], stopping=True)),
+                (("failed", [], "9 deletions."), result(-15, ["x"], stopping=True, stop="9 deletions.")),
+                (("failed", [], "The run took over 5 minutes and was stopped."), result(-15, ["Done."], late=True)),
                 (("failed", [], "The run compared nothing: look at SYNC_ARGS."), result(planned=False))):       # --version, say
             self.assertEqual((got["kind"], got["changes"], got["why"]), want)
         self.assertEqual([result(2, stop=why)["limit"] for why in ("3 changes. Re-run with --force", "UniFi has no clients")], [True, False])
@@ -529,11 +535,15 @@ class Kept(Folder):
 
     def test_a_history_it_may_not_read_is_not_written_over(self):
         panel.HISTORY.write_text("{}")
-        with mock.patch.object(panel.os, "access", return_value=False):
+        with mock.patch.object(Path, "read_text", side_effect=OSError("I/O error")):
             history = panel.History()
         history.add(self.result(int(NOW)))
         self.assertEqual((panel.HISTORY.read_text(), len(history.entries)), ("{}", 1))
         self.assertIn("it couldn't be read at the start", self.said[-1])
+        panel.HISTORY.write_text("{")               # one that is only broken makes way
+        history = panel.History()
+        history.add(self.result(int(NOW)))
+        self.assertEqual(panel.History().entries, history.entries)
 
     def test_a_failed_run_keeps_its_log_a_quiet_one_only_its_time(self):
         history, failed = panel.History(), self.result(int(NOW), why="down", changes=[{"text": "Halle"}], more=100, notes=["n"])
@@ -1025,12 +1035,16 @@ class Child(Folder):
 
     def test_a_run_whose_output_nobody_can_read_is_not_left_behind(self):
         self.fake("time.sleep(5)")
-        made, real = [], subprocess.Popen
+        made, real, pipes, pipe = [], subprocess.Popen, [], os.pipe
+        self.patch(mock.patch.object(panel.os, "pipe", lambda: pipes.append(pipe()) or pipes[-1]))
         with mock.patch.object(panel.subprocess, "Popen", side_effect=lambda *a, **kw: made.append(real(*a, **kw)) or made[0]), \
                 mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("can't start new thread")), \
                 self.assertRaises(RuntimeError):
             self.runner._run([])
         self.assertEqual(made[0].returncode, -signal.SIGKILL)
+        made[0].stdout.close()
+        for end in pipes[0]:
+            self.assertRaises(OSError, os.fstat, end)
 
     def test_a_run_the_stop_ends_is_not_called_late(self):
         self.echo = True

@@ -7618,6 +7618,18 @@ class RefusedChanges(Shapes):
             self.go("--report-fd", str(write))
         self.assertEqual([report["planned"] for report in got], [True])
 
+    def test_the_report_of_a_run_ended_by_ctrl_c(self):
+        read, write = os.pipe()
+
+        def run(*args, report, **kwargs):
+            report.update(planned=True, applied=True)
+            raise KeyboardInterrupt
+        with mock.patch.object(s, "run", run), mock.patch.object(s, "send_alerts") as sent, self.assertRaises(KeyboardInterrupt):
+            self.go("--report-fd", str(write))
+        with os.fdopen(read, encoding="utf-8") as f:
+            self.assertEqual(json.load(f), {"planned": True, "applied": True})
+        self.assertFalse(sent.called)
+
     def test_the_report_names_the_jobs_not_done(self):
         # Also those that don't fail the run: the panel would show them as in sync.
         for given, rc, want in (({"wifi": {"enabled": True}}, 0, ["wifi"]), ({"joins": {"enabled": True}}, 0, []),

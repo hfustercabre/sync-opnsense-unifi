@@ -15,7 +15,7 @@ function open(answers, protocol = "https:") {
     const i = html.indexOf(` id="${id}"`);
     if (i < 0) return null;
     const start = html.lastIndexOf("<", i), stop = html.indexOf(">", i), tag = html.slice(start, stop + 1);
-    const part = {id, tag, value: attr(tag, "value") ?? "", checked: / checked/.test(tag), focus() { active = part; }, scrollIntoView() {},
+    const part = {id, tag, value: attr(tag, "value") ?? "", checked: / checked/.test(tag), focus() { if (!/ disabled[ >]/.test(tag)) active = part; }, scrollIntoView() {},
       set innerHTML(v) { const at = html.indexOf(tag) + tag.length; html = html.slice(0, at) + v + html.slice(at); }};
     if (tag.startsWith("<select")) {
       const options = html.slice(stop, html.indexOf("</select>", stop));
@@ -221,6 +221,25 @@ const CASES = {
     await page.click({do: "jobs"});
     assert.deepEqual(page.sent("setup/jobs"), [{vlans: true, names: false, aliases: true, parents: []}]);
     assert.ok(page.find("f-joins").checked);        // the admin can read names now
+    for (const box of [untick, tick]) {
+      await page.type({pick: "joins"}, "", "change", box);
+      for (const site of ["default", "halle"]) {
+        await page.click({do: "back"});
+        await page.click({do: "back"});
+        page.find("site").value = site;
+        await page.click({do: "next"});
+        await page.click({do: "jobs"});
+        assert.equal(page.find("f-joins").checked, box.checked);
+      }
+    }
+    await page.click({do: "back"});
+    await page.click({do: "back"});
+    answers["setup/site"] = ({site}) => { Object.assign(answers.state.setup.unifi, {site, reads_names: false}); return {}; };
+    page.find("site").value = "default";
+    await page.click({do: "next"});
+    await page.type({pick: "aliases"}, "", "change", untick);
+    await page.click({do: "jobs"});
+    assert.ok(!page.find("f-joins").checked);       // ticked by hand, but the names there can't be read
   },
   async "a site that is refused stays the one shown"() {
     const page = await open({state: setup(), "setup/site": {status: 400, error: "No Site Admin", field: "unifi.password"}});
@@ -309,11 +328,11 @@ const CASES = {
     assert.equal(page.draws, draws);
   },
   async "a minute passes: Overview is drawn again, Runs isn't"() {
-    const real = Date.now;
+    const real = Date.now, noon = Math.floor(new Date().setHours(12, 0, 10, 0) / 1000);        // no new day in it
     try {
       for (const [tab, more] of [["over", 1], ["runs", 0]]) {
         Date.now = real;
-        const page = await panelWith(run());
+        const page = await panelWith(run(), {now: noon});
         await page.click({tab});
         const draws = page.draws;
         Date.now = () => real() + 60000;
@@ -580,6 +599,9 @@ const CASES = {
     const failed = {t: NOW - 60, took: 1, kind: "failed", why: "down", changes: [], more: 0, made: 0, log: ""};
     const pages = [page.html], other = await panelWith(run({notes: ["Halle"]}), {recent: [[NOW - 60, "failed"]]}, [failed]);
     pages.push(other.html);
+    const door = await open({state: {screen: "password", new: true}}), unifi2 = await open({state: setup({unifi: undefined})});
+    assert.match(unifi2.text, /No API key/);
+    pages.push(door.html, unifi2.html);
     other.answers.settings = {groups: fields};
     for (const tab of ["runs", "adv"]) { await other.click({tab}); pages.push(other.html); }
     let seen = 0;

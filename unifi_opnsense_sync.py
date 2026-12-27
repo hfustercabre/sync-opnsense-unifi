@@ -5753,6 +5753,10 @@ def main(argv: list[str] | None = None) -> int:
         say(f"error: unexpected {type(err).__name__}: {printable(err)}", file=sys.stderr)
         alert(cfg, False, f"unexpected {type(err).__name__}: {err}")
         return 1
+    except KeyboardInterrupt:                       # no alert, but what it made is told
+        if args.report_fd is not None:
+            write_report(args.report_fd, report)
+        raise
     try:
         alert(cfg, rc == 0, (ok_text[-1] if ok_text else "ok") if rc == 0
                     else "stopped: " + ("; ".join(stops) or f"exit code {rc}"))

@@ -341,6 +341,10 @@ def write_file(path: Path, text: str, mode: int = 0o600, keep: bool = False) -> 
         raise
 
 
+class Unread(dict[str, Any]):
+    """What counts as empty as it couldn't be read: not one to write over."""
+
+
 def read_json(path: Path) -> dict[str, Any]:
     """A file of ours; one that is missing or broken counts as empty."""
     try:
@@ -349,7 +353,7 @@ def read_json(path: Path) -> dict[str, Any]:
         return {}
     except (OSError, ValueError) as err:
         log(f"panel: {path.name} can't be read ({err}): counted as empty")
-        return {}
+        return Unread() if isinstance(err, OSError) else {}
     return data if isinstance(data, dict) else {}
 
 
@@ -528,7 +532,7 @@ class History:
         self.recent: list[list[Any]] = [r for r in recent if isinstance(r, list) and len(r) == 2 and isinstance(r[0], (int, float))]
         last = data.get("last")
         self.last: dict[str, Any] | None = last if isinstance(last, dict) and "t" in last else None
-        self.unread = HISTORY.exists() and not os.access(HISTORY, os.R_OK)
+        self.unread = isinstance(data, Unread)
         self.rev = 0
 
     @staticmethod
@@ -720,6 +724,7 @@ class Runner:
         except RuntimeError:                        # no thread to be had: the run isn't left behind
             child.kill()
             child.wait()
+            os.close(read)                          # collect, the last one, would have
             raise
         if self.stopping.is_set():                  # stop() came before self.child was set
             child.terminate()
@@ -751,8 +756,10 @@ class Runner:
         changes = [{k: c[k] for k in ("job", "text", "lines") if c.get(k)} | ({"left": 1} if applied and not c["made"] else {})
                    for c in data.get("changes", [])]
         why = ""
+        errors = [line.removeprefix("error: ") for line in lines if line.startswith("error: ")]
+        if rc < 0 and data.get("planned") and not (errors or late or data.get("stop")):
+            rc = 0                                  # stopped while it sent its alerts: the run itself was over
         if rc:
-            errors = [line.removeprefix("error: ") for line in lines if line.startswith("error: ")]
             why = ("The run took over 5 minutes and was stopped." if late else FORCE_RE.sub("", data.get("stop", ""))
                    or (errors or [line for line in lines if line.strip()] or [f"It ended with {rc}."])[-1])
             if not errors and not late and any(line.startswith("FAIL") for line in lines):     # --check: these say it
