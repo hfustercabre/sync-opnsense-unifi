@@ -6,8 +6,8 @@ one at a time, as entrypoint.sh's loop would; when it ends, that loop goes on wi
 
 /config holds what it keeps, beside config.toml and sync.env (*.panel.bak: each of those two before its own last change):
   panel.json     the password's hash, who is signed in, which certificate is the panel's own
-  history.json   what the runs did, 90 days, 4 MiB at most (runs in a row that ended
-                 the same way are one entry, from the first of them)
+  history.json   what the runs did, 90 days, 4 MiB at most (runs in a row that changed nothing
+                 and ended the same way are one entry, from the first of them)
   panel.crt/.key the certificate it makes (put your own two there instead, if you have them)
   paused         there while the runs are paused
 
@@ -116,16 +116,18 @@ GROUPS: tuple[tuple[str, tuple[Field, ...]], ...] = (
         ("vlans.parents", "OPNsense cards with VLANs", "Separate several with commas. Empty: every card.", "commas", ()),
         ("vlans.exclude_tags", "VLANs to leave out", "Their numbers, with commas.", "commas", ()),
         ("vlans.rename", "Rename in UniFi",
-         ("Each run gives networks the VLAN's description in OPNsense, else its interface's name, else VLAN and its number (VLAN204). "
+         ("Each run gives networks the VLAN's description in OPNsense, else the name you gave its interface, else VLAN and its number (VLAN204). "
           "Off: only new ones get it."), "bool", ()),
         ("vlans.dhcp_guard", "Only allow this DHCP server",
-         ("OPNsense's address in each VLAN, like 192.168.{vlan}.1, with commas. Empty: no change. A wrong one stops DHCP there. "
-          "Needs a UniFi API key."), "commas", ()),
+         ("OPNsense's address in each VLAN, like 192.168.{vlan}.1 ({vlan} is the VLAN's number). Several with commas. "
+          "Empty: no change. A wrong one stops DHCP there. Needs a UniFi API key."), "commas", ()),
         ("vlans.default_name", "UniFi's default network", "When its name differs from OPNsense's.", "pick",
          (("off", "Do nothing"), ("warn", "Tell me"), ("rename", "Rename it"))),
-        ("vlans.default_card", "Card of the default network", "Empty: the card above, if there is only one.", "text", ()),
+        ("vlans.default_card", "Card of the default network",
+         "Also used for New devices. Empty: the one in \u201cOPNsense cards with VLANs\u201d, if it names only one.", "text", ()),
         ("vlans.delete_unused", "Delete unused networks",
-         "Networks OPNsense no longer has and nothing uses, also ones made by hand in UniFi. Needs a UniFi API key.", "bool", ()))),
+         ("Networks OPNsense no longer has and UniFi shows no use of (a switch port can still carry one), also ones made by "
+          "hand in UniFi. Needs a UniFi API key."), "bool", ()))),
     ("Names", (
         ("names.enabled", "Keep names in step", "", "bool", ()),
         ("names.direction", "Who owns the names",
@@ -142,13 +144,14 @@ GROUPS: tuple[tuple[str, tuple[Field, ...]], ...] = (
         ("names.require_tag", "Only devices with this tag", UNIFI_OWNS, "text", ()),
         ("names.prune", "Remove entries of devices no longer named or tagged", UNIFI_OWNS, "bool", ()))),
     ("Aliases", (
-        ("aliases.enabled", "Make aliases from tags", "", "bool", ()),
+        ("aliases.enabled", "Make aliases from tags",
+         "OPNsense's API user needs Firewall: Alias: Edit, and no System: Deny config write.", "bool", ()),
         ("aliases.prefix", "Alias prefix", "", "text", ()),
         ("aliases.ignore_tag", "Tag to ignore", "", "text", ()),
         ("aliases.groups", "Client groups to use too", "One per line.", "lines", ()))),
     ("New devices", (
-        ("joins.enabled", "Tell me about new devices", "Needs an ntfy address under Alerts.", "bool", ()),
-        ("joins.exclude_networks", "Networks to leave out", "One per line.", "lines", ()))),
+        ("joins.enabled", "Tell me about new devices", "Needs an ntfy address under Alerts. Sent only while changes are on.", "bool", ()),
+        ("joins.exclude_networks", "Networks to leave out", "UniFi network names, one per line.", "lines", ()))),
     ("Wi-Fi", (
         ("wifi.enabled", "Check Wi-Fi networks", "Needs a UniFi API key.", "bool", ()),
         ("wifi.networks", "Expected networks", "One per line: Wi-Fi name = network. The same name again for a second one.",
@@ -163,6 +166,7 @@ FIELDS: dict[str, Field] = {f[0]: f for _, fields in GROUPS for f in fields}
 VARIABLES = {"opnsense.key": "OPN_KEY", "opnsense.secret": "OPN_SECRET", "unifi.api_key": "UNIFI_API_KEY",
              "unifi.username": "UNIFI_USER", "unifi.password": "UNIFI_PASS", "alerts.ntfy_url": "NTFY_URL",
              "alerts.ntfy_token": "NTFY_TOKEN", "alerts.healthchecks_url": "HC_URL"}
+RUN_VARIABLES = {"run.apply": "SYNC_ARGS", "run.minutes": "SYNC_INTERVAL"}
 # What is sent to an address: a new address needs it again, or it would go to whoever is there.
 SENT_TO = {"opnsense.url": ("opnsense.key", "opnsense.secret"),
            "unifi.url": ("unifi.api_key", "unifi.username", "unifi.password"), "alerts.ntfy_url": ("alerts.ntfy_token",)}
@@ -189,7 +193,7 @@ def as_text(kind: str, value: Any) -> Any:
 
 
 def from_text(key: str, given: Any) -> Any:
-    """A field's text as config.toml's value; Bad: it can't be one. check_config has the last word."""
+    """A field's text as config.toml's value; Bad: it can't be one. check_config and check_settings have the last word."""
     _, label, _, kind, choices = FIELDS[key]
     if kind == "bool":
         if not isinstance(given, bool):
@@ -198,7 +202,7 @@ def from_text(key: str, given: Any) -> Any:
     if not isinstance(given, str):
         raise Bad("Not text.", key)
     text = given.strip()
-    if sync.CONTROL_RE.search(text.replace("\n", "") if kind in ("lines", "map") else text):
+    if sync.CONTROL_RE.search("".join(line.strip() for line in text.split("\n")) if kind in ("lines", "map") else text):
         raise Bad("It holds a control character.", key)
     if kind == "number":
         if not re.fullmatch(r"[0-9]{1,6}", text):
@@ -211,7 +215,7 @@ def from_text(key: str, given: Any) -> Any:
             raise Bad(f"Not a choice of \u201c{label}\u201d.", key)
         return {"true": True, "false": False}.get(text, text)
     if kind == "commas":
-        parts = [p.strip() for p in text.split(",") if p.strip()]
+        parts = list(dict.fromkeys(p.strip() for p in text.split(",") if p.strip()))
         if key == "vlans.exclude_tags":
             if not all(re.fullmatch(r"[0-9]{1,4}", p) for p in parts):
                 raise Bad("VLAN numbers, with commas between them.", key)
@@ -307,10 +311,13 @@ def edit_toml(text: str, changes: dict[tuple[str, str], Any]) -> str:
         if tomllib.loads(edited) == want:
             return edited
     log("panel: config.toml can't be changed line by line: saving writes it anew, without its comments")
+
+    def name(key: str) -> str:
+        return key if re.fullmatch(r"[A-Za-z0-9_-]+", key) else toml_value(key)
     tables = {k: v for k, v in want.items() if isinstance(v, dict)}
-    plain = [f"{k} = {toml_value(v)}" for k, v in want.items() if k not in tables]
+    plain = [f"{name(k)} = {toml_value(v)}" for k, v in want.items() if k not in tables]
     for section, its in tables.items():
-        plain += ["", f"[{section}]", *(f"{k} = {toml_value(v)}" for k, v in its.items())]
+        plain += ["", f"[{name(section)}]", *(f"{name(k)} = {toml_value(v)}" for k, v in its.items())]
     return "\n".join(plain) + "\n"
 
 
@@ -350,6 +357,23 @@ def write_file(path: Path, text: str, mode: int = 0o600, keep: bool = False) -> 
         raise
 
 
+def write_both(env: str, config: str, mode: int) -> None:
+    """sync.env and config.toml, each if it changed: both or none, or a new key would go to the old address."""
+    old = ENV_FILE.read_text(encoding="utf-8") if ENV_FILE.exists() else None
+    if env != (old or ""):
+        write_file(ENV_FILE, env, keep=True)
+    if CONFIG.exists() and config == CONFIG.read_text(encoding="utf-8"):
+        return
+    try:
+        write_file(CONFIG, config, mode, keep=True)
+    except OSError:
+        if old is None:
+            ENV_FILE.unlink(missing_ok=True)
+        else:
+            write_file(ENV_FILE, old)
+        raise
+
+
 class Unread(dict[str, Any]):
     """What counts as empty as it couldn't be read: not one to write over."""
 
@@ -380,7 +404,8 @@ def env_file() -> dict[str, str]:
 def env_checked() -> tuple[str, dict[str, str]]:
     """sync.env's text and values; Bad: the runs couldn't read it."""
     try:
-        return ENV_FILE.read_text(encoding="utf-8"), sync.read_env_file(str(ENV_FILE))
+        values = sync.read_env_file(str(ENV_FILE))          # first: it says best what is wrong
+        return ENV_FILE.read_text(encoding="utf-8"), values
     except FileNotFoundError:
         return "", {}
     except (OSError, ValueError, sync.ConfigError) as err:
@@ -463,6 +488,8 @@ class Door:
         if len(password) > 1000:
             raise Bad("At most 1,000 characters.", "password")
         plain = re.sub(r"[^A-Z0-9]", "", code.upper())
+        if not plain:
+            raise Bad("Fill this in.", "code")
         with self.lock:
             if not self.code or time.monotonic() > self.code_ends:
                 raise Bad("This code is no longer valid. Print a new one.", "code")
@@ -530,7 +557,10 @@ class Door:
     def sign_out(self, token: str) -> None:
         with self.lock:
             if self.store.get("signed_in", {}).pop(hashlib.sha256(token.encode()).hexdigest(), None):
-                self._save()
+                try:
+                    self._save()
+                except OSError as err:              # gone from memory; the answer takes the cookie back
+                    log(f"panel: panel.json can't be written: {err}")
 
 
 # --------------------------------------------------------------------------- the runs
@@ -539,7 +569,8 @@ FORCE_RE = re.compile(r"\. (Check the list, then re-run|Re-run) with --force if 
 
 
 class History:
-    """What the runs did, newest first: one entry each, runs in a row that ended the same way counted in one."""
+    """What the runs did, newest first: one entry each, runs in a row that changed nothing and ended the same
+    way counted in one."""
 
     def __init__(self) -> None:
         data = read_json(HISTORY)
@@ -626,12 +657,12 @@ class Runner:
     def loop(self) -> None:
         """Until stop(), or the panel is no longer wanted."""
         while not self.stopping.is_set() and wanted():
+            what, self.asked = self.asked, ""       # before the look for a problem, which ask() has done too
             problem = self.problem()
             said = problem or ("Runs are paused: delete /config/paused to go on" if PAUSED.exists() else "")
             if said and said != self.said and CONFIG.exists():
                 log(said)
             self.said = said
-            what, self.asked = self.asked, ""
             self.next = min(self.next, time.time() + (self.minutes() or 10) * 60)      # a shorter interval, a clock set back
             if not problem and (what or (time.time() >= self.next and not PAUSED.exists())):
                 try:
@@ -705,7 +736,7 @@ class Runner:
 
     def _run(self, options: list[str], config: str = "", env: dict[str, str] | None = None,
              echo: bool = False) -> dict[str, Any]:
-        """One run of the script: what it did, for the history. config, env: not /config's own."""
+        """One run of the script: what it did, for the history or a check. config, env: not /config's own."""
         started, t0 = time.time(), time.monotonic()
         read, write = os.pipe()
         cmd = [sys.executable, str(SCRIPT), "-c", config or str(CONFIG), "--run-as", "nobody", "--report-fd", str(write)]
@@ -780,7 +811,8 @@ class Runner:
             rc = 0                                  # stopped while it sent its alerts: the run itself was over
         if rc:
             why = ("The run took over 5 minutes and was stopped." if late else FORCE_RE.sub("", data.get("stop", ""))
-                   or (errors or [line for line in lines if line.strip()] or [f"It ended with {rc}."])[-1])
+                   # Killed (rc < 0): its last line isn't why.
+                   or (errors or (rc > 0 and [line for line in lines if line.strip()]) or [f"It ended with {rc}."])[-1])
             if not errors and not late and any(line.startswith("FAIL") for line in lines):     # --check: these say it
                 why = ""
         elif not data.get("planned"):               # --help, --version or --check in SYNC_ARGS
@@ -845,8 +877,8 @@ class Settings:
     @staticmethod
     def _locked(cfg: dict[str, Any], key: str) -> str:
         """The container's variable that wins over what the page could write, or ""."""
-        if split_key(key)[0] == "run":
-            name = "SYNC_ARGS" if key == "run.apply" else "SYNC_INTERVAL"
+        if key in RUN_VARIABLES:
+            name = RUN_VARIABLES[key]
         elif key in VARIABLES:
             name = Settings._variable(cfg, key)[0]
         else:
@@ -889,6 +921,8 @@ class Settings:
         if not isinstance(given, dict) or not given or not all(k in FIELDS for k in given):
             raise Bad("Nothing to change.")
         cfg = self.config()
+        if not CONFIG.exists():
+            raise Bad("There is no config.toml now: reload the page.", status=409)
         text = CONFIG.read_text(encoding="utf-8")
         env_text, old = env_checked()
         config: dict[tuple[str, str], Any] = {}
@@ -933,8 +967,9 @@ class Settings:
         for key, its in SENT_TO.items():
             if not given.get(key):
                 continue
-            if (secret(key, given[key]) == self._variable(cfg, key)[1] if key in VARIABLES
-                    else config[split_key(key)] == self._value(cfg, key)):
+            old = self._variable(cfg, key)[1] if key in VARIABLES else self._value(cfg, key)
+            new = secret(key, given[key]) if key in VARIABLES else config[split_key(key)]
+            if new == (old.rstrip("/") if isinstance(old, str) else old):
                 continue                            # the same one
             for secret_key in its:
                 if self._variable(cfg, secret_key)[1] is not None and secret_key not in given:
@@ -963,18 +998,8 @@ class Settings:
     def save(self, given: Any) -> None:
         with self.lock:
             config, _, env = self.changed(given)
-            old = ENV_FILE.read_text(encoding="utf-8") if ENV_FILE.exists() else ""
-            if env != old:
-                write_file(ENV_FILE, env, keep=True)
-            if config != CONFIG.read_text(encoding="utf-8"):
-                try:
-                    write_file(CONFIG, config, stat.S_IMODE(CONFIG.stat().st_mode), keep=True)     # it can hold keys
-                except OSError:                     # both or none: a new key would go to the old address
-                    if env != old:
-                        write_file(ENV_FILE, old)
-                    raise
-        names = {"run.apply": "SYNC_ARGS", "run.minutes": "SYNC_INTERVAL"}
-        log(f"panel: settings changed: {', '.join(sorted(names.get(k, k.strip('.')) for k in given))}")
+            write_both(env, config, stat.S_IMODE(CONFIG.stat().st_mode))        # its mode: it can hold keys
+        log(f"panel: settings changed: {', '.join(sorted(RUN_VARIABLES.get(k, k.strip('.')) for k in given))}")
         self.runner.wake.set()
 
 
@@ -1115,6 +1140,10 @@ class Setup:
             self._own(name, value)
         try:
             sites = self._sites(url, key, user, password, not problem)
+        except Bad as err:
+            if given.get("keep") and err.field == "unifi.api_key":      # its screen has no field for the key
+                raise Bad("UniFi refused the key. Choose Back, then Change, and paste it again.", err.field) from err
+            raise
         except sync.LoginError as err:
             raise Bad(refused_login(err, url), login_field(err)) from err
         except sync.ApiError as err:
@@ -1158,7 +1187,9 @@ class Setup:
                 raise Bad(f"{url}: not a UniFi OS answer.", "unifi.url")
             rows = [(s.get("internalReference") or s.get("id") or "", s.get("name") or "") for s in sync.checked_rows(
                 official._paged("sites"), "UniFi official API GET sites", ("internalReference", "id", "name"))]
-        return [(ref, sync.printable(name)) for ref, name in rows if ref]
+        found = [(ref, sync.printable(name) or ref) for ref, name in rows if ref]
+        names = [name for _, name in found]
+        return [(ref, f"{name} ({sync.printable(ref)})" if names.count(name) > 1 else name) for ref, name in found]
 
     @staticmethod
     def _reads_names(u: dict[str, Any], sites: list[str]) -> str:
@@ -1225,7 +1256,7 @@ class Setup:
             for name, key in (("ntfy", "alerts.ntfy_url"), ("token", "alerts.ntfy_token"), ("hc", "alerts.healthchecks_url")):
                 # Not sent: as it was. The page never had it.
                 new[name] = self._own(key, secret(key, given[name])) if name in given else old[name]
-            if "ntfy" in given and new["ntfy"] == old["ntfy"] and not new["token"]:         # the page sends both when either is opened
+            if "ntfy" in given and new["ntfy"] == old["ntfy"] and not new["token"]:         # the page opens the token along with the address
                 new["token"] = old["token"]
             if new["ntfy"] != old["ntfy"] and "token" not in given and new["token"]:
                 if new["ntfy"]:
@@ -1256,14 +1287,16 @@ class Setup:
         text, env = self._files()
         results = self.runner.check(text, {"SYNC_ARGS": variable("SYNC_ARGS"), **env}, "--check", "")
         out = shown(results[-1])
-        if len(results) > 1:                        # what only --check says
-            out["notes"] = [line.removeprefix("note ").strip() for line in results[0]["lines"] if line.startswith("note ")] + out["notes"]
+        # What only --check says, and a job that SYNC_ARGS --only leaves out.
+        out["notes"] = [line.removeprefix("note ").strip() for line in results[0]["lines"] if line.startswith("note ")] + out["notes"]
+        out["not_done"] = out["not_done"] + [j for j in ("vlans", "names", "aliases")
+                                             if self.jobs.get(j) and j not in results[-1]["jobs"]]
         return out
 
     def finish(self, given: dict[str, Any]) -> None:
         with self.lock:
             if CONFIG.exists():
-                raise Bad("There is a config.toml now: reload the page and change it in Advanced.", status=409)
+                raise Bad("There is a config.toml now: change it in Advanced.", status=409)
             text, env = self._files()
             apply = given.get("apply") is True
             if "SYNC_ARGS" in os.environ and applies(os.environ["SYNC_ARGS"]) != apply:
@@ -1271,9 +1304,8 @@ class Setup:
                           "Change it there first.")
             env["SYNC_ARGS"] = Settings._sync_args(apply)
             old = env_checked()[0] or sync.env_text({})
-            write_file(ENV_FILE, edit_env(old, env), keep=True)
             self.runner.next = time.time() + 60     # the run asked for below comes first, not one by the clock
-            write_file(CONFIG, text, 0o644)
+            write_both(edit_env(old, env), text, 0o644)
             self.opn, self.unifi, self.jobs, self.alerts = {}, {}, {}, None
         log("panel: setup done, changes " + ("on" if apply else "off"))
         PAUSED.unlink(missing_ok=True)
@@ -1493,9 +1525,10 @@ def fingerprint(path: Path) -> str:
 
 def own_address() -> str:
     """This machine's address towards others; nothing is sent."""
-    with contextlib.suppress(OSError), socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-        sock.connect(("192.0.2.1", 9))
-        return str(sock.getsockname()[0])
+    for family, towards in (socket.AF_INET, "192.0.2.1"), (socket.AF_INET6, "2001:db8::1"):
+        with contextlib.suppress(OSError), socket.socket(family, socket.SOCK_DGRAM) as sock:
+            sock.connect((towards, 9))
+            return str(sock.getsockname()[0]).partition("%")[0]
     return "127.0.0.1"
 
 
@@ -1512,7 +1545,7 @@ def certificate(door: Door) -> None:
             load_pair(ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER))
         except OSError:                             # a key that doesn't fit is someone's own
             ours = False
-    if (CERT.exists() or KEY.exists()) and not ours:
+    if (os.path.lexists(CERT) or os.path.lexists(KEY)) and not ours:       # a link to nowhere is someone's too
         if CERT.exists() and KEY.exists():
             return
         raise OSError("panel.crt and panel.key go together: one is missing in /config")
@@ -1585,16 +1618,25 @@ def main(argv: list[str]) -> int:
     context = None
     try:
         if not switched("PANEL_HTTP"):
-            certificate(panel.door)
+            try:
+                certificate(panel.door)
+            except (OSError, subprocess.SubprocessError) as err:
+                if not (CERT.exists() and KEY.exists()):
+                    raise
+                log(f"panel: certificate not changed: {err}")
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             load_pair(context)
         Handler.panel, Handler.tls = panel, context is not None
         Handler.page, Handler.policy = html_page()
-        server = Server(int(port), context)
+        try:
+            server = Server(int(port), context)
+        except OSError as err:
+            raise OSError(f"port {port} (PANEL_PORT): {err}") from err
     except (OSError, subprocess.SubprocessError) as err:
         log(f"panel: it can't start: {err}")
         return 1
-    url = f"http{'s' if context else ''}://{own_address()}:{port}"
+    host = own_address()
+    url = f"http{'s' if context else ''}://{f'[{host}]' if ':' in host else host}:{port}"
     if not CONFIG.exists():
         log("No config.toml in /config yet. Set it up in the panel, or with: /app/entrypoint.sh --setup")
     log(f"Panel: {url} (or this host's address, where the container's port is published)")
@@ -1609,7 +1651,7 @@ def main(argv: list[str]) -> int:
         signal.signal(sig, stop)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     if context:
-        threading.Thread(target=keep_certificate, args=(panel, context), daemon=True).start()
+        threading.Thread(target=keep_certificate, args=(panel, server), daemon=True).start()
     panel.runner.loop()
     server.shutdown()
     server.server_close()
@@ -1618,17 +1660,18 @@ def main(argv: list[str]) -> int:
     return 143 if stopped else 0
 
 
-def keep_certificate(panel: Panel, context: ssl.SSLContext) -> None:
+def keep_certificate(panel: Panel, server: Server) -> None:
     """Takes a new certificate without a restart: ours renewed, or one put in its place."""
     seen = fingerprint(CERT)
     while not panel.runner.stopping.wait(3600):
         try:
             certificate(panel.door)
-            if fingerprint(CERT) != seen:
-                # Tried apart first: a pair that doesn't fit would leave the one in use without its key.
-                load_pair(ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER))
+            now = fingerprint(CERT)
+            if now != seen:
+                # A new one: in the one in use, a key of another kind would go beside ours, which would still be served.
+                context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
                 load_pair(context)
-                seen = fingerprint(CERT)
+                server.context, seen = context, now
         except (OSError, subprocess.SubprocessError) as err:
             log(f"panel: certificate not changed: {err}")
 

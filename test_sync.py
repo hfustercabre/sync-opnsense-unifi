@@ -1665,6 +1665,7 @@ class Quiet(BaseHTTPRequestHandler):
 
 
 class FakeOPNsense(Quiet):
+    login = b"k:s"
     state: ClassVar[dict] = {}
     calls: ClassVar[list] = []
     fail_paths: ClassVar[set] = set()          # paths that answer {"result": "failed"}
@@ -1703,7 +1704,7 @@ class FakeOPNsense(Quiet):
 
     def _handle(self, method):
         raw = self._body()                      # first: an answer before it can reach the script as a broken pipe
-        expected = "Basic " + base64.b64encode(b"k:s").decode()
+        expected = "Basic " + base64.b64encode(self.login).decode()
         if self.headers.get("Authorization") != expected:
             return self._send({"status": 401}, 401)
         if method == "POST" and not raw:
@@ -1798,6 +1799,7 @@ class FakeOPNsense(Quiet):
 
 
 class FakeUniFi(Quiet):
+    api_key = "key"
     """mode 'os': UniFi OS Server (API key on the official API; on the classic API only when
     key_on_classic; local login /api/auth/login with an x-csrf-token header; /proxy/network).
     mode 'legacy': self-hosted Network Application (/api/login, csrf_token cookie, no prefix,
@@ -1827,7 +1829,7 @@ class FakeUniFi(Quiet):
 
     def _classic_authed(self, write):
         self.who = "key"
-        if self.mode == "os" and self.key_on_classic and self.headers.get("X-API-KEY") == "key":
+        if self.mode == "os" and self.key_on_classic and self.headers.get("X-API-KEY") == self.api_key:
             return True
         self.who = "login"
         cookie = self.headers.get("Cookie") or ""
@@ -1876,7 +1878,7 @@ class FakeUniFi(Quiet):
         return None
 
     def _official(self, method, path, query, body):
-        if self.headers.get("X-API-KEY") != "key":
+        if self.headers.get("X-API-KEY") != self.api_key:
             return self._send({"statusCode": 401, "code": "api.authentication.missing-credentials",
                                "message": "Missing credentials"}, 401)
         st = self.state
@@ -6840,6 +6842,8 @@ class Setup(FakeServers):
         self.assertEqual(out.count("That address must start with https:// or http://. Use another."), 5, out)
         env = s.read_env_file(self.env)
         self.assertEqual((env["NTFY_URL"], env["HC_URL"]), ("https://ntfy.example/topic", "https://hc.example:8080/p"))
+        for wrong in " ftp://ntfy.example/x", "http//ntfy.example/x", "a b://x", "htps:/ntfy.example/x":
+            self.assertEqual(s.alert_answer(wrong)[1], "must start with https:// or http://", wrong)
 
     def test_not_unifi_os_asks_key_again(self):
         # A self-hosted Network Application has no official API: a blank key must then reach the login.
@@ -7570,7 +7574,8 @@ class Shapes(FakeServers):
 
 
 class RefusedChanges(Shapes):
-    """A network or name UniFi won't take, now or in any run: the rest is made, and the run fails."""
+    """A network or name UniFi won't take, now or in any run: the rest is made, and the run fails.
+    Also what --report-fd and --no-alerts give, of such a run and others."""
 
     def setUp(self):
         super().setUp()
@@ -7659,11 +7664,19 @@ class RefusedChanges(Shapes):
         self.assertEqual(self.report(names={"create_missing": True})["not_done"], ["names"])
         FakeUniFi.official_deny = set()
         self.assertEqual(self.report(names={"create_missing": True})["not_done"], [])
+        self.net("alt", "Alt", 299)
+        for cut in s.CLIENTS_CUT, len(FakeUniFi.state["users"]):
+            for unused in False, True:                              # a client missing from the list could be on it
+                with self.subTest(cut=cut, unused=unused), mock.patch.object(s, "CLIENTS_CUT", cut):
+                    got = self.report(vlans={"parents": ["ix0"], "delete_unused": unused}, names={"enabled": False})["not_done"]
+                    self.assertEqual(got, ["vlans"] if unused and cut < 3000 else [])
         with mock.patch.object(s, "CLIENTS_CUT", len(FakeUniFi.state["users"])):
             self.assertEqual(self.report(aliases={"enabled": True})["not_done"], ["names", "aliases"])
             self.assertEqual(self.report(names={"direction": "unifi_to_opnsense"})["not_done"], ["names"])
             self.assertEqual(self.report(**only_joins)["not_done"], ["joins"])
             self.assertEqual(self.report(**only_joins | {"alerts": {}, "aliases": {"enabled": True}})["not_done"], ["joins", "aliases"])
+        FakeOPNsense.state["hosts"] = []
+        self.assertEqual(self.report(vlans={"enabled": False}, names={})["not_done"], ["names"])
         FakeUniFi.state["users"] = []
         self.assertEqual(self.report(rc=1, aliases={"enabled": True})["not_done"], ["names", "aliases"])
         self.with_password()
@@ -7712,7 +7725,7 @@ class RefusedChanges(Shapes):
         self.go(**ping)
         self.assertEqual(len(FakeAlerts.got), sent + 1)
         self.go("--apply", rc=1)
-        self.assertGreater(len(FakeAlerts.got), sent)
+        self.assertEqual(len(FakeAlerts.got), sent + 2)
 
     def test_a_networks_new_name(self):
         self.net("p", "Werkstatt", 205)
@@ -8613,6 +8626,7 @@ class NetworkWrites(Shapes):
         with mock.patch.object(s.UniFiClassic, "networks", networks):
             out = self.go("--apply", rc=1)
         self.assertIn("error: UniFi took a network's change, but it couldn't be checked: UniFi GET rest/networkconf: HTTP 502", out)
+        self.assertEqual(self.made(), [True])
         self.assertEqual((self.official_puts(), self.classic_row()), ([], before))
         self.assertIn("Everything is in sync", self.go("--apply"))
 
@@ -8712,11 +8726,13 @@ class DefaultName(Shapes):
         FakeUniFi.put_also = {"x_secret": "geheim2", "igmp_snooping": True}
         out = self.go("--apply", rc=1, vlans={"parents": ["ix0"], "default_name": "rename"})
         self.assertIn("changed more than its name (igmp_snooping, x_secret)", out)
+        self.assertEqual(self.made(), [True])
         self.assertNotIn("geheim", out)
         FakeUniFi.put_also = {"name": "Standard"}                              # said ok, did nothing
         FakeUniFi.state["nets"][0].update(name="Standard", x_secret="geheim")
         FakeUniFi.state["onets"][0]["name"] = "Standard"
         self.assertIn("was not renamed", self.go("--apply", rc=1, vlans={"parents": ["ix0"], "default_name": "rename"}))
+        self.assertEqual(self.made(), [False])
 
     def test_a_network_not_listed_after_its_rename_is_an_error(self):
         networks = s.UniFiClassic.networks
@@ -11386,6 +11402,7 @@ class Joins(Shapes):
 
     def test_what_counts_as_made_of_the_codes_taken_off(self):
         # As planned but gone meanwhile: done. One taken off, then an error: made, though the run fails.
+        # made: a.made as drop_codes leaves it; apply then takes what it returns.
         macs = [self.A, self.B]
         for notes, errors, want, made in ((("", ""), (), True, False), (("CODE", ""), (400,), False, False),
                                           (("CODE", "CODE"), (400, None), True, True), (("CODE", "CODE"), (None, 500), None, True)):
@@ -12166,8 +12183,6 @@ class SetupNew(Setup):
             self.assertEqual(s.ask_alert_url("healthchecks.io ping address"), "https://hc.example")
         self.assertEqual(s.alert_answer(" ntfy.example"), ("https://ntfy.example", None))       # no topic needed: no word of it
         self.assertEqual(s.alert_answer(" http://ntfy.example"), ("http://ntfy.example", None))
-        for wrong in " ftp://ntfy.example/x", "http//ntfy.example/x", "a b://x", "htps:/ntfy.example/x":
-            self.assertEqual(s.alert_answer(wrong)[1], "must start with https:// or http://", wrong)
 
     def test_no_card_typed_is_asked_again(self):
         FakeOPNsense.deny = {"interfaces/vlan_settings/get_item"}

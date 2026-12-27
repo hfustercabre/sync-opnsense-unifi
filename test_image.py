@@ -141,7 +141,7 @@ shift
                     if rc == "0":
                         self.wait_for("panel\n", times=2)                  # wanted again
                         asked = self.read("asked").splitlines()           # --say: at the start and right after the panel leaves, not from then on
-                        self.assertEqual((asked[0], asked[-1]), ("--wanted --say", "--wanted "))
+                        self.assertEqual((asked[:2], asked[-1]), (["--wanted --say"] * 2, "--wanted "))
                         assert self.loop
                         self.loop.send_signal(signal.SIGTERM)
                         self.assertEqual(self.loop.wait(timeout=10), 143)
@@ -459,6 +459,12 @@ class ImageTest(test_sync.FakeServers):
             self.assertLess(time.monotonic(), deadline, self.docker("logs", box))
             time.sleep(0.2)
 
+    def stop_box(self, box: str) -> None:
+        started = time.monotonic()
+        self.docker("stop", "-t", "60", box)
+        self.assertLess(time.monotonic() - started, 30)
+        self.assertEqual(self.docker("inspect", "-f", "{{.State.ExitCode}}", box), "143")
+
     def test_the_loop(self) -> None:
         box = self.start_box("box")
         self.wait_for(box, "No config.toml in /config yet.")
@@ -470,10 +476,7 @@ class ImageTest(test_sync.FakeServers):
         self.assertIn("Displays", [n["name"] for n in test_sync.FakeUniFi.state["onets"]])
         self.assertIn("Dry run", self.docker("exec", box, "/app/entrypoint.sh", "--only", "names"))
         self.assertNotIn("FAIL", self.docker("exec", box, "/app/entrypoint.sh", "--check", "--only", "vlans"))
-        started = time.monotonic()
-        self.docker("stop", "-t", "60", box)
-        self.assertLess(time.monotonic() - started, 30)
-        self.assertEqual(self.docker("inspect", "-f", "{{.State.ExitCode}}", box), "143")
+        self.stop_box(box)
 
     def test_the_panel(self) -> None:
         # Its certificate needs the base image's openssl; the page answers, the runs are its own, and it stops with the container.
@@ -486,10 +489,7 @@ class ImageTest(test_sync.FakeServers):
         page = self.docker("exec", box, "python", "-c", "import ssl, urllib.request as u; print(u.urlopen("
                            f"'https://127.0.0.1:{PORT}/', context=ssl._create_unverified_context()).read().decode())")
         self.assertEqual(page, PANEL[1].read_text().strip())
-        started = time.monotonic()
-        self.docker("stop", "-t", "60", box)
-        self.assertLess(time.monotonic() - started, 30)
-        self.assertEqual(self.docker("inspect", "-f", "{{.State.ExitCode}}", box), "143")
+        self.stop_box(box)
 
     def test_as_root(self) -> None:
         # A host's console can be root's, and a new volume too: the files are written as the runs' user.

@@ -181,7 +181,7 @@ async function act(name,run){
 // ---- times
 const at=t=>new Date(t*1000), clock=t=>at(t).toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"});
 const now=()=>Date.now()/1000+skew, date=t=>at(t).toDateString();
-function day(t){return date(t)===date(now())?"Today":date(t)===date(now()-86400)?"Yesterday":
+function day(t){const y=at(now());y.setDate(y.getDate()-1);return date(t)===date(now())?"Today":date(t)===y.toDateString()?"Yesterday":
  at(t).toLocaleDateString([],{weekday:"long",day:"numeric",month:"long"})}
 const when=t=>date(t)===date(now())?clock(t):`${day(t)} ${clock(t)}`;
 const took=s=>n1(Math.max(1,Math.round(s||0)),"second");
@@ -231,7 +231,7 @@ function over(){
 function jobState(j,r){
  const its=(r?.changes||[]).filter(c=>c.job===j&&(!r.applied||c.left));
  const unknown=!r||!r.planned||((r.not_done||[]).includes(j)&&!its.length)||!r.jobs.includes(j);
- const told=j==="wifi"?(r?.notes||[]).filter(x=>x.startsWith("Wi-Fi '")):[];      // it only tells
+ const told=j==="wifi"?(r?.notes||[]).filter(x=>x.startsWith("Wi-Fi '")&&!/\([0-9a-f]{2}(:[0-9a-f]{2}){5}\): /.test(x)):[];      // it only tells; one with a MAC is of a device called so
  return !(j in st.jobs)?["off","Not checked",""]:!st.jobs[j]?["off","Off","Switch it on in Advanced"]:unknown?[r?.kind==="failed"?"bad":"off","Not checked",st.only.includes(j)?"":"SYNC_ARGS has --only without it"]:
   its.length?["warn",`${its.length} ${its.some(c=>c.left)?"not made":"waiting"}`,its.slice(0,5).map(c=>`<div>${esc(c.text)}</div>`).join("")+(its.length>5?`<div class="mute">and ${its.length-5} more</div>`:"")]:(r.beyond||[]).includes(j)?["warn",r.applied||r.kind==="failed"?"Not made":"Waiting",""]:      // past those the panel keeps
   told.length?["warn",`${told.length} to check`,told.map(x=>`<div>${esc(x)}</div>`).join("")]:["ok","In sync",""]}
@@ -304,30 +304,30 @@ const PAGES=[null,
   if(o&&!open.opn)return `<h1>Connect OPNsense</h1>${result([["Address",esc(host(o.url))],cert(o.certificate,"OPNsense"),["Key",`<span class="ok">Accepted</span>`,"Not shown again."]])}${foot("Continue","next",{back:false,x:button("Change","redo-opn")})}`;
   return `<h1>Connect OPNsense</h1><p class="mute">The key comes from System &gt; Access &gt; Users, in the user's API keys. Its user needs Services: Dnsmasq DNS/DHCP: Settings, Interfaces: VLAN and, for aliases, Firewall: Alias: Edit.</p>${field("opnsense.url","Address","",{ph:"https://192.168.1.1"})}${field("opnsense.key","API key","",{pw:1})}${field("opnsense.secret","API secret","",{pw:1})}${rest()}${HTTP()}${foot("Connect","try-opn",{back:!!o})}`},
  ()=>{const u=done().unifi;
-  if(u&&!open.unifi)return `<h1>Connect UniFi</h1>${result([["Address",esc(host(u.url))],cert(u.certificate,"UniFi"),[u.key&&u.admin?"Key and admin":u.key?"Key":"Admin",`<span class="ok">Accepted</span>`,"Not shown again."],...(u.sites.length>1?[]:[["Site",esc(u.sites[0][1])]])])}${u.sites.length>1?`<div class="f"><label for="site">Site</label><select id="site">${u.sites.map(([r,n])=>`<option value="${esc(r)}" ${r===(err.error&&V.site||u.site)?"selected":""}>${esc(n)}</option>`).join("")}</select></div>`:""}${rest()}${foot("Continue","next",{x:button("Change","redo-unifi")})}`;
+  if(u&&!open.unifi)return `<h1>Connect UniFi</h1>${result([["Address",esc(host(u.url))],cert(u.certificate,"UniFi"),[u.key&&u.admin?"Key and admin":u.key?"Key":"Admin",`<span class="ok">Accepted</span>`,"Not shown again."],...(u.sites.length>1?[]:[["Site",esc(u.sites[0][1])]])])}${u.sites.length>1?`<div class="f"><label for="site">Site</label><select id="site">${u.sites.map(([r,n])=>`<option value="${esc(r)}" ${r===((err.error||busy)&&V.site||u.site)?"selected":""}>${esc(n)}</option>`).join("")}</select></div>`:""}${rest()}${foot("Continue","next",{x:button("Change","redo-unifi")})}`;
   const both=mode==="both", admin=both||mode==="admin";
-  return `<h1>Connect UniFi</h1><p class="mute">${both?"The API key stays. This local-only admin, without two-step login, does what the key can't.":admin?"Use a local-only admin without two-step login.":"The key comes from UniFi Network &gt; Integrations (before 11: Settings &gt; Control Plane &gt; Integrations) &gt; Create API Key."}</p>${both?"":field("unifi.url","Address",`UniFi OS Server uses port 11443${admin?", a self-hosted Network Application 8443":""}.`,{ph:"https://192.168.1.20:11443"})}
+  return `<h1>Connect UniFi</h1><p class="mute">${both?"The API key stays. This local-only admin, without two-step login, does what the key can't.":admin?"Use a local-only admin (Site Admin) without two-step login.":"The key comes from UniFi Network &gt; Integrations (before 11: Settings &gt; Control Plane &gt; Integrations) &gt; Create API Key."}</p>${both?"":field("unifi.url","Address",`UniFi OS Server uses port 11443, a console none${admin?", a self-hosted Network Application 8443":""}.`,{ph:"https://192.168.1.20:11443"})}
   ${admin?field("unifi.username","Username","")+field("unifi.password","Password","",{pw:1}):field("unifi.api_key","API key","",{pw:1})}
   ${both?"":`<button type="button" class="link" id="b-mode" data-do="mode" style="margin-top:8px">${admin?"Use an API key instead":"No API key? Use a local admin"}</button>`}${rest()}${HTTP()}${foot("Connect","try-unifi")}`},
  ()=>{const cards=done().opnsense.cards, p=pick, short=(p.names||p.aliases)&&!done().unifi.reads_names;p.seen=true;
   return `<h1>What to sync</h1><p class="mute" style="margin-bottom:8px">You can change this later in Advanced.</p>
   ${chk("vlans","Networks","OPNsense's VLANs become networks in UniFi, with the same names.",p.vlans)}
   ${p.vlans?`<div class="sub"><p id="cards" style="margin-top:4px;font-weight:550">Which OPNsense cards carry them?</p>${cards.length?cards.map(c=>chk("card:"+c.id,esc(c.text||c.id),c.vlans.length?esc(c.vlans.join(", ")):"",p.parents.includes(c.id),mark("parents"))).join(""):`<input type="text" id="f-cards" data-v="cards" aria-labelledby="cards" placeholder="igb1" value="${esc(V.cards)}" ${mark("parents")}>`}${why("parents")}</div>`:""}
-  ${chk("names","Names","Devices in OPNsense's Hosts get the same name in UniFi.",p.names)}
+  ${chk("names","Names","Devices in OPNsense's Hosts get the same name in UniFi; ones it hasn't seen are added.",p.names)}
   ${chk("aliases","Aliases","OPNsense aliases made from #tags in UniFi's device notes.",p.aliases)}
   ${short?ADMIN("Names and Aliases also need"):rest()}${foot("Continue","jobs",{off:short})}`},
  ()=>{const a=done().alerts||{};
   return `<h1>Alerts</h1><p class="mute">All optional. Leave a field empty to go without.</p>
   ${secretField("alerts.ntfy_url","ntfy address","A message when a run fails. Like https://ntfy.sh/your-topic.",a.ntfy)}
   ${secretField("alerts.ntfy_token","ntfy token",open["alerts.ntfy_url"]&&a.token?"A new address needs it again.":"Only for a protected topic.",a.token)}
-  <div style="margin-top:6px">${chk("joins","Also tell me about new devices","Needs the ntfy address. The message has the device's name, MAC and IP address, network and maker.",pick.joins,done().unifi.reads_names?"":"disabled")}</div>${done().unifi.reads_names?"":ADMIN("New devices also need")}
+  <div style="margin-top:6px">${chk("joins","Also tell me about new devices","Needs the ntfy address. The message has the device's name, MAC and IP address, network and maker. Sent only while changes are on.",pick.joins,done().unifi.reads_names?"":"disabled")}</div>${done().unifi.reads_names?"":ADMIN("New devices also need")}
   ${secretField("alerts.healthchecks_url","healthchecks.io ping address","Warns you when the runs stop.",a.hc)}${rest()}${HTTP()}${foot("Continue","alerts")}`},
  ()=>{
   if(!dry)return `<h1>Dry run</h1><p class="mute" role="status">${busy?"Looking at what the first run would change. This can take a minute\u2026":"It shows what the first run would change, without changing anything."}</p>${rest()}${busy?"":foot("Try it","dry-first")}`;
   const n=count(dry);
   if(dry.kind==="failed"&&!dry.limit)return `<h1 class="bad">The dry run failed</h1><p class="mute">Nothing has been changed or saved.</p><div style="margin-top:12px">${reason(dry)}</div>${rest()}${foot("Try again","dry-first")}`;
   return `<h1>${n?`The first run would make ${n1(n,"change")}`:dry.not_done?.length?"Not everything was checked":"Everything already matches"}</h1><p class="mute">Nothing has been changed yet.</p>${n?`<div class="card" style="padding:4px 16px;margin-top:14px">${changes(dry)}</div>`:""}
-  ${dry.limit?`<p class="note">${esc(dry.why)} If the list looks right, allow it for this run only.</p>`:""}
+  ${dry.limit?`<p class="note">${esc(dry.why.replace(/\.?$/,"."))} If the list looks right, allow it for this run only.</p>`:""}
   ${dry.notes.length?`<details class="plain" id="d-dry"><summary id="d-dry-s">Notes (${dry.notes.length})</summary><ul class="changes">${dry.notes.map(x=>`<li class="mute">${esc(x)}</li>`).join("")}</ul></details>`:""}
   <p style="margin-top:14px">${!st.minutes?"SYNC_INTERVAL must be a number of seconds over 0: no runs until it is.":dry.limit?`After that, runs start every ${n1(+st.minutes.toFixed(1),"minute")} and keep to the limit.`:`A run starts now, then every ${n1(+st.minutes.toFixed(1),"minute")}. With changes off, each run only shows what it would do.`}</p>
   ${rest()}${foot(dry.limit?"Allow once and turn on":"Turn on changes","finish",{x:button("Keep changes off","finish-off"),wait:"Saving\u2026"})}`}];
@@ -341,7 +341,7 @@ function begin(){               // where the setup was: the server keeps the ans
  const s=st.setup;step=!s.opnsense?1:!s.unifi?2:!s.jobs?3:!s.alerts?4:5;mode="key";open={};pick=null;choose()}
 function choose(){const s=st.setup, asked=pick?.asked, blind=pick?.blind;if(!s.unifi||!s.opnsense)return;       // asked: what the user did with its box; blind: it couldn't be ticked
  const j=s.jobs||{vlans:true,names:s.unifi.reads_names,aliases:false,parents:s.opnsense.cards.filter(c=>c.on).map(c=>c.id)};
- pick={vlans:j.vlans,names:j.names,aliases:j.aliases,parents:[...j.parents],asked,blind:!s.unifi.reads_names,joins:asked!=null?asked&&s.unifi.reads_names:s.alerts&&!blind?s.alerts.joins:s.unifi.reads_names};
+ pick={vlans:j.vlans,names:j.names,aliases:j.aliases,parents:[...j.parents],asked,blind:!s.unifi.reads_names,joins:asked!=null?asked&&s.unifi.reads_names:s.alerts?.ntfy&&!blind?s.alerts.joins:s.unifi.reads_names};
  V.cards=s.opnsense.cards.length?"":j.parents.join(", ")}
 // After UniFi or its site changed: what was ticked but not sent yet stays.
 function again(){const p=pick,c=V.cards;choose();if(p?.seen){const{vlans,names,aliases,parents,seen}=p;Object.assign(pick,{vlans,names,aliases,parents,seen});V.cards=c}}
@@ -393,6 +393,7 @@ function draw(){
  const opened=[...document.querySelectorAll("details[open][id]")].map(d=>d.id);
  let h;
  if(!ended&&st?.screen==="setup"&&(!step||(step>1&&!done().opnsense)||(step>2&&!done().unifi)))begin();     // also after a restart of the panel
+ if(!ended&&st?.screen==="setup"&&!pick)choose();         // UniFi's answer got lost, or another tab connected it
  if(ended)h=head()+end();
  else if(!st)h=`<div class="card pad gate"><h1>No connection</h1><p>${esc(err.error||"")}</p></div>`;
  else if(st.screen==="setup")h=head(`<span class="mute small">No settings are saved until the last step.</span>`)+wizard();
@@ -414,7 +415,7 @@ document.addEventListener("click",e=>{
   if(d.open==="alerts.ntfy_url"&&st.setup?.alerts?.token)open["alerts.ntfy_token"]=true;draw();$(id(d.open))?.focus();return}
  else if(d.drop){edit(d.drop,"");draw();$(id(d.drop))?.focus();return}
  else{if(d.group!==undefined){group=+d.group;tab="adv"}else tab=d.tab;err={};
-  if(tab==="adv"&&(!sets||!Object.keys(edits).length)){draw();getSettings().catch(x=>{err=x}).then(draw);return}}
+  if(tab==="adv"&&(!sets||!Object.keys(edits).length)){draw();getSettings().catch(x=>{if(x.status===401)return load().catch(()=>{});err=x}).then(draw);return}}
  draw();if(hit)$("r"+hit)?.scrollIntoView({block:"center"})});
 document.addEventListener("submit",e=>e.preventDefault());         // Enter clicks the form's main button
 document.addEventListener("input",e=>{const t=e.target,d=t.dataset;
@@ -432,9 +433,9 @@ addEventListener("beforeunload",e=>{if(Object.keys(edits).length)e.preventDefaul
 const seen=()=>JSON.stringify([{...st,now:0},lost,tab==="over"?Math.floor(now()/60):date(now())]);
 async function follow(){
  if(!document.hidden&&!busy&&!ended&&(!st||st.screen==="panel")){
-  const first=!st;
+  const first=!st, was=lost;
   try{await load();if(first)err={}}catch(e){if(e.error===undefined)throw e;lost=true}
-  if(!busy&&st&&(st.screen!=="panel"||(tab!=="adv"&&seen()!==drawn)))draw()}
+  if(!busy&&st&&(st.screen!=="panel"||(tab!=="adv"?seen()!==drawn:lost!==was)))draw()}
  setTimeout(follow,st?.running?1500:6000)}
 load().catch(e=>{if(e.error===undefined)throw e;err=e}).then(()=>{draw();setTimeout(follow,1500)});
 </script>

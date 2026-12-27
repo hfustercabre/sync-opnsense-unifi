@@ -423,8 +423,12 @@ def not_taken(err: ApiError) -> bool:
     return err.status in NOT_TAKEN and not isinstance(err, LoginError)
 
 
-class NotReadBack(ApiError):
-    """UniFi said ok to a change, and the look at the result failed. No status: that look's 404 is no refusal (not_taken)."""
+class Taken(ApiError):
+    """UniFi said ok to a change, and something is wrong after it: the run fails, but the change is made."""
+
+
+class NotReadBack(Taken):
+    """The look at the result failed. No status: that look's 404 is no refusal (not_taken)."""
 
     def __init__(self, err: ApiError):
         super().__init__(f"UniFi took a network's change, but it couldn't be checked: {err}")
@@ -1171,8 +1175,8 @@ class UniFiClassic:
             may_differ |= {"dhcpdv6_enabled"} - after.keys()
         odd = sorted(k for k in (before.keys() | after.keys()) - may_differ if before.get(k) != after.get(k))
         if odd:
-            raise ApiError(f"UniFi: renaming the network to '{name}' changed more than its name ({', '.join(odd)}): "
-                           "check it in UniFi")
+            raise Taken(f"UniFi: renaming the network to '{name}' changed more than its name ({', '.join(odd)}): "
+                        "check it in UniFi")
 
     def port_profiles(self) -> list[dict[str, Any]]:
         # Settings > Profiles > Ethernet Ports; the networks are named by the classic API's ids.
@@ -3406,6 +3410,8 @@ def apply(plan: Plan, opn: OPNsense, classic: UniFiClassic, nets_api: Any, direc
             a.made = made
     except BaseException as exc:
         first = exc
+        if isinstance(exc, Taken):
+            a.made = True
         if isinstance(exc, (Refused, NotSent)):      # nothing saved yet: no reload
             touched.discard(fresh)
         raise
@@ -5260,12 +5266,12 @@ def run(cfg: dict, jobs: list[str], *, do_apply: bool, force: bool,
     stops = stops if stops is not None else []
     ok_text = ok_text if ok_text is not None else []
     not_done = not_done if not_done is not None else []
+    report = report if report is not None else {}
 
     def stop(msg: str) -> int:
         say(msg)
         stops.append("; ".join([msg.rstrip("."), *not_done]) if not_done else msg)
-        if report is not None:
-            report["stop"] = stops[-1]
+        report["stop"] = stops[-1]
         return 2
 
     check_jobs(jobs)
@@ -5282,8 +5288,7 @@ def run(cfg: dict, jobs: list[str], *, do_apply: bool, force: bool,
     opn, classic, official = build_clients(cfg)
     nets_api = official or classic
     total = Plan()
-    if report is not None:
-        report.update(jobs=list(jobs), plan=total, not_done=total.not_done, planned=False)
+    report.update(jobs=list(jobs), plan=total, not_done=total.not_done, planned=False)
     ntfy = None
     if official:                                  # unifi.site may be the site's name or id; a wrong one stops here
         classic.site = official.short_name()
@@ -5370,6 +5375,8 @@ def run(cfg: dict, jobs: list[str], *, do_apply: bool, force: bool,
                              or setting(vlans_cfg, "vlans", "default_name") == "rename")
             total.add(plan_networks(opn, official, nets, vlans_cfg, classic_nets, use.of, exclude, opn_vlans()))
             total.notes += excluded_changed(exclude, nets, total, opn_tags)
+            if setting(vlans_cfg, "vlans", "delete_unused") and "clients" in kept and cut_short(kept["known clients"]):
+                total.not_done.append("vlans")          # it asked what uses a network: none is deleted
         except ApiError as err:
             with_left_out(err)
             raise
@@ -5379,6 +5386,7 @@ def run(cfg: dict, jobs: list[str], *, do_apply: bool, force: bool,
         clients, not_stored = clients_now()
         if not hosts:
             total.notes.append("OPNsense has no Dnsmasq Hosts entries; no names to copy")
+            total.not_done.append("names")
         else:
             use_groups = setting(names_cfg, "names", "create_missing") or setting(names_cfg, "names", "clear_names")
             names_plan = plan_names_to_unifi(hosts, clients, usergroups() if use_groups else [], names_cfg,
@@ -5455,8 +5463,7 @@ def run(cfg: dict, jobs: list[str], *, do_apply: bool, force: bool,
     cut = cut_short(kept.get("known clients", []))
     if cut:                                         # they hold back what a client missing from the list would need
         total.not_done += [j for j in ("names", "aliases", "joins") if j in jobs and j not in total.not_done]
-    if report is not None:
-        report["planned"] = True
+    report["planned"] = True
     for n in total.notes:
         say(f"note: {printable(n)}")
     if not total.actions:
@@ -5508,8 +5515,7 @@ def run(cfg: dict, jobs: list[str], *, do_apply: bool, force: bool,
     if not do_apply:
         ok_text.append(f"ok: dry run, {len(total.actions)} change(s) not made{forced}")
         return done("Dry run. Re-run with --apply to make these changes.")
-    if report is not None:
-        report["applied"] = True
+    report["applied"] = True
     try:
         apply(total, opn, classic, nets_api, direction, ntfy)
     except ApiError as err:

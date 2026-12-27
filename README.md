@@ -302,8 +302,8 @@ Notes:
 ### Container image
 
 `ghcr.io/hfustercabre/sync-opnsense-unifi`, for amd64 and arm64: the official Python image with the script, as user
-65534 (`nobody`). It needs no privileges, only the volume `/config`, and port 8443 for its [panel](#the-panel)
-(Docker: `-p 8443:8443`; another host port works too, say when a self-hosted UniFi application has 8443).
+65534 (`nobody`). It needs no privileges, only the volume `/config`, and port 8443 for its [panel](#the-panel) (Docker:
+`-p 8443:8443`; another host port works too, for example when a self-hosted UniFi application has 8443).
 
 | Tag | What |
 |---|---|
@@ -345,12 +345,15 @@ now, a pause, and under Advanced every setting of `config.toml`, whether runs ma
   everyone together; "Forgot it" still gets in.
 - A pause also holds while the panel is off or can't start: it is the file `/config/paused`.
 - "Dry run", "Check changes" and the setup's dry run send no alert and no ping; "Run now" does, like a scheduled run.
+  With changes off there is no "Dry run" button: "Run now" is then a dry run, with alerts.
 - "Check changes" doesn't test whether the keys may write: after switching a job on, run `--check` in the container.
-- "Make these changes" on Overview makes the waiting changes once, also while changes are off.
+- "Make these changes" on Overview runs once with changes on, also while changes are off; it looks again, so it can make
+  more or other changes than listed.
 - Before you turn changes on, back up both servers ([First real run](#first-real-run)).
 - Password forgotten: "Forgot it" prints a new code in the container's log. Anyone who can read that log can set the
-  password. If you delete `/config/panel.json`, also delete the `panel.crt` and `panel.key` the panel made (or they
-  aren't renewed), set `PANEL=on` if there is a `config.toml` (or the panel stays off), and restart the container.
+  password. If you delete `/config/panel.json`, or it was broken when a new password was set, also delete the
+  `panel.crt` and `panel.key` the panel made (or they aren't renewed), set `PANEL=on` if there is a `config.toml` (or
+  the panel stays off), and restart the container.
 - Keys, passwords, tokens and alert addresses are never shown again. The ones typed in the panel are kept in `sync.env`
   in plain text, as the runs need them.
 - Saving keeps the old files as `config.toml.panel.bak` and `sync.env.panel.bak`, each until the panel changes that file
