@@ -1557,15 +1557,10 @@ class Finish(Steps):
         self.setup.finish({"apply": True})
         self.assertEqual(s.read_env_file(str(panel.ENV_FILE))["SYNC_ARGS"], "--apply --only vlans")
 
-    def test_sync_args_of_the_container_stay_there(self):
-        for args, apply in (("--app", True), ("--apply --only vlans", True), ("", False)):
-            with self.subTest(args=args), mock.patch.dict(os.environ, {"SYNC_ARGS": args}):
-                self.answered()
-                self.setup.finish({"apply": apply})
-                self.assertFalse(s.read_env_file(str(panel.ENV_FILE)).get("SYNC_ARGS"))
-                panel.CONFIG.unlink()
-        for args, apply, old, want in (("", False, "--apply --only vlans", ""), ("", False, "--only vlans", "--only vlans"),
-                                       ("--apply", True, "--only vlans", "--only vlans"), ("--apply", True, "--apply", "--apply")):
+    def test_with_sync_args_on_the_container_sync_env_gets_the_answer(self):
+        # Its own other words stay, the container's don't come in: so it still holds once the container's is gone.
+        for args, apply, old, want in (("--app", True, "", "--apply"), ("--apply --only names", True, "--only vlans", "--apply --only vlans"),
+                                       ("", False, "--apply --only vlans", "--only vlans"), ("--only names", False, "", "")):
             with self.subTest(args=args, old=old), mock.patch.dict(os.environ, {"SYNC_ARGS": args}):
                 panel.ENV_FILE.write_text(f"SYNC_ARGS={old}\n")
                 self.answered()

@@ -867,7 +867,8 @@ class Settings:
 
     @staticmethod
     def _sync_args(apply: bool) -> str:
-        words = [w for w in sync.sync_args_words(variable("SYNC_ARGS")) if w != "--apply"]
+        """sync.env's own line with --apply or without; one set on the container stays there."""
+        words = [w for w in sync.sync_args_words(env_file().get("SYNC_ARGS", "")) if w != "--apply"]
         if applies(" ".join(words)):
             raise Bad("SYNC_ARGS in sync.env has a shortened --apply (like --app): write it out, or take it out there.", "run.apply")
         return " ".join(["--apply", *words] if apply else words)
@@ -1142,10 +1143,7 @@ class Setup:
             if "SYNC_ARGS" in os.environ and applies(os.environ["SYNC_ARGS"]) != apply:
                 raise Bad(f"SYNC_ARGS is set on the container and wins: changes stay {'off' if apply else 'on'}. "
                           "Change it there first.")
-            if "SYNC_ARGS" not in os.environ:       # else the container's wins, and says the same
-                env["SYNC_ARGS"] = Settings._sync_args(apply)
-            elif not apply and applies(env_file().get("SYNC_ARGS", "")):
-                env["SYNC_ARGS"] = ""               # changes stay off once the container's is gone
+            env["SYNC_ARGS"] = Settings._sync_args(apply)
             old = env_checked()[0] or sync.env_text({})
             write_file(ENV_FILE, edit_env(old, env), keep=True)
             write_file(CONFIG, text, 0o644)
