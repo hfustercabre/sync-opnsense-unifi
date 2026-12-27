@@ -232,12 +232,19 @@ const CASES = {
         assert.equal(page.find("f-joins").checked, box.checked);
       }
     }
+    await page.type({pick: "joins"}, "", "change", untick);
+    for (let i = 0; i < 3; i++) await page.click({do: "back"});
+    await page.click({do: "redo-opn"});
+    await page.click({do: "try-opn"});              // another OPNsense: what to sync is asked again, this isn't
+    for (const button of ["next", "next", "jobs"]) await page.click({do: button});
+    assert.ok(!page.find("f-joins").checked);
+    await page.type({pick: "joins"}, "", "change", tick);
     await page.click({do: "back"});
     await page.click({do: "back"});
     answers["setup/site"] = ({site}) => { Object.assign(answers.state.setup.unifi, {site, reads_names: false}); return {}; };
     page.find("site").value = "default";
     await page.click({do: "next"});
-    await page.type({pick: "aliases"}, "", "change", untick);
+    for (const pick of ["names", "aliases"]) await page.type({pick}, "", "change", untick);
     await page.click({do: "jobs"});
     assert.ok(!page.find("f-joins").checked);       // ticked by hand, but the names there can't be read
   },

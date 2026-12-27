@@ -7626,8 +7626,9 @@ class RefusedChanges(Shapes):
             raise KeyboardInterrupt
         with mock.patch.object(s, "run", run), mock.patch.object(s, "send_alerts") as sent, self.assertRaises(KeyboardInterrupt):
             self.go("--report-fd", str(write))
+        os.set_blocking(read, False)                # without a report: an error, no wait for one
         with os.fdopen(read, encoding="utf-8") as f:
-            self.assertEqual(json.load(f), {"planned": True, "applied": True})
+            self.assertEqual(json.load(f), {"planned": True, "applied": True, "stop": "Stopped by Ctrl-C."})
         self.assertFalse(sent.called)
 
     def test_the_report_names_the_jobs_not_done(self):

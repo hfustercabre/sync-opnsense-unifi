@@ -337,13 +337,12 @@ function wizard(){
  return `<p class="phase">Step ${step} of 5</p><div class="wiz"><ol class="steps" aria-label="Steps">${[1,2,3,4,5].map(i=>`<li class="${i<step?"done":i===step?"now":""}" ${i===step?'aria-current="step"':""}><span class="dot" aria-hidden="true">${i<step?"\u2713":i}</span><span><b>${STEPS[i]}</b>${i<step?`<small>${esc(answer(i))}</small>`:""}</span></li>`).join("")}</ol><form class="card pad">${PAGES[step]()}</form></div>`}
 function begin(){               // where the setup was: the server keeps the answers until its end
  const s=st.setup;step=!s.opnsense?1:!s.unifi?2:!s.jobs?3:!s.alerts?4:5;mode="key";open={};pick=null;choose()}
-function choose(){const s=st.setup;if(!s.unifi||!s.opnsense)return;
+function choose(){const s=st.setup, asked=pick?.asked;if(!s.unifi||!s.opnsense)return;       // asked: what the user did with its box
  const j=s.jobs||{vlans:true,names:s.unifi.reads_names,aliases:false,parents:s.opnsense.cards.filter(c=>c.on).map(c=>c.id)};
- pick={vlans:j.vlans,names:j.names,aliases:j.aliases,parents:[...j.parents],joins:s.alerts?s.alerts.joins:s.unifi.reads_names};
+ pick={vlans:j.vlans,names:j.names,aliases:j.aliases,parents:[...j.parents],asked,joins:asked!=null?asked&&s.unifi.reads_names:s.alerts?s.alerts.joins:s.unifi.reads_names};
  V.cards=s.opnsense.cards.length?"":j.parents.join(", ")}
 // After UniFi or its site changed: what was ticked but not sent yet stays.
-function again(){const p=pick,c=V.cards;choose();if(p?.asked!=null){pick.asked=p.asked;pick.joins=p.asked&&st.setup.unifi.reads_names}
- if(p?.seen){const{vlans,names,aliases,parents,seen}=p;Object.assign(pick,{vlans,names,aliases,parents,seen});V.cards=c}}
+function again(){const p=pick,c=V.cards;choose();if(p?.seen){const{vlans,names,aliases,parents,seen}=p;Object.assign(pick,{vlans,names,aliases,parents,seen});V.cards=c}}
 const send=(...ks)=>Object.fromEntries(ks.map(k=>[k.split(".")[1],V[k]||""]));
 
 // ---- what the buttons do

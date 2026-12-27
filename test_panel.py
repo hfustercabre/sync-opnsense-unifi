@@ -154,6 +154,8 @@ class Keys(unittest.TestCase):
                 (("failed", [], "x"), result(-15, ["x"], stopping=True, planned=False)),
                 (("failed", [], "no"), result(-15, ["error: no"], stopping=True)),
                 (("failed", [], "9 deletions."), result(-15, ["x"], stopping=True, stop="9 deletions.")),
+                (("failed", [shown, shown | {"left": 1}], "Stopped by Ctrl-C."),
+                 result(-2, ["x"], stopping=True, changes=[done, left], applied=True, stop="Stopped by Ctrl-C.")),
                 (("failed", [], "The run took over 5 minutes and was stopped."), result(-15, ["Done."], late=True)),
                 (("failed", [], "The run compared nothing: look at SYNC_ARGS."), result(planned=False))):       # --version, say
             self.assertEqual((got["kind"], got["changes"], got["why"]), want)
