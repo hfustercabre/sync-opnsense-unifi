@@ -5,6 +5,8 @@ versions: [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-28
+
 ### Added
 
 - A panel in the container image, at port 8443: a guided setup in the browser, what its runs did (up to 90 days), runs
@@ -598,7 +600,8 @@ First release. Tested against fake servers only, not yet against a real OPNsense
 - `install.sh`: installs a release, checked against `SHA256SUMS`, as an LXC systemd timer, a
   Docker Compose service, or an OPNsense cron job.
 
-[Unreleased]: https://github.com/hfustercabre/sync-opnsense-unifi/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/hfustercabre/sync-opnsense-unifi/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/hfustercabre/sync-opnsense-unifi/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/hfustercabre/sync-opnsense-unifi/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/hfustercabre/sync-opnsense-unifi/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/hfustercabre/sync-opnsense-unifi/compare/v0.3.2...v0.4.0
