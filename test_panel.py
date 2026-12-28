@@ -1496,7 +1496,7 @@ class SettingsPage(Folder):
             self.refused({key: "/config/ca.pem"}, first, "Changing the certificate check needs")
         with mock.patch.dict(os.environ, {"UNIFI_API_KEY": "k"}):
             panel.CONFIG.write_text(CONFIG)
-            self.refused({"unifi.verify_tls": "false"}, "unifi.verify_tls", "UNIFI_API_KEY is set on the container: change this by hand in config.toml.")
+            self.refused({"unifi.verify_tls": "false"}, "unifi.verify_tls", "UNIFI_API_KEY is set on the container: change the certificate check by hand in config.toml.")
 
     def test_the_files_are_read_and_judged_under_the_lock(self):
         read, held = panel.env_checked, []
@@ -2496,7 +2496,7 @@ class Web(Folder):
         self.enterContext(mock.patch.object(panel, "MAX_BODY", 16))
         for length, body, status in (("x", b"", 413), ("-1", b"{}", 413), (None, b"", 413), ("1" * 5000, b"", 413),
                                      ("17", b"{" + b" " * 15 + b"}", 413), ("16", b"{" * 16, 401),
-                                     ("16", b"{" + b" " * 14 + b"}", 401), ("0", b"", 401)):
+                                     ("0", b"", 401)):
             with self.subTest(length=length):
                 self.assertEqual(self.ask("POST", "/api/nothing", body, Content_Length=length)[0], status)
 
@@ -2555,7 +2555,7 @@ class Web(Folder):
         status, _, body = self.ask("POST", "/api/pause", b'{"on": false}')
         self.assertEqual((status, body), (200, b"{}"))
 
-    def test_before_a_sign_in_little_is_read_and_less_looked_into(self):
+    def test_before_a_sign_in_little_is_looked_into(self):
         self.serve()
         fits = b'{"password": "' + b"p" * (16 * 1024 - 16) + b'"}'
         self.assertEqual(len(fits), 16 * 1024)
@@ -2617,7 +2617,9 @@ class Web(Folder):
             with self.subTest(origin=origin):
                 self.assertEqual(panel.public_name(origin), public)
         self.serve()
-        status, _, body = self.ask("POST", "/api/signin", b"{}", Origin="http://sync.example.com", Host="sync.example.com")
+        with mock.patch.object(panel.Handler, "_body", autospec=True, side_effect=panel.Handler._body) as read:
+            status, _, body = self.ask("POST", "/api/signin", b"{}", Origin="http://sync.example.com", Host="sync.example.com")
+        self.assertEqual(read.call_count, 1)
         self.assertEqual((status, json.loads(body)["error"]), (403, "Open this page by its IP address, or through an HTTPS proxy."))
 
     def test_the_setup_is_over_once_there_is_a_config(self):

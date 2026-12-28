@@ -44,8 +44,13 @@ function open(answers, protocol = "https:", kept = {}) {          // kept: what 
     const status = answer.status || 200;
     return {ok: status < 400, status, json: async () => { if (answer === "no JSON" || answer.raw) throw new SyntaxError("no JSON"); return answer; }};
   };
-  new Function("document", "fetch", "location", "setTimeout", "addEventListener", "localStorage", src)(
-    document, fetch, {protocol}, (f, ms) => timers.push([f, ms]), (name, f) => { handlers[name] = f; }, localStorage);
+  const names = {document, fetch, location: {protocol}, setTimeout: (f, ms) => timers.push([f, ms]),
+    addEventListener: (name, f) => { handlers[name] = f; }, localStorage};
+  if (kept === null) {                              // a browser that blocks it: already its name throws
+    delete names.localStorage;
+    Object.defineProperty(globalThis, "localStorage", {configurable: true, get() { throw new Error("SecurityError"); }});
+  }
+  new Function(...Object.keys(names), src)(...Object.values(names));
   const settle = async () => { for (let i = 0; i < 30; i++) await new Promise(r => setImmediate(r)); };
   const page = {
     answers, calls, sessions, kept, find, settle, sent: what => calls.filter(c => c[0] === what).map(c => c[1]),
@@ -119,6 +124,13 @@ const CASES = {
       assert.deepEqual(page.sessions.slice(-2), ["abc", undefined]);
       if (kept) assert.deepEqual(kept, {});
     }
+    {
+      const answers = {state: {screen: "signin"}, history: entries, signin() { answers.state = state(run()); return {session: "abc"}; }};
+      const page = await open(answers, "https:", Object.freeze({panel: "old"}));       // keeps what it has, and no more
+      await page.type({v: "password"}, "p".repeat(12));
+      await page.press("Sign in");
+      assert.deepEqual(page.sessions.slice(1), ["old", "abc", "abc"]);
+    }
     const back = await open({state: state(run()), history: entries}, "https:", {panel: "abc"});
     assert.deepEqual(back.sessions, ["abc", "abc"]);
     for (const other of ["schl\u00fcssel \u2713", "a\nb"]) {        // left there by something else: in a header it would stop every request
@@ -158,7 +170,6 @@ const CASES = {
   async "a new password signs in too"() {
     const answers = {state: {screen: "password", new: true}, password() { answers.state = setup(); return {session: "abc"}; }};
     const page = await open(answers);
-    assert.match(page.find("f-code").tag, / placeholder="XXXX-XXXX-XXXX"/);
     await page.type({v: "code"}, "AAAA-AAAA-AAAA");
     for (const key of ["password", "again"]) await page.type({v: key}, "p".repeat(12));
     await page.press("Continue");
@@ -612,6 +623,7 @@ const CASES = {
     await page.click({do: "forgot"});
     await page.click({do: "code"});
     assert.match(page.text, /Done, look at the log/);
+    assert.match(page.find("f-code").tag, / placeholder="XXXX-XXXX-XXXX"/);
     await page.type({v: "code"}, "ABCD-EFGH-JKMN");
     await page.type({v: "password"}, "one");
     await page.type({v: "again"}, "two");

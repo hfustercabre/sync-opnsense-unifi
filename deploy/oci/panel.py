@@ -68,7 +68,7 @@ SLOW_ALL = 50                       # the same for all addresses together: one d
 KEEP_DAYS, KEEP_BYTES = 90, 4 * 1024 * 1024
 RUN_TIME, STOP_TIME = 300, 90       # as entrypoint.sh's timeout
 CERT_DAYS, CERT_RENEW = 825, 30
-MAX_BODY, MAX_OPEN, MAX_HEAD = 256 * 1024, 16 * 1024, 64 * 1024     # bytes: signed in, before that, and of the headers
+MAX_BODY, MAX_OPEN, MAX_HEAD = 256 * 1024, 16 * 1024, 64 * 1024     # bytes: the most read of a body, looked into before a sign-in, and of the headers
 OPEN = "code", "password", "signin"                         # what needs no sign-in
 SESSION = "X-Panel-Session"         # a header, not a cookie: browsers send those to every app on this host, whatever its port
 LOCAL_NAMES = ".local", ".lan", ".home", ".internal", ".home.arpa", ".localdomain", ".localhost"    # no website has one
@@ -109,7 +109,7 @@ GROUPS: tuple[tuple[str, tuple[Field, ...]], ...] = (
         ("opnsense.key", "OPNsense API key", "", "secret", ()),
         ("opnsense.secret", "OPNsense API secret", "", "secret", ()),
         ("opnsense.verify_tls", "Check OPNsense's certificate",
-         "Turning it off, or another CA file, needs the key and secret again.", "tls", ()),
+         "Changing it to anything but Yes needs the key and secret again.", "tls", ()),
         ("unifi.url", "UniFi address",
          "A new address needs the key and local admin again, whichever are set. With http they go unencrypted.", "text", ()),
         ("unifi.site", "UniFi site", "Its short name, like default.", "text", ()),
@@ -118,7 +118,7 @@ GROUPS: tuple[tuple[str, tuple[Field, ...]], ...] = (
          "secret", ()),
         ("unifi.password", "UniFi local admin's password", "", "secret", ()),
         ("unifi.verify_tls", "Check UniFi's certificate",
-         "Turning it off, or another CA file, needs the key and local admin again, whichever are set.", "tls", ()),
+         "Changing it to anything but Yes needs the key and local admin again, whichever are set.", "tls", ()),
         ("unifi.unifi_os", "UniFi's kind", "Only for a sign-in without a key.", "pick",
          (("auto", "Ask the server"), ("true", "UniFi OS"), ("false", "Self-hosted application"))))),
     ("Networks", (
@@ -519,8 +519,8 @@ class Door:
         return True
 
     def set_password(self, code: str, password: str, address: str) -> str:
-        """With a code from the log; the session of who set it. All others end. Wrong codes have no limit: it would
-        let anyone use them up, and the code is too long to be found by trying."""
+        """With a code from the log; the session of who set it. All others end. Wrong codes have no limit: with one,
+        anyone could use a code up, and it is too long to be found by trying."""
         if len(password) < PASSWORD_MIN:
             raise Bad(f"At least {PASSWORD_MIN} characters.", "password")
         if len(password) > 1000:
@@ -927,13 +927,13 @@ class Settings:
         return sync.setting(its, section, name) if isinstance(its, dict) else None
 
     @staticmethod
-    def _variable(cfg: dict[str, Any], key: str, kept: dict[str, str] | None = None) -> tuple[str, str | None]:
-        """The variable a secret is or would be in, and its value (sync.env's from kept, or as it is now); None: none."""
+    def _variable(cfg: dict[str, Any], key: str, kept: dict[str, str]) -> tuple[str, str | None]:
+        """The variable a secret is or would be in, and its value (sync.env's from kept); None: none."""
         value = Settings._value(cfg, key)
         if isinstance(value, str) and value.startswith("env:"):
             if not sync.ENV_KEY_RE.fullmatch(name := value[4:]):       # sync.env can't hold it
                 return VARIABLES[key], None
-            return name, (variable(name) if kept is None else os.environ.get(name, kept.get(name))) or None
+            return name, os.environ.get(name, kept.get(name)) or None
         return VARIABLES[key], value or None
 
     @staticmethod
@@ -956,7 +956,7 @@ class Settings:
     def show(self) -> dict[str, Any]:
         """Every setting, but of a secret only whether it is set."""
         cfg = self.config()
-        env_checked()                               # else all that it holds would show as not set
+        _, kept = env_checked()                     # Bad: else all that it holds would show as not set
         minutes = self.runner.minutes()
 
         def one(field: Field) -> dict[str, Any]:
@@ -969,7 +969,7 @@ class Settings:
             if key == "run.minutes":
                 return out | {"value": f"{round(minutes, 3):.10g}" if minutes else ""}
             if kind == "secret":
-                return out | {"set": self._variable(cfg, key)[1] is not None}
+                return out | {"set": self._variable(cfg, key, kept)[1] is not None}
             value = self._value(cfg, key)
             if key in ("opnsense.url", "unifi.url") and "@" in str(value):
                 value = ""                          # a password in it, which the runs refuse: never sent
@@ -1048,7 +1048,7 @@ class Settings:
                         if self._value(cfg, secret_key) != f"env:{locked}":
                             raise Bad(self._where(cfg, secret_key, locked), key)
                         where = "sync.env" if str(self._value(cfg, key)).startswith("env:") else "config.toml"
-                        raise Bad(f"{locked} is set on the container: change {'this' if tls else 'the address'} by hand in {where}.", key)
+                        raise Bad(f"{locked} is set on the container: change {'the certificate check' if tls else 'the address'} by hand in {where}.", key)
                     raise Bad(f"{'Changing the certificate check' if tls else 'A new address'} needs "
                               f"\u201c{FIELDS[secret_key][1]}\u201d again.", secret_key)
 
@@ -1572,6 +1572,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not self._from_here():
                 raise Bad("Not from this page.", status=403)
             if public_name(self.headers.get("Origin") or ""):
+                with contextlib.suppress(Bad):
+                    self._body(0)                   # read, or the answer can get lost
                 raise Bad("Open this page by its IP address, or through an HTTPS proxy.", status=403)
             what = self.path.removeprefix("/api/")
             self._act(what, self._body(MAX_BODY if self._signed_in() else MAX_OPEN if what in OPEN else 0))
@@ -1590,7 +1592,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             raise Bad("Sign in first.", status=401)
 
     def _act(self, what: str, given: dict[str, Any]) -> None:
-        """What is asked for. Without a sign-in only what is in OPEN is, and one can end while the body is on its way."""
+        """Does what is asked for: without a sign-in only what is in OPEN. A sign-in can end while the body is on its way."""
         door = self.panel.door
         text = {k: v if isinstance(v := given.get(k), str) else "" for k in ("code", "password")}
         if what == "code":                          # forgotten, or the last one is over
