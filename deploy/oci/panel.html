@@ -157,11 +157,11 @@ let gate="", err={}, busy="", drawn="";
 
 // The sign-in: kept for this address and port alone, where a cookie would go to every app on this host.
 let mine="";                                                 // in a browser that keeps nothing: until the page is closed
-const session=()=>{try{return localStorage.getItem("panel")||mine}catch{return mine}};
-const signed=s=>{mine=s;try{if(s)localStorage.setItem("panel",s);else localStorage.removeItem("panel")}catch{}};
+const session=()=>{let s=mine;try{s=mine||localStorage.getItem("panel")||""}catch{}return /^[\w-]*$/.test(s)?s:""};      // else no request could be sent
+const signed=s=>{try{if(s)localStorage.setItem("panel",s);else localStorage.removeItem("panel");mine=""}catch{mine=s}};
 
 async function api(what,body){
- let r;const headers={};if(session())headers["X-Panel-Session"]=session();
+ let r;const s=session(),headers=s?{"X-Panel-Session":s}:{};
  try{r=await fetch("/api/"+what,body===undefined?{cache:"no-store",headers}:{method:"POST",headers:{...headers,"Content-Type":"application/json"},body:JSON.stringify(body)})}
  catch{throw{error:"The panel doesn't answer. Is the container running?",field:""}}
  let d={};try{d=await r.json()}catch{if(r.ok)throw{error:"The panel doesn't answer. Is the container running?",field:""}}      // a proxy's own page

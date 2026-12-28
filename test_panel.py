@@ -379,25 +379,32 @@ class Door(Folder):
         self.now += 1
         code = self.code()
         self.now += 30 * 60
-        self.door.set_password(code, "k" * 12)
-        self.refused(over, self.door.set_password, code, "k" * 12)
+        self.door.set_password(code, "k" * 12, "172.16.0.9")
+        self.refused(over, self.door.set_password, code, "k" * 12, "172.16.0.9")
         code = self.code()
         self.now += 30 * 60 + 0.5
-        self.refused(over, self.door.set_password, code, "k" * 12)
+        self.refused(over, self.door.set_password, code, "k" * 12, "172.16.0.9")
 
     def test_nobody_can_use_up_or_replace_the_code_in_the_log(self):
         code = self.code()
         with self.assertRaisesRegex(panel.Bad, "Fill this in.") as bad:
-            self.door.set_password(" - ", "k" * 12)
+            self.door.set_password(" - ", "k" * 12, "172.16.0.9")
         self.assertEqual(bad.exception.field, "code")
         for _ in range(29):                         # someone else, for as long as it is good
             for wrong in "x", code[:-1], code + "A", "A" * 12:
-                self.refused("Wrong code. Use the newest one in the log.", self.door.set_password, wrong, "k" * 12)
+                self.refused("Wrong code. Use the newest one in the log.", self.door.set_password, wrong, "k" * 12, "172.16.0.9")
             self.now += 60
             self.assertNotEqual(self.code(), code)
-        self.assertTrue(self.door.set_password(code, "k" * 12))
-        self.refused("This code is no longer valid. Print a new one.", self.door.set_password, code, "k" * 12)
+        self.assertTrue(self.door.set_password(code, "k" * 12, "172.16.0.9"))
+        self.refused("This code is no longer valid. Print a new one.", self.door.set_password, code, "k" * 12, "172.16.0.9")
         self.assertEqual(self.door.codes, {})       # nor any of the others
+
+    def test_an_older_code_ends_after_its_own_30_minutes(self):
+        older = self.code()
+        self.now += 60
+        self.code()
+        self.now += 29 * 60 + 0.5
+        self.refused("Wrong code. Use the newest one in the log.", self.door.set_password, older, "k" * 12, "172.16.0.9")
 
     def test_the_codes_kept_are_bounded(self):
         for _ in range(100):
@@ -406,7 +413,7 @@ class Door(Folder):
         self.assertEqual(len(self.door.codes), 31)
 
     def test_a_sign_out_that_cannot_be_saved_still_ends_here(self):
-        token = self.door.set_password(self.code(), "k" * 12)
+        token = self.door.set_password(self.code(), "k" * 12, "172.16.0.9")
         with mock.patch.object(panel, "write_file", side_effect=OSError("full")):
             self.door.sign_out(token)               # no error
         self.assertFalse(self.door.knows(token))
@@ -414,46 +421,47 @@ class Door(Folder):
 
     def test_a_password_has_12_to_1000_characters(self):
         code = self.code()
-        self.refused("At least 12 characters.", self.door.set_password, code, "k" * 11)
-        self.refused("At most 1,000 characters.", self.door.set_password, code, "k" * 1001)
-        self.door.set_password(code, "k" * 12)
+        self.refused("At least 12 characters.", self.door.set_password, code, "k" * 11, "172.16.0.9")
+        self.refused("At most 1,000 characters.", self.door.set_password, code, "k" * 1001, "172.16.0.9")
+        self.door.set_password(code, "k" * 12, "172.16.0.9")
         self.assertEqual(self.said[-1], "panel: password set")
         self.now += 60
-        self.door.set_password(self.code(), "k" * 1000)
+        self.door.set_password(self.code(), "k" * 1000, "172.16.0.9")
 
     def test_a_password_that_cannot_be_saved_is_not_set(self):
-        token = self.door.set_password(self.code(), "k" * 12)
+        token = self.door.set_password(self.code(), "k" * 12, "172.16.0.9")
         self.now += 60
         code = self.code()
         with mock.patch.object(panel, "write_file", side_effect=OSError("full")), self.assertRaisesRegex(OSError, "full"):
-            self.door.set_password(code, "s" * 12)
+            self.door.set_password(code, "s" * 12, "172.16.0.9")
         self.assertNotIn("panel: password set", self.said[-1:])
         self.assertTrue(self.door.knows(token))
         self.assertTrue(self.door.sign_in("k" * 12, "172.16.0.1"))
 
     def test_a_sign_in_that_cannot_be_saved_takes_no_place(self):
         # 50 of them would sign out who is signed in.
-        token = self.door.set_password(self.code(), "k" * 12)
+        token = self.door.set_password(self.code(), "k" * 12, "172.16.0.9")
         with mock.patch.object(panel, "write_file", side_effect=OSError("full")), self.assertRaisesRegex(OSError, "full"):
             self.door.sign_in("k" * 12, "172.16.0.1")
         self.assertEqual((len(self.door.store["signed_in"]), self.door.knows(token)), (1, True))
 
     def test_an_old_password_checked_while_a_new_one_is_set_lets_nobody_in(self):
-        self.door.set_password(self.code(), "k" * 12)
+        self.door.set_password(self.code(), "k" * 12, "172.16.0.9")
         self.now += 60
         code, hashed = self.code(), panel.password_hash
 
         def meanwhile(password, salt):
             with mock.patch.multiple(panel, password_hash=hashed), mock.patch.object(self.door, "hashing", mock.MagicMock()):
-                self.door.set_password(code, "s" * 12)
+                self.door.set_password(code, "s" * 12, "172.16.0.9")
             return hashed(password, salt)
         with mock.patch.object(panel, "password_hash", meanwhile), self.assertRaisesRegex(panel.Bad, "Wrong password.") as bad:
             self.door.sign_in("k" * 12, "172.16.0.1")
         self.assertEqual((bad.exception.field, bad.exception.status), ("password", 403))
         self.assertEqual(len(self.door.store["signed_in"]), 1)      # who set the new one
+        self.assertEqual(self.door.known, {"172.16.0.9"})
 
     def test_a_try_counts_before_its_hash_and_one_hash_runs_at_a_time(self):
-        self.door.set_password(self.code(), "k" * 12)
+        self.door.set_password(self.code(), "k" * 12, "172.16.0.9")
         hashed, seen = panel.password_hash, []
 
         def watched(password, salt):
@@ -462,11 +470,11 @@ class Door(Folder):
         with mock.patch.object(panel, "password_hash", watched):
             self.wrong()
             self.now += 60
-            self.door.set_password(self.code(), "s" * 12)
+            self.door.set_password(self.code(), "s" * 12, "172.16.0.9")
         self.assertEqual(seen, [(1, True), (1, True)])
 
     def test_wrong_passwords_slow_that_address_down(self):
-        self.door.set_password(self.code(), "k" * 12)
+        self.door.set_password(self.code(), "k" * 12, "172.16.0.9")
         self.wrong(5)
         self.now += 0.5
         slow = "Too many wrong passwords. Try again in 30 seconds."
@@ -483,8 +491,8 @@ class Door(Folder):
         self.assertTrue(self.door.sign_in("k" * 12, "172.16.0.1"))
 
     def test_one_device_with_many_addresses_is_one(self):
-        self.door.set_password(self.code(), "k" * 12)
-        for its, other in (([f"2001:db8:5:1::{i}" for i in range(1, 7)], "2001:db8:5::1"),
+        self.door.set_password(self.code(), "k" * 12, "172.16.0.9")
+        for its, other in (([f"2001:db8:5:1:{i}000::1" for i in range(1, 7)], "2001:db8:5::1"),
                            (["fe80::1:1%eth0", "fe80::2", "fe80::2%eth1", "fe80:1::1", "fe80:2::1", "febf::1"], "fd00:5::1"),
                            (["::ffff:172.16.0.7", "172.16.0.7"] * 3, "::ffff:172.16.0.8")):
             with self.subTest(its=its):
@@ -495,9 +503,7 @@ class Door(Folder):
                 self.wrong(address=other)
 
     def test_wrong_passwords_of_all_addresses_together_slow_new_ones_down(self):
-        self.door.set_password(self.code(), "k" * 12)
-        self.door.sign_in("k" * 12, "172.16.0.1")
-        self.door = panel.Door()                    # started again
+        self.door.set_password(self.code(), "k" * 12, "172.16.0.9")
         self.door.sign_in("k" * 12, "172.16.0.1")
         for i in range(50):                         # the 50th is still one of those let through
             self.wrong(address=f"172.16.1.{i}")
@@ -506,6 +512,10 @@ class Door(Folder):
         self.refused(slow, self.door.sign_in, "k" * 12, "198.51.100.1", status=429)
         self.wrong()                                # who signed in before isn't held up: its own count alone
         self.assertTrue(self.door.sign_in("k" * 12, "172.16.0.1"))
+        self.assertTrue(self.door.sign_in("k" * 12, "172.16.0.9"))      # setting the password was a sign-in too
+        self.wrong(5)
+        self.now += 0.5
+        self.refused(slow, self.door.sign_in, "k" * 12, "172.16.0.1", status=429)
         self.now += 30
         self.wrong(address="198.51.100.2")            # one for them all
         self.now += 0.5
@@ -513,28 +523,49 @@ class Door(Folder):
         self.now += 60
         code = self.code()
         self.wrong(address="198.51.100.3")
-        self.door.set_password(code, "s" * 12)      # the way in for the owner meanwhile; it starts anew
+        self.door.set_password(code, "s" * 12, "172.16.0.9")      # the way in for the owner meanwhile; it starts anew
         for i in range(50):
             self.wrong(address=f"203.0.113.{i}")
         self.now += 0.5
         self.refused(slow, self.door.sign_in, "s" * 12, "172.16.0.1", status=429)       # signed in with the old one
 
+    def test_a_right_password_starts_no_wait_for_the_others(self):
+        self.door.set_password(self.code(), "k" * 12, "172.16.0.9")
+        for i in range(50):
+            self.wrong(address=f"172.16.1.{i}")
+        self.now += 30
+        self.door.sign_in("k" * 12, "172.16.0.9")
+        self.now += 0.5
+        self.assertTrue(self.door.sign_in("k" * 12, "198.51.100.1"))
+        # A wrong one sent while the right one was hashed keeps its time.
+        hashed = panel.password_hash
+
+        def meanwhile(password, salt):
+            self.now += 1
+            with mock.patch.multiple(panel, password_hash=hashed), mock.patch.object(self.door, "hashing", mock.MagicMock()):
+                self.wrong(address="198.51.100.1")
+            return hashed(password, salt)
+        with mock.patch.object(panel, "password_hash", meanwhile):
+            self.door.sign_in("k" * 12, "172.16.0.9")
+        self.now += 5.5
+        self.refused("Too many wrong passwords. Try again in 25 seconds.", self.door.sign_in, "k" * 12, "198.51.100.4", status=429)
+
     def test_right_passwords_do_not_count_as_wrong(self):
-        self.door.set_password(self.code(), "k" * 12)
+        self.door.set_password(self.code(), "k" * 12, "172.16.0.9")
         for i in range(60):
             self.door.sign_in("k" * 12, f"172.16.1.{i}")
         self.wrong(address="198.51.100.1")
         self.assertEqual(self.door.wrong_all[0], 1)
 
     def test_a_right_password_or_a_new_one_forgets_the_wrong_ones(self):
-        self.door.set_password(self.code(), "k" * 12)
+        self.door.set_password(self.code(), "k" * 12, "172.16.0.9")
         self.wrong(4)
         self.door.sign_in("k" * 12, "172.16.0.1")
         self.wrong()
         self.now += 60
         code = self.code()
         self.wrong(4)
-        self.door.set_password(code, "s" * 12)
+        self.door.set_password(code, "s" * 12, "172.16.0.9")
         self.wrong()
 
     def test_the_addresses_remembered_are_bounded(self):
@@ -546,7 +577,7 @@ class Door(Folder):
         self.assertEqual(len(self.door.wrong), 901)
 
     def test_a_sign_in_lasts_7_days_and_is_then_dropped(self):
-        token = self.door.set_password(self.code(), "k" * 12)
+        token = self.door.set_password(self.code(), "k" * 12, "172.16.0.9")
         self.now += 7 * 86400 - 1
         self.assertTrue(self.door.knows(token))
         self.now += 1
@@ -555,14 +586,14 @@ class Door(Folder):
         self.assertEqual(len(json.loads(panel.STORE.read_text())["signed_in"]), 1)
 
     def test_the_50_newest_sign_ins_are_kept(self):
-        tokens = [self.door.set_password(self.code(), "k" * 12)]
+        tokens = [self.door.set_password(self.code(), "k" * 12, "172.16.0.9")]
         for _ in range(59):
             self.now += 1
             tokens.append(self.door.sign_in("k" * 12, "172.16.0.1"))
         self.assertEqual([self.door.knows(token) for token in tokens], [False] * 10 + [True] * 50)
 
     def test_a_sign_out_holds_after_a_restart(self):
-        gone = self.door.set_password(self.code(), "k" * 12)
+        gone = self.door.set_password(self.code(), "k" * 12, "172.16.0.9")
         kept = self.door.sign_in("k" * 12, "172.16.0.1")
         self.door.sign_out(gone)
         again = panel.Door()
@@ -1255,6 +1286,9 @@ ENV = "OPN_KEY=k\nOPN_SECRET=s\nUNIFI_API_KEY=key\n"
 NEW_KEYS = {"opnsense.url": {"opnsense.key": "new", "opnsense.secret": "new"}, "unifi.url": {"unifi.api_key": "new"}}
 
 
+QUIET = {"kind": "quiet", "why": "", "changes": [], "more": 0, "limit": False, "notes": [], "not_done": [], "lines": [], "jobs": []}
+
+
 class SettingsPage(Folder):
     """The settings page."""
 
@@ -1447,15 +1481,27 @@ class SettingsPage(Folder):
                 panel.CONFIG.write_text(CONFIG.replace(f"[{server}]\n", f"[{server}]\n{now}"))
                 for given in "false", "/config/other.pem":
                     with self.subTest(now=now, given=given):
-                        self.refused({key: given}, first, "Checking the certificate less needs")
+                        self.refused({key: given}, first, "Changing the certificate check needs")
                         self.assertIn("verify_tls", self.settings.changed({key: given} | its)[0])
                 self.settings.changed({key: "true"})
             self.settings.changed({key: "/config/ca.pem"})          # as it is
             panel.CONFIG.write_text(CONFIG.replace(f"[{server}]\n", f"[{server}]\nverify_tls = false\n"))
             self.settings.changed({key: "false"})
+            self.refused({key: "/config/ca.pem"}, first, "Changing the certificate check needs")
         with mock.patch.dict(os.environ, {"UNIFI_API_KEY": "k"}):
             panel.CONFIG.write_text(CONFIG)
             self.refused({"unifi.verify_tls": "false"}, "unifi.verify_tls", "UNIFI_API_KEY is set on the container: change this by hand in config.toml.")
+
+    def test_the_files_are_read_and_judged_under_the_lock(self):
+        read, held = panel.env_checked, []
+
+        def seen():
+            held.append(self.settings.lock.locked())
+            return read()
+        with mock.patch.object(panel, "env_checked", seen), mock.patch.object(self.settings.runner, "check", return_value=[QUIET]):
+            self.settings.check({".max_changes": "33"})
+            self.settings.save({".max_changes": "33"})
+        self.assertEqual(held, [True, True])
 
     def test_a_save_while_a_new_address_is_tried_frees_no_key(self):
         # The new server decides how long that takes: with the key taken out meanwhile, the old one must not go there.
@@ -1465,20 +1511,22 @@ class SettingsPage(Folder):
             ran = []
 
             def slow(server, url):
+                self.assertFalse(self.settings.lock.locked())
                 self.settings.save({"unifi.api_key": ""})
                 return url
             with self.subTest(do=do.__name__), mock.patch.object(panel.sync, "https_address", slow), \
                     mock.patch.object(self.settings.runner, "check", lambda config, values, *args: ran.append((config, values)) or [  # noqa: B023
-                        {"kind": "quiet", "why": "", "changes": [], "more": 0, "limit": False, "notes": [], "not_done": [], "lines": [], "jobs": []}]):
+                        QUIET]):
                 with contextlib.suppress(panel.Bad):
                     do({"unifi.url": "http://other.example.com"})
+                self.assertIn("UNIFI_API_KEY=\n", panel.ENV_FILE.read_text())
                 sent = [values.get("UNIFI_API_KEY") for config, values in ran if "other.example.com" in config]
                 self.assertNotIn("key", sent)
                 if "other.example.com" in panel.CONFIG.read_text():
                     self.assertNotIn("UNIFI_API_KEY=key", panel.ENV_FILE.read_text())
 
     def test_what_is_decided_on_is_what_is_sent(self):
-        # Both files changed by hand between two looks at them: there is only one.
+        # Both files changed by hand between two looks at them: config.toml is read once, and so are sync.env's values.
         reads = []
         real = Path.read_text
 
@@ -1487,7 +1535,11 @@ class SettingsPage(Folder):
             return real(path, *args, **kw)
         with mock.patch.object(Path, "read_text", read), mock.patch.object(panel, "env_file", side_effect=AssertionError("again")):
             self.refused({"unifi.url": "other.example.com"}, "unifi.api_key", "again")
-        self.assertEqual(reads.count("config.toml"), 1)
+            self.assertEqual(reads.count("config.toml"), 1)
+            with mock.patch.object(panel.sync, "read_env_file", wraps=panel.sync.read_env_file) as values, \
+                    mock.patch.object(self.settings.runner, "check", return_value=[QUIET]) as check:
+                self.settings.check({"unifi.url": "other.example.com", "unifi.api_key": "new"})
+        self.assertEqual((values.call_count, check.call_args[0][1]["UNIFI_API_KEY"]), (1, "new"))
 
     def test_the_same_ntfy_address_or_none_needs_no_token(self):
         panel.CONFIG.write_text(CONFIG + '[alerts]\nntfy_url = "env:NTFY_URL"\nntfy_token = "env:NTFY_TOKEN"\n')
@@ -2410,9 +2462,10 @@ class Web(Folder):
 
     def test_a_sign_in_is_counted_by_the_connections_address(self):
         self.serve()
-        with mock.patch.object(self.panel.door, "sign_in", return_value="t") as sign_in:
-            self.ask("POST", "/api/signin", b'{"password": "p"}', X_Forwarded_For="172.16.9.9")      # anyone can say that
-        self.assertIn(sign_in.call_args[0][1], ("127.0.0.1", "::ffff:127.0.0.1"))
+        for what, does in ("signin", "sign_in"), ("password", "set_password"):
+            with self.subTest(what=what), mock.patch.object(self.panel.door, does, return_value="t") as done:
+                self.ask("POST", "/api/" + what, b'{"password": "p"}', X_Forwarded_For="172.16.9.9")      # anyone can say that
+                self.assertIn(done.call_args[0][-1], ("127.0.0.1", "::ffff:127.0.0.1"))
 
     def test_a_body_needs_a_length_that_is_not_too_long(self):
         self.serve()
@@ -2484,11 +2537,27 @@ class Web(Folder):
         self.assertEqual(len(fits), 16 * 1024)
         for what in "signin", "password", "code":
             self.assertIn(self.ask("POST", "/api/" + what, fits)[0], (200, 400, 403))
-            self.assertEqual(self.ask("POST", "/api/" + what, fits + b" ")[0], 413)
         with mock.patch.object(panel.json, "loads", side_effect=AssertionError("looked into")):
+            for what in "signin", "password", "code":
+                self.assertEqual(self.ask("POST", "/api/" + what, fits + b" ")[0], 413)
             self.assertEqual(self.ask("POST", "/api/save", b"[" * 200_000)[0], 401)
         self.signed_in()
         self.assertEqual(self.ask("POST", "/api/pause", b'{"on": false}' + b" " * 200_000)[0], 200)
+
+    def test_a_sign_in_that_ends_while_the_body_is_on_its_way_is_over(self):
+        # A new password ends them all: also what someone with an old one has begun to send.
+        self.serve()
+        read = panel.Handler._body
+
+        def ends(handler, most):
+            given = read(handler, most)
+            self.panel.door.store["signed_in"] = {}
+            return given
+        for what in "pause", "signout", "nothing":
+            with self.subTest(what=what), mock.patch.object(panel.Handler, "_body", ends):
+                self.panel.door.store.update(hash="h", signed_in={hashlib.sha256(b"t").hexdigest(): time.time() + 60})
+                self.assertEqual(self.ask("POST", "/api/" + what, b'{"on": true}', X_Panel_Session="t")[0], 401)
+        self.assertFalse(panel.PAUSED.exists())
 
     def test_the_headers_are_bounded_together(self):
         self.serve()
@@ -3234,6 +3303,7 @@ class PanelTest(test_sync.FakeServers):
                                 ({"Origin": f"http://localhost:{self.port}", "Host": f"localhost:{self.port}"}, 200),
                                 # A website whose name now points here:
                                 ({"Origin": f"http://evil.example:{self.port}", "Host": f"evil.example:{self.port}"}, 403),
+                                # One that can't be read:
                                 ({"Origin": "http://[", "Host": "["}, 403),
                                 ({**ok, "Origin": "http://evil.example"}, 403), ({"Origin": "null"}, 403),
                                 ({"Sec_Fetch_Site": "cross-site"}, 403), ({"Sec_Fetch_Site": "same-site"}, 403),

@@ -176,7 +176,7 @@ VARIABLES = {"opnsense.key": "OPN_KEY", "opnsense.secret": "OPN_SECRET", "unifi.
              "unifi.username": "UNIFI_USER", "unifi.password": "UNIFI_PASS", "alerts.ntfy_url": "NTFY_URL",
              "alerts.ntfy_token": "NTFY_TOKEN", "alerts.healthchecks_url": "HC_URL"}
 RUN_VARIABLES = {"run.apply": "SYNC_ARGS", "run.minutes": "SYNC_INTERVAL"}
-# What is sent to an address: a new address needs it again, or it would go to whoever is there.
+# What is sent to an address: a new one, or another check of its certificate, needs it again, or it could go to someone else.
 SENT_TO = {"opnsense.url": ("opnsense.key", "opnsense.secret"),
            "unifi.url": ("unifi.api_key", "unifi.username", "unifi.password"), "alerts.ntfy_url": ("alerts.ntfy_token",)}
 SENT_TO.update({"opnsense.verify_tls": SENT_TO["opnsense.url"], "unifi.verify_tls": SENT_TO["unifi.url"]})
@@ -511,7 +511,7 @@ class Door:
         log(f"Code to set the panel's password: {'-'.join(re.findall('.{4}', code))} (for {CODE_LASTS // 60} minutes)")
         return True
 
-    def set_password(self, code: str, password: str) -> str:
+    def set_password(self, code: str, password: str, address: str) -> str:
         """With a code from the log; the session of who set it. All others end. Wrong codes have no limit: it would
         let anyone use them up, and the code is too long to be found by trying."""
         if len(password) < PASSWORD_MIN:
@@ -539,7 +539,7 @@ class Door:
             self.wrong_all = 0, 0.0
             self.known.clear()
         try:
-            token = self._session(hashed)
+            token = self._session(hashed, whose(address))
         except OSError:                             # not on disk: not set
             with self.lock:
                 self.store = old
@@ -569,11 +569,11 @@ class Door:
             raise Bad("Wrong password.", "password", 403)
         with self.lock:
             self.wrong.pop(address, None)
-            self.wrong_all = max(0, self.wrong_all[0] - 1), self.wrong_all[1]
-            self.known.add(address)
-        return self._session(hashed)
+            count_all, latest = self.wrong_all      # as if it hadn't been one of them
+            self.wrong_all = max(0, count_all - 1), last_all if latest == now else latest
+        return self._session(hashed, address)
 
-    def _session(self, hashed: str) -> str:
+    def _session(self, hashed: str, address: str) -> str:
         """A new sign-in, with the password of this hash: not if another one was set meanwhile."""
         token = secrets.token_urlsafe(32)
         with self.lock:
@@ -589,6 +589,7 @@ class Door:
             except OSError:                         # nobody gets this token: it takes no other's place
                 self.store["signed_in"] = old
                 raise
+            self.known.add(address)
         return token
 
     def knows(self, token: str) -> bool:
@@ -981,7 +982,7 @@ class Settings:
 
     def changed(self, given: Any, servers: dict[str, str] | None = None) -> tuple[str, dict[str, str], str]:
         """config.toml's text with these changes, sync.env's values with them, and sync.env's text; Bad: they can't be.
-        Each file is read once: which keys may go to a new address is decided on the very ones that are sent."""
+        Which keys may go to a new address is decided on the values read here, the very ones a check sends."""
         if servers is None:
             servers = self.servers(given)
         text, cfg = self.read()
@@ -1001,7 +1002,7 @@ class Settings:
                     raise Bad("A number of minutes, 1 or more (up to 99999, at most 3 decimals).", key)
                 env["SYNC_INTERVAL"] = str(round(float(value) * 60))
             elif FIELDS[key][3] == "secret":
-                name = self._variable(cfg, key)[0]
+                name = self._variable(cfg, key, old)[0]
                 env[name] = secret(key, value, empty_ok=not key.startswith("opnsense."))
                 if self._value(cfg, key) != f"env:{name}":
                     config[split_key(key)] = f"env:{name}"
@@ -1041,7 +1042,7 @@ class Settings:
                             raise Bad(self._where(cfg, secret_key, locked), key)
                         where = "sync.env" if str(self._value(cfg, key)).startswith("env:") else "config.toml"
                         raise Bad(f"{locked} is set on the container: change {'this' if tls else 'the address'} by hand in {where}.", key)
-                    raise Bad(f"{'Checking the certificate less' if tls else 'A new address'} needs "
+                    raise Bad(f"{'Changing the certificate check' if tls else 'A new address'} needs "
                               f"\u201c{FIELDS[secret_key][1]}\u201d again.", secret_key)
 
     @staticmethod
@@ -1442,7 +1443,7 @@ class Panel:
 
 
 class Head:
-    """A request's first lines, MAX_HEAD bytes at most: anyone can send them, and many at once take the memory there is."""
+    """A request's header lines, MAX_HEAD bytes at most: anyone can send them, and many at once take the memory there is."""
 
     def __init__(self, file: Any) -> None:
         self.file, self.left = file, MAX_HEAD
@@ -1574,7 +1575,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._json(500, {"error": f"Unexpected error ({type(err).__name__})."})
 
     def _act(self, what: str, given: dict[str, Any]) -> None:
-        """What is asked for; only what is in OPEN gets here without a sign-in."""
+        """What is asked for. Without a sign-in only what is in OPEN is, and one can end while the body is on its way."""
         door = self.panel.door
         text = {k: v if isinstance(v := given.get(k), str) else "" for k in ("code", "password")}
         if what == "code":                          # forgotten, or the last one is over
@@ -1583,9 +1584,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                           "Wait a minute, then print a new one.", "code", 429)
             return self._json(200, {})
         if what == "password":
-            return self._json(200, {"session": door.set_password(text["code"], text["password"])})
+            return self._json(200, {"session": door.set_password(text["code"], text["password"], self.client_address[0])})
         if what == "signin":
             return self._json(200, {"session": door.sign_in(text["password"], self.client_address[0])})
+        if not self._signed_in():
+            raise Bad("Sign in first.", status=401)
         if what == "signout":
             door.sign_out(self.headers[SESSION])
             return self._json(200, {})

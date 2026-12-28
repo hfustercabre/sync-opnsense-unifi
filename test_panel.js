@@ -6,7 +6,7 @@ const src = fs.readFileSync(process.argv[2], "utf8").split("<script>")[1].split(
 const plain = html => html.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").replaceAll("&#39;", "'");
 const NOW = Math.floor(Date.now() / 60000) * 60 + 10;     // not at a minute's end, when the page is drawn anew
 
-function open(answers, protocol = "https:", kept = {}) {          // kept: what the browser has of an earlier visit; null: it keeps nothing
+function open(answers, protocol = "https:", kept = {}) {          // kept: what the browser has of an earlier visit; null: it can't be asked; false: it refuses to keep more
   const calls = [], handlers = {}, timers = [], sessions = [];
   const localStorage = {getItem: k => kept[k] ?? null, setItem(k, v) { kept[k] = String(v); }, removeItem(k) { delete kept[k]; }};
   let html = "", cache = {}, draws = 0, active = null, opened = [];
@@ -104,7 +104,7 @@ const HOSTILE = '<img src=x onerror="alert(1)">';
 
 const CASES = {
   async "a sign-in is kept by the browser, sent with every request, and gone after signing out"() {
-    for (const kept of [{}, null]) {
+    for (const kept of [{}, null, false]) {
       const answers = {state: {screen: "signin", new: false}, history: entries, signout: {},
         signin() { answers.state = state(run()); return {session: "abc"}; }};
       const page = await open(answers, "https:", kept);
@@ -120,10 +120,26 @@ const CASES = {
     }
     const back = await open({state: state(run()), history: entries}, "https:", {panel: "abc"});
     assert.deepEqual(back.sessions, ["abc", "abc"]);
+    for (const other of ["schl\u00fcssel \u2713", "a\nb"]) {        // left there by something else: in a header it would stop every request
+      const page = await open({state: {screen: "signin"}}, "https:", {panel: other});
+      assert.deepEqual(page.sessions, [undefined]);
+    }
+  },
+  async "signing out in one tab signs the other out too"() {
+    const kept = {}, tabs = [];
+    for (const session of ["one", "two"]) {
+      const answers = {state: {screen: "signin"}, history: entries, signin() { answers.state = state(run()); return {session}; }};
+      tabs.push(await open(answers, "https:", kept));
+    }
+    for (const tab of tabs) { await tab.type({v: "password"}, "p"); await tab.press("Sign in"); }
+    await tabs[1].press("Sign out");
+    await tabs[0].press("Pause");
+    assert.deepEqual([tabs[0].calls.findLast(c => c[0] === "pause")[0], tabs[0].sessions[tabs[0].calls.findLastIndex(c => c[0] === "pause")]], ["pause", undefined]);
   },
   async "a new password signs in too"() {
     const answers = {state: {screen: "password", new: true}, password() { answers.state = setup(); return {session: "abc"}; }};
     const page = await open(answers);
+    assert.match(page.find("f-code").tag, / placeholder="XXXX-XXXX-XXXX"/);
     await page.type({v: "code"}, "AAAA-AAAA-AAAA");
     for (const key of ["password", "again"]) await page.type({v: key}, "p".repeat(12));
     await page.press("Continue");
@@ -537,7 +553,7 @@ const CASES = {
   },
 
   async "the password is typed twice, with the log's code"() {
-    const page = await open({state: {screen: "signin"}, password() { page.answers.state = state(run()); return {}; }, history: entries,
+    const page = await open({state: {screen: "signin"}, password() { page.answers.state = state(run()); return {session: "abc"}; }, history: entries,
       signout() { page.answers.state = {screen: "signin"}; return {}; }});
     await page.click({do: "forgot"});
     assert.equal(page.sent("code").length, 1);
@@ -546,7 +562,7 @@ const CASES = {
     await page.click({do: "forgot"});
     await page.click({do: "code"});
     assert.match(page.text, /Done, look at the log/);
-    await page.type({v: "code"}, "ABCD-EFGH");
+    await page.type({v: "code"}, "ABCD-EFGH-JKMN");
     await page.type({v: "password"}, "one");
     await page.type({v: "again"}, "two");
     await page.press("Save password");
@@ -554,7 +570,7 @@ const CASES = {
     assert.equal(page.sent("password").length, 0);
     await page.type({v: "again"}, "one");
     await page.press("Save password");
-    assert.deepEqual(page.sent("password"), [{code: "ABCD-EFGH", password: "one"}]);
+    assert.deepEqual(page.sent("password"), [{code: "ABCD-EFGH-JKMN", password: "one"}]);
     assert.match(page.text, /Everything is in sync/);
     await page.click({do: "signout"});
     assert.doesNotMatch(page.text, /Choose a new password/);
@@ -562,7 +578,7 @@ const CASES = {
   async "keys and passwords are never readable, and a password is forgotten once sent"() {
     const hidden = (page, ...ids) => { for (const id of ids) assert.match(page.find("f-" + id).tag, /type="password"/, id); };
     const answers = {state: {screen: "password", new: true}, history: entries, settings: {groups: fields},
-      password() { answers.state = state(run()); return {}; }, signin() { answers.state = state(run()); return {}; },
+      password() { answers.state = state(run()); return {session: "abc"}; }, signin() { answers.state = state(run()); return {session: "abc"}; },
       signout() { answers.state = {screen: "signin"}; return {}; }};
     const page = await open(answers);
     hidden(page, "password", "again");
@@ -953,6 +969,7 @@ const CASES = {
   async "Advanced reads the settings again after signing out"() {
     const page = await panelWith(run());
     page.answers.settings = {groups: fields};
+    page.answers.signin = {session: "abc"};
     await page.click({tab: "adv"});
     assert.ok(page.find("f-unifi_site"));
     page.answers.signout = () => { page.answers.state = {screen: "signin"}; return {}; };
