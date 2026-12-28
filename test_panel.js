@@ -132,9 +132,18 @@ const CASES = {
       tabs.push(await open(answers, "https:", kept));
     }
     for (const tab of tabs) { await tab.type({v: "password"}, "p"); await tab.press("Sign in"); }
+    tabs[0].answers.settings = {groups: fields};
+    await tabs[0].click({tab: "adv"});
+    await tabs[0].type({key: "unifi.site"}, "halle");
     await tabs[1].press("Sign out");
-    await tabs[0].press("Pause");
-    assert.deepEqual([tabs[0].calls.findLast(c => c[0] === "pause")[0], tabs[0].sessions[tabs[0].calls.findLastIndex(c => c[0] === "pause")]], ["pause", undefined]);
+    tabs[0].answers.state = {screen: "signin"};
+    await tabs[0].timer();
+    assert.equal(tabs[0].sessions.at(-1), undefined);
+    assert.match(tabs[0].text, /Sign in/);
+    await tabs[0].type({v: "password"}, "p");
+    await tabs[0].press("Sign in");
+    await tabs[0].click({tab: "adv"});
+    assert.match(tabs[0].text, /No unsaved changes/);           // what was typed is for nobody else
   },
   async "a new password signs in too"() {
     const answers = {state: {screen: "password", new: true}, password() { answers.state = setup(); return {session: "abc"}; }};

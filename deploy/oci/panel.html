@@ -170,7 +170,8 @@ async function api(what,body){
 
 async function load(){
  st=await api("state");lost=false;
- if(st.screen!=="panel"){hist=[];sets=null;histRev="";tab="over"}
+ if(st.screen!=="panel"){hist=[];sets=null;histRev="";tab="over";
+  if(st.screen==="signin"&&!session()){edits={};open={};checked=null}}      // signed out, here or in another tab: what was typed is for nobody else
  else{skew=st.now-Date.now()/1000;const rev=`${st.rev} ${st.last?.t}`;      // the count starts again with the panel
   if(rev!==histRev){hist=(await api("history",{})).entries;histRev=rev}}}
 
@@ -365,7 +366,7 @@ const DO={
  password:()=>act("password",async()=>{
   if((V.password||"")!==(V.again||""))throw{error:"The two passwords differ.",field:"again"};
   signed((await api("password",{code:V.code||"",password:V.password||""})).session);V={};gate="";await load()}),
- signout:()=>act("signout",async()=>{await api("signout",{});signed("");edits={};open={};checked=null;await load()}),
+ signout:()=>act("signout",async()=>{await api("signout",{});signed("");await load()}),
  ...Object.fromEntries(["run","dry","apply","force"].map(w=>[w,()=>act(w,async()=>{await api("run",{what:w});await load()})])),
  pause:()=>act("pause",async()=>{await api("pause",{on:!st.paused});await load()}),
  discard(){edits={};open={};checked=null;err={};said="";draw()},

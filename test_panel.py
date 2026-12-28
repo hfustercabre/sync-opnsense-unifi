@@ -2163,6 +2163,25 @@ class Finish(Steps):
                 self.refused(self.setup.finish, {}, "", "isn't complete")
         self.assertEqual(list(self.tmp.iterdir()), [])
 
+    def test_nothing_is_kept_once_the_sign_in_is_over(self):
+        # A server took its time to answer, or another step did, and the password was changed meanwhile.
+        self.answered()
+        its = [dict(self.setup.opn), dict(self.setup.unifi), dict(self.setup.jobs), dict(self.setup.alerts)]
+
+        def over():
+            raise panel.Bad("Sign in first.", status=401)
+        kept = panel.STILL_IN.set(over)
+        self.addCleanup(panel.STILL_IN.reset, kept)
+        for name, step in (("opnsense", self.opn), ("unifi", lambda: self.uni(key="", **ADMIN)),
+                           ("site", lambda: self.setup.site({"site": self.setup.unifi["site"]})),
+                           ("jobs", lambda: self.setup.what({"names": True, "parents": []})),
+                           ("alerts", lambda: self.setup.tell({"hc": "https://hc.example.com/x"})), ("finish", lambda: self.setup.finish({}))):
+            with self.subTest(step=name):
+                self.refused(lambda _, step=step: step(), None, "", "Sign in first.", 401)
+                self.assertEqual([self.setup.opn, self.setup.unifi, self.setup.jobs, self.setup.alerts], its)
+        self.assertEqual(list(self.tmp.iterdir()), [])
+        self.runner.ask.assert_not_called()
+
     def test_what_is_written(self):
         old = "# mine, für später\nPANEL_PORT=9443\n"
         panel.ENV_FILE.write_text(old, encoding="utf-8")
@@ -2558,6 +2577,20 @@ class Web(Folder):
                 self.panel.door.store.update(hash="h", signed_in={hashlib.sha256(b"t").hexdigest(): time.time() + 60})
                 self.assertEqual(self.ask("POST", "/api/" + what, b'{"on": true}', X_Panel_Session="t")[0], 401)
         self.assertFalse(panel.PAUSED.exists())
+
+    def test_a_save_whose_sign_in_ends_while_a_server_answers_is_not_kept(self):
+        self.serve()
+        panel.CONFIG.write_text(CONFIG)
+        panel.ENV_FILE.write_text(ENV)
+        self.panel.door.store.update(hash="h", signed_in={hashlib.sha256(b"t").hexdigest(): time.time() + 60})
+        body = json.dumps({"values": {"unifi.url": "http://other.example.com", "unifi.api_key": "new"}}).encode()
+
+        def slow(server, url):
+            self.panel.door.store["signed_in"] = {}
+            return url
+        with mock.patch.object(panel.sync, "https_address", slow):
+            self.assertEqual(self.ask("POST", "/api/save", body, X_Panel_Session="t")[0], 401)
+        self.assertEqual((panel.CONFIG.read_text(), panel.ENV_FILE.read_text()), (CONFIG, ENV))
 
     def test_the_headers_are_bounded_together(self):
         self.serve()

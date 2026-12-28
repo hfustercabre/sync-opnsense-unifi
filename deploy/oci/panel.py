@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
+import contextvars
 import hashlib
 import hmac
 import http.client
@@ -176,7 +177,8 @@ VARIABLES = {"opnsense.key": "OPN_KEY", "opnsense.secret": "OPN_SECRET", "unifi.
              "unifi.username": "UNIFI_USER", "unifi.password": "UNIFI_PASS", "alerts.ntfy_url": "NTFY_URL",
              "alerts.ntfy_token": "NTFY_TOKEN", "alerts.healthchecks_url": "HC_URL"}
 RUN_VARIABLES = {"run.apply": "SYNC_ARGS", "run.minutes": "SYNC_INTERVAL"}
-# What is sent to an address: a new one, or another check of its certificate, needs it again, or it could go to someone else.
+# What is sent to an address: a new one, or less than a full check of its certificate, needs it again, or it could go to
+# someone else.
 SENT_TO = {"opnsense.url": ("opnsense.key", "opnsense.secret"),
            "unifi.url": ("unifi.api_key", "unifi.username", "unifi.password"), "alerts.ntfy_url": ("alerts.ntfy_token",)}
 SENT_TO.update({"opnsense.verify_tls": SENT_TO["opnsense.url"], "unifi.verify_tls": SENT_TO["unifi.url"]})
@@ -370,9 +372,14 @@ def write_file(path: Path, text: str, mode: int = 0o600, keep: bool = False) -> 
 WRITING = threading.Lock()          # held while both files are written: main waits for it
 
 
+# Bad once the sign-in of who asks is over. Asked again right before anything is kept: a server can take its time before that.
+STILL_IN: contextvars.ContextVar[Callable[[], None]] = contextvars.ContextVar("still_in", default=lambda: None)
+
+
 def write_both(env: str, config: str, mode: int) -> None:
     """sync.env and config.toml, each if it changed: both or none, or a new key would go to the old address."""
     with WRITING:
+        STILL_IN.get()()
         old = ENV_FILE.read_text(encoding="utf-8") if ENV_FILE.exists() else None
         if env != (old or ""):
             write_file(ENV_FILE, env, keep=True)
@@ -1186,6 +1193,7 @@ class Setup:
             if status == 200 and not (isinstance(data, dict) and isinstance(data.get("rows"), list)):
                 raise Bad(f"{url}: not an OPNsense answer.", "opnsense.url")
             cards, vlans, on = sync.parent_choices(opn)
+            STILL_IN.get()()
             self.opn = {"url": url, "certificate": problem, "key": key, "secret": sec,
                         "cards": [{"id": card, "text": sync.printable(text), "on": i in on,
                                    "vlans": [sync.printable(v) for v in vlans[i]] if vlans else []}
@@ -1242,6 +1250,7 @@ class Setup:
 
     def _take(self, unifi: dict[str, Any]) -> None:
         """This sign-in and site; if it can't read device names, the answers that need them are dropped."""
+        STILL_IN.get()()
         self.unifi = unifi
         if not unifi["reads_names"]:
             if self.jobs.get("names") or self.jobs.get("aliases"):
@@ -1324,6 +1333,7 @@ class Setup:
                 raise Bad("Pick the card that carries the VLANs.", "parents")
             if (on["names"] or on["aliases"]) and not self.unifi["reads_names"]:
                 raise Bad("This UniFi key can't read device names. Names and Aliases also need a local admin.", "admin")
+            STILL_IN.get()()
             self.jobs = {**on, "parents": list(dict.fromkeys(p.strip() for p in parents)) if on["vlans"] else []}
 
     def tell(self, given: dict[str, Any]) -> None:
@@ -1347,6 +1357,7 @@ class Setup:
             new["joins"] = given.get("joins") is True and bool(new["ntfy"])
             if new["joins"] and not self.unifi["reads_names"]:
                 raise Bad("This UniFi key can't read device names: new devices need a local admin.", "admin")
+            STILL_IN.get()()
             self.alerts = new
 
     def _files(self) -> tuple[str, dict[str, str]]:
@@ -1574,6 +1585,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             log(f"panel: unexpected {type(err).__name__} in {self.path[:60]!r}")
             self._json(500, {"error": f"Unexpected error ({type(err).__name__})."})
 
+    def _still_in(self) -> None:
+        if not self._signed_in():
+            raise Bad("Sign in first.", status=401)
+
     def _act(self, what: str, given: dict[str, Any]) -> None:
         """What is asked for. Without a sign-in only what is in OPEN is, and one can end while the body is on its way."""
         door = self.panel.door
@@ -1587,8 +1602,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._json(200, {"session": door.set_password(text["code"], text["password"], self.client_address[0])})
         if what == "signin":
             return self._json(200, {"session": door.sign_in(text["password"], self.client_address[0])})
-        if not self._signed_in():
-            raise Bad("Sign in first.", status=401)
+        self._still_in()
+        STILL_IN.set(self._still_in)
         if what == "signout":
             door.sign_out(self.headers[SESSION])
             return self._json(200, {})
