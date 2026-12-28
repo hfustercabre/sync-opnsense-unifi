@@ -367,7 +367,7 @@ would do before you save.
 - Keys, passwords, tokens and alert addresses are never shown again. The ones typed in the panel are kept in `sync.env`
   in plain text, as the runs need them. Changing a server's address, or its certificate check to anything but
   Yes, needs its keys again (for UniFi the local admin too). With one of them set on
-  the container, the panel refuses the change and says where to make it by hand.
+  the container, the panel refuses the change and says what to do.
 - Saving keeps the old files as `config.toml.panel.bak` and `sync.env.panel.bak`, each until the panel changes that file
   again. Comments in `config.toml` stay, unless it can't be changed line by line (say the changed value was written over
   several lines): then all of them go.
