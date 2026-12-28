@@ -465,13 +465,13 @@ class Door(Folder):
         hashed, seen = panel.password_hash, []
 
         def watched(password, salt):
-            seen.append((self.door.wrong.get("172.16.0.1", (0, 0))[0], self.door.hashing.locked()))
+            seen.append((self.door.wrong.get("172.16.0.1", (0, 0))[0], self.door.wrong_all[0], self.door.hashing.locked()))
             return hashed(password, salt)
         with mock.patch.object(panel, "password_hash", watched):
             self.wrong()
             self.now += 60
             self.door.set_password(self.code(), "s" * 12, "172.16.0.9")
-        self.assertEqual(seen, [(1, True), (1, True)])
+        self.assertEqual(seen, [(1, 1, True), (1, 1, True)])
 
     def test_wrong_passwords_slow_that_address_down(self):
         self.door.set_password(self.code(), "k" * 12, "172.16.0.9")
@@ -503,7 +503,7 @@ class Door(Folder):
                 self.wrong(address=other)
 
     def test_wrong_passwords_of_all_addresses_together_slow_new_ones_down(self):
-        self.door.set_password(self.code(), "k" * 12, "172.16.0.9")
+        self.door.set_password(self.code(), "k" * 12, "::ffff:172.16.0.9")
         self.door.sign_in("k" * 12, "172.16.0.1")
         for i in range(50):                         # the 50th is still one of those let through
             self.wrong(address=f"172.16.1.{i}")
@@ -552,6 +552,7 @@ class Door(Folder):
 
     def test_right_passwords_do_not_count_as_wrong(self):
         self.door.set_password(self.code(), "k" * 12, "172.16.0.9")
+        self.door = panel.Door()                    # started again: from none
         for i in range(60):
             self.door.sign_in("k" * 12, f"172.16.1.{i}")
         self.wrong(address="198.51.100.1")
@@ -1472,6 +1473,10 @@ class SettingsPage(Folder):
         self.refused(uni | key, "unifi.username", "A new address needs")
         self.refused(uni | key | {"unifi.username": "admin"}, "unifi.password", "again")
         self.refused({"opnsense.url": "other.example.com", "opnsense.key": "new"}, "opnsense.secret", "again")
+        tls = {"unifi.verify_tls": "false"} | key
+        self.refused(tls, "unifi.username", "Changing the certificate check needs")
+        self.refused(tls | {"unifi.username": "admin"}, "unifi.password", "again")
+        self.refused({"opnsense.verify_tls": "false", "opnsense.key": "new"}, "opnsense.secret", "again")
 
     def test_checking_a_certificate_less_needs_everything_that_is_sent_there(self):
         for server, first, its in (("opnsense", "opnsense.key", {"opnsense.key": "k", "opnsense.secret": "s"}),
@@ -1482,7 +1487,8 @@ class SettingsPage(Folder):
                 for given in "false", "/config/other.pem":
                     with self.subTest(now=now, given=given):
                         self.refused({key: given}, first, "Changing the certificate check needs")
-                        self.assertIn("verify_tls", self.settings.changed({key: given} | its)[0])
+                        text = self.settings.changed({key: given} | its)[0]
+                        self.assertEqual(tomllib.loads(text)[server]["verify_tls"], panel.from_text(key, given))
                 self.settings.changed({key: "true"})
             self.settings.changed({key: "/config/ca.pem"})          # as it is
             panel.CONFIG.write_text(CONFIG.replace(f"[{server}]\n", f"[{server}]\nverify_tls = false\n"))
@@ -1517,13 +1523,11 @@ class SettingsPage(Folder):
             with self.subTest(do=do.__name__), mock.patch.object(panel.sync, "https_address", slow), \
                     mock.patch.object(self.settings.runner, "check", lambda config, values, *args: ran.append((config, values)) or [  # noqa: B023
                         QUIET]):
-                with contextlib.suppress(panel.Bad):
-                    do({"unifi.url": "http://other.example.com"})
-                self.assertIn("UNIFI_API_KEY=\n", panel.ENV_FILE.read_text())
-                sent = [values.get("UNIFI_API_KEY") for config, values in ran if "other.example.com" in config]
-                self.assertNotIn("key", sent)
-                if "other.example.com" in panel.CONFIG.read_text():
-                    self.assertNotIn("UNIFI_API_KEY=key", panel.ENV_FILE.read_text())
+                do({"unifi.url": "http://other.example.com"})
+            self.assertIn("UNIFI_API_KEY=\n", panel.ENV_FILE.read_text())
+            sent = [values["UNIFI_API_KEY"] for config, values in ran if "other.example.com" in config]
+            saved = "other.example.com" in panel.CONFIG.read_text()
+            self.assertEqual((sent, saved), ([""], False) if do == self.settings.check else ([], True))
 
     def test_what_is_decided_on_is_what_is_sent(self):
         # Both files changed by hand between two looks at them: config.toml is read once, and so are sync.env's values.
@@ -2166,6 +2170,7 @@ class Finish(Steps):
     def test_nothing_is_kept_once_the_sign_in_is_over(self):
         # A server took its time to answer, or another step did, and the password was changed meanwhile.
         self.answered()
+        self.setup.opn["cards"] = []                # what this step would keep is another
         its = [dict(self.setup.opn), dict(self.setup.unifi), dict(self.setup.jobs), dict(self.setup.alerts)]
 
         def over():
@@ -2575,6 +2580,7 @@ class Web(Folder):
         for what in "pause", "signout", "nothing":
             with self.subTest(what=what), mock.patch.object(panel.Handler, "_body", ends):
                 self.panel.door.store.update(hash="h", signed_in={hashlib.sha256(b"t").hexdigest(): time.time() + 60})
+                self.assertTrue(self.panel.door.knows("t"))
                 self.assertEqual(self.ask("POST", "/api/" + what, b'{"on": true}', X_Panel_Session="t")[0], 401)
         self.assertFalse(panel.PAUSED.exists())
 
@@ -2584,6 +2590,7 @@ class Web(Folder):
         panel.ENV_FILE.write_text(ENV)
         self.panel.door.store.update(hash="h", signed_in={hashlib.sha256(b"t").hexdigest(): time.time() + 60})
         body = json.dumps({"values": {"unifi.url": "http://other.example.com", "unifi.api_key": "new"}}).encode()
+        self.assertTrue(self.panel.door.knows("t"))
 
         def slow(server, url):
             self.panel.door.store["signed_in"] = {}
@@ -2598,8 +2605,8 @@ class Web(Folder):
         self.assertEqual(len(line), 1024)
         last = b"X: " + b"a" * (1024 - 3 - 2 - len(end)) + b"\r\n"         # the first line isn't counted among them
         self.assertIn(b" 200 ", self.send(start + line * 63 + last + end))
-        self.assertNotIn(b" 200 ", self.send(start + line * 64 + end))
-        self.assertNotIn(b" 200 ", self.send(start + b"X: " + b"a" * 65000 + b"\r\n" + line + end))
+        self.assertIn(b" 431 ", self.send(start + line * 64 + end))
+        self.assertIn(b" 431 ", self.send(start + b"X: " + b"a" * 65000 + b"\r\n" + line + end))
 
     def test_plain_http_under_a_name_a_website_could_have(self):
         for origin, public in (("http://sync.example.com:8443", True), ("http://sync.example.com.", True), ("http://a.lan.example", True),

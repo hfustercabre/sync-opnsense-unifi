@@ -366,11 +366,11 @@ const DO={
  password:()=>act("password",async()=>{
   if((V.password||"")!==(V.again||""))throw{error:"The two passwords differ.",field:"again"};
   signed((await api("password",{code:V.code||"",password:V.password||""})).session);V={};gate="";await load()}),
- signout:()=>act("signout",async()=>{await api("signout",{});signed("");forget();await load()}),
+ signout:()=>act("signout",async()=>{await api("signout",{}).catch(e=>{if(e.status!==401)throw e});signed("");forget();await load()}),
  ...Object.fromEntries(["run","dry","apply","force"].map(w=>[w,()=>act(w,async()=>{await api("run",{what:w});await load()})])),
  pause:()=>act("pause",async()=>{await api("pause",{on:!st.paused});await load()}),
  discard(){forget();err={};said="";draw()},
- check:()=>act("check",async()=>{checked=await api("check",{values:edits})}),
+ check:()=>act("check",async()=>{const sent=edits,r=await api("check",{values:sent});if(sent===edits)checked=r}),
  save:()=>act("save",async()=>{await api("save",{values:edits});forget();await getSettings();await load();said="Saved. The next run uses the new settings."}),
  // the setup
  back(){if(step===1||(step===2&&open.unifi&&done().unifi))open.opn=open.unifi=false;else step--;for(const k in open)if(k.startsWith("alerts.")&&!V[k]&&!(k==="alerts.ntfy_token"&&V["alerts.ntfy_url"]))delete open[k];      // "Change" with nothing typed; a new address needs its token

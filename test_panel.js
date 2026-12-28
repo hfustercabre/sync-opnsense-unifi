@@ -164,6 +164,37 @@ const CASES = {
     await page.press("Continue");
     assert.deepEqual([page.kept, page.sessions.at(-1)], [{panel: "abc"}, "abc"]);
   },
+  async "signing out once the sign-in has ended forgets what was typed too"() {
+    const page = await panelWith(run());
+    page.kept.panel = "abc";
+    page.answers.settings = {groups: fields};
+    page.answers.signin = () => { page.answers.state = state(run()); return {session: "abc"}; };
+    await page.click({tab: "adv"});
+    await page.type({key: "unifi.site"}, "halle");
+    page.answers.signout = () => { page.answers.state = {screen: "signin"}; return {status: 401, error: "Sign in first."}; };
+    await page.press("Sign out");
+    assert.match(page.text, /Sign in/);
+    assert.deepEqual(page.kept, {});
+    await page.type({v: "password"}, "p");
+    await page.press("Sign in");
+    await page.click({tab: "adv"});
+    assert.match(page.text, /No unsaved changes/);
+    page.answers.signout = {status: 500, error: "No space left on device"};      // not signed out
+    await page.type({key: "unifi.site"}, "halle");
+    await page.press("Sign out");
+    assert.match(page.text, /1 setting not saved yet/);
+    assert.deepEqual(page.kept, {panel: "abc"});
+  },
+  async "a check that ends after another tab signed out shows nothing"() {
+    const page = await panelWith(run());
+    page.answers.settings = {groups: fields};
+    await page.click({tab: "adv"});
+    await page.type({key: "unifi.site"}, "halle");
+    page.answers.check = () => { page.storage({key: "panel", newValue: null}); return run(); };
+    await page.press("Check changes");
+    assert.match(page.text, /No unsaved changes/);
+    assert.doesNotMatch(page.text, /Save/);
+  },
   async "the site picked in the setup is sent"() {
     const answers = {state: setup(), "setup/site"({site}) { answers.state.setup.unifi.site = site; return {}; }};
     const page = await open(answers);
