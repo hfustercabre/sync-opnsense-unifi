@@ -58,13 +58,15 @@ fi
 trap 'kill -TERM $! 2>/dev/null; wait $!; exit 143' TERM INT
 said=
 panel=$APP/panel.py
-say=--say                               # once: why a PANEL it can't read gives no page
+say=--say                               # at the start and when the panel leaves: why a PANEL it can't read gives no page
 while :; do
     if [ -f "$panel" ] && python -B "$panel" --wanted ${say:+"$say"}; then
         python -B "$panel" &
         wait $! && continue                 # no longer wanted
+        rc=$?
         echo "The panel has stopped: the runs go on without it until the container is started again."
         panel=
+        if [ "$rc" -gt 128 ]; then sleep 300 & wait $!; fi      # killed: a run of its own may still be going
     fi
     say=
     # Nothing to run with yet: said once, looked at again, no container that ends and starts over.

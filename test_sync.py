@@ -1490,8 +1490,10 @@ class ApplyReloads(unittest.TestCase):
                        s.Action("aliases", "update", "set a", {"name": "a"}, ref="a1")])
         start = time.monotonic()
         with mock.patch.object(s, "RELOAD_RETRY", 10), redirect_stdout(io.StringIO()), \
-                self.assertRaises(s.Terminated):
+                self.assertRaises(s.Terminated) as ctx:
             s.apply(plan, opn, None, None, "unifi_to_opnsense")
+        self.assertIsInstance(ctx.exception.__context__, s.Terminated)      # nothing else went wrong on the way
+        self.assertFalse(plan.actions[0].made)
         self.assertLess(time.monotonic() - start, 5)
         self.assertEqual(calls, ["add_host", "apply_dnsmasq"])
         self.assertIsNotNone(s._stop_at)
@@ -1799,11 +1801,11 @@ class FakeOPNsense(Quiet):
 
 
 class FakeUniFi(Quiet):
-    api_key = "key"
     """mode 'os': UniFi OS Server (API key on the official API; on the classic API only when
     key_on_classic; local login /api/auth/login with an x-csrf-token header; /proxy/network).
     mode 'legacy': self-hosted Network Application (/api/login, csrf_token cookie, no prefix,
     no official API)."""
+    api_key = "key"
     state: ClassVar[dict] = {}
     mode = "os"
     key_on_classic = True
@@ -6842,7 +6844,7 @@ class Setup(FakeServers):
         self.assertEqual(out.count("That address must start with https:// or http://. Use another."), 5, out)
         env = s.read_env_file(self.env)
         self.assertEqual((env["NTFY_URL"], env["HC_URL"]), ("https://ntfy.example/topic", "https://hc.example:8080/p"))
-        for wrong in " ftp://ntfy.example/x", "http//ntfy.example/x", "a b://x", "htps:/ntfy.example/x":
+        for wrong in "http//ntfy.example/x", "a b://x", "htps:/ntfy.example/x":
             self.assertEqual(s.alert_answer(wrong)[1], "must start with https:// or http://", wrong)
 
     def test_not_unifi_os_asks_key_again(self):
@@ -7665,11 +7667,20 @@ class RefusedChanges(Shapes):
         FakeUniFi.official_deny = set()
         self.assertEqual(self.report(names={"create_missing": True})["not_done"], [])
         self.net("alt", "Alt", 299)
+        self.connect("z", "02:00:00:00:01:99", "d")
         for cut in s.CLIENTS_CUT, len(FakeUniFi.state["users"]):
             for unused in False, True:                              # a client missing from the list could be on it
                 with self.subTest(cut=cut, unused=unused), mock.patch.object(s, "CLIENTS_CUT", cut):
                     got = self.report(vlans={"parents": ["ix0"], "delete_unused": unused}, names={"enabled": False})["not_done"]
-                    self.assertEqual(got, ["vlans"] if unused and cut < 3000 else [])
+                    self.assertEqual(got, ["vlans"] if unused and cut == len(FakeUniFi.state["users"]) else [])
+        del FakeUniFi.state["connected"]                            # what uses the network isn't known
+        unused = {"vlans": {"parents": ["ix0"], "delete_unused": True}, "names": {"enabled": False}}
+        self.assertEqual(self.report(**unused)["not_done"], ["vlans"])
+        with mock.patch.dict(unused["vlans"], delete_unused=False):
+            self.assertEqual(self.report(**unused)["not_done"], [])
+        self.client("c", "02:00:00:00:01:79", "alt")               # in use: it stays, whatever else isn't known
+        self.assertEqual(self.report(**unused)["not_done"], [])
+        FakeUniFi.state["users"].pop()
         with mock.patch.object(s, "CLIENTS_CUT", len(FakeUniFi.state["users"])):
             self.assertEqual(self.report(aliases={"enabled": True})["not_done"], ["names", "aliases"])
             self.assertEqual(self.report(names={"direction": "unifi_to_opnsense"})["not_done"], ["names"])
@@ -7681,6 +7692,9 @@ class RefusedChanges(Shapes):
         self.assertEqual(self.report(rc=1, aliases={"enabled": True})["not_done"], ["names", "aliases"])
         self.with_password()
         self.assertEqual(self.report(vlans={"enabled": False}, names={"enabled": False}, wifi={"enabled": True})["not_done"], ["wifi"])
+        for given in {"delete_unused": True}, {"dhcp_guard": "172.18.{vlan}.1"}:       # they need an API key
+            with self.subTest(given=given):
+                self.assertEqual(self.report(vlans={"parents": ["ix0"], **given}, names={"enabled": False})["not_done"], ["vlans"])
 
     def test_what_the_report_holds(self):
         def report(given):
@@ -8630,6 +8644,17 @@ class NetworkWrites(Shapes):
         self.assertEqual((self.official_puts(), self.classic_row()), ([], before))
         self.assertIn("Everything is in sync", self.go("--apply"))
 
+    def test_a_stop_while_it_is_read_back_leaves_it_made(self):
+        real = s.UniFiClassic.networks
+
+        def networks(classic):
+            if self.classic_row()["name"] == "Presse":                    # saved
+                raise s.Terminated
+            return real(classic)
+        with mock.patch.object(s.UniFiClassic, "networks", networks):
+            self.go("--apply", rc=143)
+        self.assertEqual(self.made(), [True])
+
     def test_with_a_password_a_version_that_takes_only_whole_networks(self):
         self.self_hosted()
         before = dict(self.classic_row(), name="Presse")
@@ -8733,6 +8758,20 @@ class DefaultName(Shapes):
         FakeUniFi.state["onets"][0]["name"] = "Standard"
         self.assertIn("was not renamed", self.go("--apply", rc=1, vlans={"parents": ["ix0"], "default_name": "rename"}))
         self.assertEqual(self.made(), [False])
+
+    def test_a_stop_during_a_rename(self):
+        # Before UniFi said ok: not made. While it is read back: made.
+        for at, made in (1, False), (2, True):
+            looks, real = [], s.UniFiClassic._whole
+
+            def whole(classic, net_id, looks=looks, at=at, real=real):
+                looks.append(net_id)
+                if len(looks) == at:
+                    raise s.Terminated
+                return real(classic, net_id)
+            with self.subTest(at=at), mock.patch.object(s.UniFiClassic, "_whole", whole):
+                self.go("--apply", rc=143, vlans={"parents": ["ix0"], "default_name": "rename"})
+                self.assertEqual((self.made(), self.names()), ([made], ["Halle" if made else "Standard"]))
 
     def test_a_network_not_listed_after_its_rename_is_an_error(self):
         networks = s.UniFiClassic.networks
@@ -12181,7 +12220,7 @@ class SetupNew(Setup):
         self.assertIn("That address has no topic", out)
         with mock.patch("builtins.input", Answers("hc.example")), redirect_stdout(io.StringIO()):
             self.assertEqual(s.ask_alert_url("healthchecks.io ping address"), "https://hc.example")
-        self.assertEqual(s.alert_answer(" ntfy.example"), ("https://ntfy.example", None))       # no topic needed: no word of it
+        # A blank before the scheme is no wrong scheme.
         self.assertEqual(s.alert_answer(" http://ntfy.example"), ("http://ntfy.example", None))
 
     def test_no_card_typed_is_asked_again(self):

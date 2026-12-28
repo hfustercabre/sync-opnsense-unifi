@@ -88,6 +88,7 @@ def log(text: str) -> None:
 
 # The page's groups of settings: (key, label, help, kind, choices). Kinds: bool, number, text, secret, pick (choices:
 # value, label), tls, commas and lines (lists), map. run.*: not in config.toml but in sync.env.
+# .name: a top-level key of config.toml, in no [section].
 Field = tuple[str, str, str, str, tuple[tuple[str, str], ...]]
 UNIFI_OWNS, OPNSENSE_OWNS = "Only when UniFi owns the names.", "Only when OPNsense owns the names."
 GROUPS: tuple[tuple[str, tuple[Field, ...]], ...] = (
@@ -126,8 +127,8 @@ GROUPS: tuple[tuple[str, tuple[Field, ...]], ...] = (
         ("vlans.default_card", "Card of the default network",
          "Also used for New devices. Empty: the one in \u201cOPNsense cards with VLANs\u201d, if it names only one.", "text", ()),
         ("vlans.delete_unused", "Delete unused networks",
-         ("Networks OPNsense no longer has and UniFi shows no use of (a switch port can still carry one), also ones made by "
-          "hand in UniFi. Needs a UniFi API key."), "bool", ()))),
+         ("Networks OPNsense no longer has and UniFi shows no use of (a switch port can still carry one: it is deleted all the "
+          "same), also ones made by hand in UniFi. Needs a UniFi API key."), "bool", ()))),
     ("Names", (
         ("names.enabled", "Keep names in step", "", "bool", ()),
         ("names.direction", "Who owns the names",
@@ -219,7 +220,7 @@ def from_text(key: str, given: Any) -> Any:
         if key == "vlans.exclude_tags":
             if not all(re.fullmatch(r"[0-9]{1,4}", p) for p in parts):
                 raise Bad("VLAN numbers, with commas between them.", key)
-            return [int(p) for p in parts]
+            return list(dict.fromkeys(int(p) for p in parts))
         if key == "vlans.dhcp_guard" and len(parts) < 2:
             return "".join(parts)
         return parts
@@ -246,7 +247,7 @@ def toml_value(value: Any) -> str:
         return "true" if value else "false"
     if isinstance(value, dict):
         return "{ " + ", ".join(f"{toml_value(k)} = {toml_value(v)}" for k, v in value.items()) + " }" if value else "{}"
-    if isinstance(value, (list, tuple)):
+    if isinstance(value, list):
         return "[" + ", ".join(toml_value(v) for v in value) + "]"
     if isinstance(value, (int, float)):
         return str(value)
@@ -357,25 +358,31 @@ def write_file(path: Path, text: str, mode: int = 0o600, keep: bool = False) -> 
         raise
 
 
+WRITING = threading.Lock()          # held while both files are written: main waits for it
+
+
 def write_both(env: str, config: str, mode: int) -> None:
     """sync.env and config.toml, each if it changed: both or none, or a new key would go to the old address."""
-    old = ENV_FILE.read_text(encoding="utf-8") if ENV_FILE.exists() else None
-    if env != (old or ""):
-        write_file(ENV_FILE, env, keep=True)
-    if CONFIG.exists() and config == CONFIG.read_text(encoding="utf-8"):
-        return
-    try:
-        write_file(CONFIG, config, mode, keep=True)
-    except OSError:
-        if old is None:
-            ENV_FILE.unlink(missing_ok=True)
-        else:
-            write_file(ENV_FILE, old)
-        raise
+    with WRITING:
+        old = ENV_FILE.read_text(encoding="utf-8") if ENV_FILE.exists() else None
+        if env != (old or ""):
+            write_file(ENV_FILE, env, keep=True)
+        if CONFIG.exists() and config == CONFIG.read_text(encoding="utf-8"):
+            return
+        try:
+            write_file(CONFIG, config, mode, keep=True)
+        except OSError:
+            if env == (old or ""):                  # not written above
+                raise
+            if old is None:
+                ENV_FILE.unlink()
+            else:
+                write_file(ENV_FILE, old)
+            raise
 
 
 class Unread(dict[str, Any]):
-    """What counts as empty as it couldn't be read: not one to write over."""
+    """What counts as empty as it couldn't be read: the history doesn't write over it."""
 
 
 def read_json(path: Path) -> dict[str, Any]:
@@ -545,8 +552,13 @@ class Door:
             now = time.time()
             its = {k: end for k, end in self.store.get("signed_in", {}).items() if end > now}
             its[hashlib.sha256(token.encode()).hexdigest()] = now + SIGNED_IN
+            old = self.store.get("signed_in", {})
             self.store["signed_in"] = dict(list(its.items())[-50:])
-            self._save()
+            try:
+                self._save()
+            except OSError:                         # nobody gets this token: it takes no other's place
+                self.store["signed_in"] = old
+                raise
         return token
 
     def knows(self, token: str) -> bool:
@@ -633,7 +645,7 @@ class Runner:
     @staticmethod
     def minutes() -> float | None:
         value = variable("SYNC_INTERVAL") or "600"
-        return int(value) / 60 if re.fullmatch(r"[0-9]{1,9}", value) and int(value) else None
+        return min(float(value), 1e9) / 60 if re.fullmatch(r"[0-9]+", value) and float(value) else None
 
     def problem(self) -> str:
         if not CONFIG.exists():
@@ -643,6 +655,8 @@ class Runner:
     def ask(self, what: str) -> None:
         if problem := self.problem():
             raise Bad(problem)
+        if self.asked not in ("", what):
+            raise Bad("A run is already waiting.", status=409)
         self.asked = what
         self.wake.set()
 
@@ -669,6 +683,7 @@ class Runner:
                     self._scheduled(what or "run", not what)
                 except (OSError, RuntimeError) as err:      # no process, thread or memory left: the next one may do
                     log(f"panel: the run didn't start: {err}")
+                    self._keep(self._result(time.time(), 0, 1, [f"error: The run didn't start: {err}"], {}, False))
                     if what != "dry":               # a dry run isn't followed by one that isn't
                         self.next = time.time() + 60
                 continue
@@ -691,11 +706,14 @@ class Runner:
                 if result["rc"] and not result["applied"]:         # it ended before them
                     result["changes"] = [c | {"left": 1} for c in result["changes"]]
                 result["why"] = result["why"] or "; ".join(fails(result["lines"]))[:2000]       # --check in SYNC_ARGS
-                self.history.add({k: v for k, v in result.items() if k not in ("rc", "killed", "lines")})
+                self._keep(result)
         finally:
             self.running = ""
             if what != "dry" or time.time() > self.next == before:      # not when "Resume" set it meanwhile
                 self.next = time.time() + (self.minutes() or 10) * 60
+
+    def _keep(self, result: dict[str, Any]) -> None:
+        self.history.add({k: v for k, v in result.items() if k not in ("rc", "killed", "lines")})
 
     @staticmethod
     def _options(what: str) -> list[str]:
@@ -813,7 +831,7 @@ class Runner:
             why = ("The run took over 5 minutes and was stopped." if late else FORCE_RE.sub("", data.get("stop", ""))
                    # Killed (rc < 0): its last line isn't why.
                    or (errors or (rc > 0 and [line for line in lines if line.strip()]) or [f"It ended with {rc}."])[-1])
-            if not errors and not late and any(line.startswith("FAIL") for line in lines):     # --check: these say it
+            if not errors and not late and fails(lines):     # --check: these say it
                 why = ""
         elif not data.get("planned"):               # --help, --version or --check in SYNC_ARGS
             why = "The run compared nothing: look at SYNC_ARGS."
@@ -855,7 +873,7 @@ class Settings:
             return tomllib.loads(CONFIG.read_text(encoding="utf-8"))
         except FileNotFoundError:
             return {}
-        except (OSError, ValueError) as err:
+        except (OSError, ValueError, RecursionError) as err:
             raise Bad(f"config.toml can't be read: {err}") from err
 
     @staticmethod
@@ -917,7 +935,7 @@ class Settings:
         return {"groups": [{"name": name, "fields": [one(f) for f in fields]} for name, fields in GROUPS]}
 
     def changed(self, given: Any) -> tuple[str, dict[str, str], str]:
-        """config.toml's and sync.env's text with these changes, and sync.env's values; Bad: they can't be."""
+        """config.toml's text with these changes, sync.env's values with them, and sync.env's text; Bad: they can't be."""
         if not isinstance(given, dict) or not given or not all(k in FIELDS for k in given):
             raise Bad("Nothing to change.")
         cfg = self.config()
@@ -977,7 +995,7 @@ class Settings:
                         if self._value(cfg, secret_key) != f"env:{locked}":
                             raise Bad(self._where(cfg, secret_key, locked), key)
                         where = "sync.env" if str(self._value(cfg, key)).startswith("env:") else "config.toml"
-                        raise Bad(f"{locked} is set on the container: change the address in {where}.", key)
+                        raise Bad(f"{locked} is set on the container: change the address by hand in {where}.", key)
                     raise Bad(f"A new address needs \u201c{FIELDS[secret_key][1]}\u201d again.", secret_key)
 
     @staticmethod
@@ -993,7 +1011,10 @@ class Settings:
     def check(self, given: Any) -> dict[str, Any]:
         """What the next run would do with these changes."""
         config, values, _ = self.changed(given)
-        return shown(self.runner.check(config, values, "")[-1])
+        result = self.runner.check(config, values, "")[-1]
+        out = shown(result)
+        out["not_done"] = out["not_done"] + left_out(config, result)
+        return out
 
     def save(self, given: Any) -> None:
         with self.lock:
@@ -1005,6 +1026,12 @@ class Settings:
 
 def fails(lines: list[str]) -> list[str]:
     return [re.sub(r"^FAIL\s*", "", line) for line in lines if line.startswith("FAIL")]
+
+
+def left_out(config: str, result: dict[str, Any]) -> list[str]:
+    """The jobs this config.toml switches on that SYNC_ARGS --only kept a check from."""
+    cfg = tomllib.loads(config)
+    return [job for job in sync.JOBS if sync.job_enabled(cfg, job) and job not in result["jobs"]]
 
 
 def shown(result: dict[str, Any]) -> dict[str, Any]:
@@ -1061,17 +1088,18 @@ class Setup:
         self.alerts: dict[str, Any] | None = None
 
     def show(self) -> dict[str, Any]:
+        opn, unifi, jobs, alerts = self.opn, self.unifi, self.jobs, self.alerts     # finish() can empty them meanwhile
         out: dict[str, Any] = {}
-        if self.opn:
-            out["opnsense"] = {k: self.opn[k] for k in ("url", "certificate", "cards")}
-        if self.unifi:
-            out["unifi"] = {k: self.unifi[k] for k in ("url", "certificate", "site", "sites", "reads_names")} | {
-                "key": bool(self.unifi["key"]), "admin": bool(self.unifi["user"])}
-        if self.jobs:
-            out["jobs"] = self.jobs
-        if self.alerts is not None:
-            out["alerts"] = {"ntfy": bool(self.alerts["ntfy"]), "token": bool(self.alerts["token"]),
-                             "joins": self.alerts["joins"], "hc": bool(self.alerts["hc"])}
+        if opn:
+            out["opnsense"] = {k: opn[k] for k in ("url", "certificate", "cards")}
+        if unifi:
+            out["unifi"] = {k: unifi[k] for k in ("url", "certificate", "site", "sites", "reads_names")} | {
+                "key": bool(unifi["key"]), "admin": bool(unifi["user"])}
+        if jobs:
+            out["jobs"] = jobs
+        if alerts is not None:
+            out["alerts"] = {"ntfy": bool(alerts["ntfy"]), "token": bool(alerts["token"]),
+                             "joins": alerts["joins"], "hc": bool(alerts["hc"])}
         return out
 
     @staticmethod
@@ -1175,7 +1203,7 @@ class Setup:
     def _sites(url: str, key: str, user: str, password: str, verify: bool) -> list[tuple[str, str]]:
         if not key:
             classic = sync.UniFiClassic(url, username=user, password=password, verify_tls=verify)
-            rows = [(s.get("name") or "", s.get("desc") or s.get("name") or "") for s in classic.sites()]
+            rows = [(s.get("name") or "", s.get("desc") or "") for s in classic.sites()]
         else:
             official = sync.UniFiOfficial(url, key, verify_tls=verify)
             status, version = sync.unifi_version(official)
@@ -1193,7 +1221,8 @@ class Setup:
 
     @staticmethod
     def _reads_names(u: dict[str, Any], sites: list[str]) -> str:
-        """The first of these sites whose devices' names its sign-in may read, "" for none; Bad: a local admin that can't."""
+        """The first of these sites whose devices' names its sign-in may read, "" for none. Bad: a local admin that can't,
+        or the sign-in or the server fails."""
         try:
             classic = sync.UniFiClassic(u["url"], api_key=None if u["user"] else u["key"], username=u["user"] or None,
                                         password=u["password"] or None, unifi_os=True if u["key"] else "auto",
@@ -1209,7 +1238,8 @@ class Setup:
                 raise Bad(refused_login(err, u["url"]), login_field(err)) from err
             except sync.ApiError as err:
                 if err.status not in (401, 403):
-                    raise Bad(sync.not_reached(u["url"], err) if err.status in sync.BUSY else f"UniFi: {err}", "unifi.url") from err
+                    said = str(err) if str(err).startswith("UniFi") else f"UniFi: {err}"
+                    raise Bad(sync.not_reached(u["url"], err) if err.status in sync.BUSY else said, "unifi.url") from err
         if u["user"]:
             where = f"the site \u201c{dict(u['sites'])[sites[0]]}\u201d" if len(sites) == 1 else "a site"
             raise Bad(f"This admin can't read device names: give it Site Admin on {where}.", "unifi.password")
@@ -1287,10 +1317,9 @@ class Setup:
         text, env = self._files()
         results = self.runner.check(text, {"SYNC_ARGS": variable("SYNC_ARGS"), **env}, "--check", "")
         out = shown(results[-1])
-        # What only --check says, and a job that SYNC_ARGS --only leaves out.
+        # What only --check says.
         out["notes"] = [line.removeprefix("note ").strip() for line in results[0]["lines"] if line.startswith("note ")] + out["notes"]
-        out["not_done"] = out["not_done"] + [j for j in ("vlans", "names", "aliases")
-                                             if self.jobs.get(j) and j not in results[-1]["jobs"]]
+        out["not_done"] = out["not_done"] + left_out(text, results[-1])
         return out
 
     def finish(self, given: dict[str, Any]) -> None:
@@ -1352,9 +1381,14 @@ class Panel:
             problem = str(err)
         runner, args = self.runner, variable("SYNC_ARGS")
         its = sync_args(args)
+        apply = its.apply if its else None          # None: the runs refuse SYNC_ARGS or sync.env, and do nothing
+        try:
+            env_checked()
+        except Bad:
+            apply = None
         return {"screen": "panel", "version": sync.__version__, "now": time.time(),
                 "running": runner.running or runner.asked, "paused": PAUSED.exists(), "next": runner.next, "problem": problem, "jobs": jobs,
-                "only": sync.jobs_of(its.only) if its else sync.JOBS, "apply": bool(its and its.apply), "last": runner.history.last,
+                "only": sync.jobs_of(its.only) if its else sync.JOBS, "apply": apply, "last": runner.history.last,
                 "recent": runner.history.recent, "rev": runner.history.rev, "minutes": runner.minutes()}
 
 
@@ -1440,7 +1474,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except (ValueError, RecursionError) as err:
             raise Bad("Not JSON.") from err
         if not isinstance(given, dict):
-            raise Bad("Not JSON.")
+            raise Bad("Not a JSON object.")
         return given
 
     def do_POST(self) -> None:
@@ -1542,7 +1576,7 @@ def certificate(door: Door) -> None:
     ours = CERT.exists() and door.store.get("certificate") == fingerprint(CERT)
     if ours and KEY.exists():
         try:
-            load_pair(ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER))
+            load_pair()
         except OSError:                             # a key that doesn't fit is someone's own
             ours = False
     if (os.path.lexists(CERT) or os.path.lexists(KEY)) and not ours:       # a link to nowhere is someone's too
@@ -1572,11 +1606,13 @@ def certificate(door: Door) -> None:
         os.replace(key, KEY)
 
 
-def load_pair(context: ssl.SSLContext) -> None:
+def load_pair() -> ssl.SSLContext:
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     try:
         context.load_cert_chain(CERT, KEY, password="")        # else it asks for one, and waits
     except ssl.SSLError as err:
         raise OSError(f"panel.crt and panel.key can't be used (they must fit, without a passphrase): {err}") from err
+    return context
 
 
 def html_page() -> tuple[bytes, str]:
@@ -1624,8 +1660,7 @@ def main(argv: list[str]) -> int:
                 if not (CERT.exists() and KEY.exists()):
                     raise
                 log(f"panel: certificate not changed: {err}")
-            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            load_pair(context)
+            context = load_pair()
         Handler.panel, Handler.tls = panel, context is not None
         Handler.page, Handler.policy = html_page()
         try:
@@ -1657,7 +1692,11 @@ def main(argv: list[str]) -> int:
     server.server_close()
     if not stopped:
         log("The panel is off: PANEL=off, or a config.toml and no password (PANEL=on: on again)")
-    return 143 if stopped else 0
+    if stopped:                                     # what a request's thread is at: they aren't waited for
+        with panel.runner.one:                      # a check's run got the TERM too: its sign-out, its copy of config.toml
+            pass
+    with WRITING:                                   # a save writes both its files
+        return 143 if stopped else 0
 
 
 def keep_certificate(panel: Panel, server: Server) -> None:
@@ -1669,8 +1708,7 @@ def keep_certificate(panel: Panel, server: Server) -> None:
             now = fingerprint(CERT)
             if now != seen:
                 # A new one: in the one in use, a key of another kind would go beside ours, which would still be served.
-                context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-                load_pair(context)
+                context = load_pair()
                 server.context, seen = context, now
         except (OSError, subprocess.SubprocessError) as err:
             log(f"panel: certificate not changed: {err}")

@@ -94,7 +94,7 @@ Without an API key everything goes through the classic API with a username + pas
   UniFi refuses more than some 5 sign-ins in a few minutes, and an install alone can need that many: wait a few minutes
   before you run it again. If the login takes it for UniFi OS (or the reverse), set `unifi_os = false` (or `true`) in
   `[unifi]`; the default `"auto"` asks the server. Behind a proxy that always answers the first page with HTTP 502 or
-  503, set `false` too; `--setup` can't go on there: write `config.toml` by hand (Run).
+  503, set `false` too; neither setup (`--setup`, the panel's) can go on there: write `config.toml` by hand (Run).
 
 ## Run
 
@@ -312,9 +312,10 @@ Notes:
 | `stg`, `dev` | what is being tested, what is being worked on |
 
 Start a container with it and a volume or folder at `/config` that user 65534 can write to; the volume keeps the
-settings when a new image replaces the container. Then open `https://<its address>:8443` (Docker: the host's
-address): the panel's guided setup asks for the addresses and keys. The code it wants first is in the container's log.
-Or run the setup in the container's console:
+settings when a new image replaces the container. Then open `https://<its address>:8443` (Docker: the host's address):
+the panel's guided setup asks for the addresses and keys. It leaves the default network's name, unused networks,
+networks left out of new devices and Wi-Fi names to Advanced. The code it wants first is in the container's log. Or run
+the setup in the container's console:
 
 ```sh
 docker exec -it NAME /app/entrypoint.sh --setup      # elsewhere: the same command in the container's console
@@ -331,9 +332,10 @@ run with these options.
 
 #### The panel
 
-A web page in the container image, at port 8443: what its runs did (not ones started in the console), a dry run or a run
-now, a pause, and under Advanced every setting of `config.toml`, whether runs make changes and how often they run;
-"Check changes" shows what the next run would do before you save.
+A web page in the container image, at port 8443: what its runs did (kept 90 days, 4 MiB at most, in
+`/config/history.json`; not ones started in the console), a dry run or a run now, a pause, and under Advanced every
+setting of `config.toml`, whether runs make changes and how often they run; "Check changes" shows what the next run
+would do before you save.
 
 - It is on while `/config` has no `config.toml`, and stays on once its password is set. With a `config.toml` made
   without it, and no password yet, it is off until `PANEL=on` is set, on the container or in `sync.env`. `PANEL=off`:
@@ -341,19 +343,22 @@ now, a pause, and under Advanced every setting of `config.toml`, whether runs ma
 - It makes its own certificate, so the browser warns. To use yours, put it in `/config` as `panel.crt` and
   `panel.key` (without a passphrase), readable by user 65534; a running panel takes it within an hour. Behind a proxy
   that has one: `PANEL_HTTP=on`, then the panel speaks plain http. The proxy has to pass the `Host` header on (nginx:
-  `proxy_set_header Host $host;`). Serve it at the root of its own name, not under a path. Wrong passwords then count for
-  everyone together; "Forgot it" still gets in.
+  `proxy_set_header Host $host;`). Serve it at the root of its own name, not under a path. After five wrong passwords,
+  tries must be 30 seconds apart; behind a proxy they count for everyone together, and "Forgot it" still gets in.
 - A pause also holds while the panel is off or can't start: it is the file `/config/paused`.
 - "Dry run", "Check changes" and the setup's dry run send no alert and no ping; "Run now" does, like a scheduled run:
   with changes off it is a dry run, but with alerts.
 - "Check changes" doesn't test whether the keys may write: after switching a job on, run `--check` in the container.
 - "Make these changes" on Overview runs once with changes on, also while changes are off; it looks again, so it can make
   more or other changes than listed.
+- After a run stopped at a limit, "Allow this once" ("Make these changes anyway" while changes are off) runs once with
+  changes on and past the limits, like `--force`; the setup's "Allow once and turn on" does so for its first run. These
+  look again too.
 - Before you turn changes on, back up both servers ([First real run](#first-real-run)).
 - Password forgotten: "Forgot it" prints a new code in the container's log. Anyone who can read that log can set the
-  password. If you delete `/config/panel.json`, set `PANEL=on` if there is a `config.toml` (or the panel stays off). In
-  that case, or when `panel.json` was broken as a new password was set, also delete the `panel.crt` and `panel.key` the
-  panel made (or they aren't renewed), and restart the container.
+  password. If you delete `/config/panel.json`, set `PANEL=on` if there is a `config.toml` (or the panel stays off).
+  After deleting `panel.json`, or if it was broken when a new password was set, also delete the `panel.crt` and
+  `panel.key` the panel made (or they aren't renewed), and restart the container.
 - Keys, passwords, tokens and alert addresses are never shown again. The ones typed in the panel are kept in `sync.env`
   in plain text, as the runs need them.
 - Saving keeps the old files as `config.toml.panel.bak` and `sync.env.panel.bak`, each until the panel changes that file
@@ -451,7 +456,7 @@ says what still uses it: Wi-Fi names, UniFi devices, switch port profiles, and c
   one only.
 
 **Wi-Fi names.** `[wifi]` holds the network you expect each Wi-Fi name on, and each run adds a note when one is
-on another, missing or turned off. The setup can save the current state. A name used by several Wi-Fi
+on another, missing or turned off. `--setup` can save the current state. A name used by several Wi-Fi
 networks takes a list, which can also hold the networks its further passwords lead to:
 
 ```toml

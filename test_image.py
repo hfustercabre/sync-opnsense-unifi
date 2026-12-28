@@ -100,6 +100,10 @@ class EntrypointTest(unittest.TestCase):
             self.assertLess(time.monotonic(), deadline, f"no {text!r} in {name}: {self.read(name)!r}")
             time.sleep(0.05)
 
+    def short_sleep(self, long: str = "10") -> None:
+        """This sleep of the loop's is written down and lasts a moment."""
+        write_exe(self.bin / "sleep", f'#!/bin/sh\nif [ "$1" = {long} ]; then echo {long} >> slept; set -- 0.1; fi\nexec /bin/sleep "$1"\n')
+
     def test_each_run_reads_sync_env_again(self) -> None:
         for shell in SHELLS:
             with self.subTest(shell=shell):
@@ -124,19 +128,25 @@ class EntrypointTest(unittest.TestCase):
 esac
 shift
 """, 1))
-        (self.config / "config.toml").touch()
+        self.short_sleep("300")
         for shell in SHELLS:
-            for rc in "0", "1":
+            for rc in "0", "1", "137":
                 with self.subTest(shell=shell, rc=rc):
+                    (self.config / "config.toml").unlink(missing_ok=True)       # neither of these is the loop's to say
+                    (self.config / "paused").touch()
+                    (self.tmp / "slept").unlink(missing_ok=True)
                     (self.tmp / "wanted").touch()
                     (self.tmp / "asked").unlink(missing_ok=True)
                     self.start(shell, PANEL_RC=rc, SYNC_INTERVAL="1")
                     self.wait_for("panel\n")
+                    (self.config / "config.toml").touch()
+                    (self.config / "paused").unlink()
                     time.sleep(0.5)
                     self.assertEqual(self.read("out"), "panel\n")         # no run beside it
                     (self.tmp / "wanted").unlink()
                     self.wait_for(f"run {self.options}\n", times=2)        # gone or broken: the runs go on
-                    self.assertEqual(self.read("log").count("The panel has stopped"), int(rc))
+                    self.assertEqual(self.read("log").count("The panel has stopped"), int(rc != "0"))
+                    self.assertEqual(self.read("slept"), "300\n" if rc == "137" else "")        # killed: its run may still be going
                     (self.tmp / "wanted").touch()
                     if rc == "0":
                         self.wait_for("panel\n", times=2)                  # wanted again
@@ -164,7 +174,7 @@ shift
 
     def test_a_pause_of_the_panel_holds_without_it(self) -> None:
         (self.config / "config.toml").touch()
-        write_exe(self.bin / "sleep", '#!/bin/sh\nif [ "$1" = 10 ]; then echo 10 >> slept; set -- 0.1; fi\nexec /bin/sleep "$1"\n')
+        self.short_sleep()
         for shell in SHELLS:
             with self.subTest(shell=shell):
                 (self.tmp / "slept").unlink(missing_ok=True)
@@ -193,7 +203,7 @@ shift
 
     def test_waits_for_what_a_run_needs(self) -> None:
         # Said once: no container that ends and starts over, nor a log that fills up.
-        write_exe(self.bin / "sleep", '#!/bin/sh\nif [ "$1" = 10 ]; then echo 10 >> slept; set -- 0.1; fi\nexec /bin/sleep "$1"\n')
+        self.short_sleep()
         no_config, wrong = "No config.toml in /config yet.", "SYNC_INTERVAL must be a number of seconds over 0"
         for shell in SHELLS:
             for interval in "10min", "5 m", "0":
@@ -467,7 +477,8 @@ class ImageTest(test_sync.FakeServers):
 
     def test_the_loop(self) -> None:
         box = self.start_box("box")
-        self.wait_for(box, "No config.toml in /config yet.")
+        self.wait_for(box, "Set it up in the panel")
+        self.assertEqual(self.docker("exec", box, "python", "-c", LISTENS), "True")
         self.write("sync.env", "OPN_KEY=k\nOPN_SECRET=s\nUNIFI_API_KEY=key\nSYNC_ARGS=--apply --only vlans\nSYNC_INTERVAL=2\n")
         self.write("config.toml", self.toml)
         self.wait_for(box, "Everything is in sync")                           # the second run

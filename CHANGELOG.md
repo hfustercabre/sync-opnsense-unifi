@@ -11,7 +11,8 @@ versions: [Semantic Versioning](https://semver.org/).
   and dry runs on request, a pause, turning changes on, and every setting of `config.toml`, with a look at what a change
   would do before it is saved. It has a password and its own certificate (README, The panel). A container without
   `config.toml` serves it from the start (`PANEL=off`: never). One that already has a `config.toml` stays as it is,
-  without a panel, until `PANEL=on` is set (Docker: to use it, also publish the port with `-p 8443:8443`).
+  without a panel, until `PANEL=on` is set (Docker: to use it, also publish the port with `-p 8443:8443`). The
+  installer's installs (LXC, Docker Compose, OPNsense) have no panel.
 
 ## [0.5.0] - 2026-12-26
 

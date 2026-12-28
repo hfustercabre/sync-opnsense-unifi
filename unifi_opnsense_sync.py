@@ -1153,6 +1153,9 @@ class UniFiClassic:
             return shown()
         except ApiError as err:
             raise NotReadBack(err) from err
+        except Terminated as stop:
+            stop.taken = True
+            raise
 
     def rename_network(self, net_id: str, name: str) -> None:
         """Changes only a network's name: its object read now, sent back whole with the new name, then
@@ -1168,6 +1171,9 @@ class UniFiClassic:
                 after = self._whole(net_id)
         except ApiError as err:
             raise NotReadBack(err) from err
+        except Terminated as stop:
+            stop.taken = True
+            raise
         if after.get("name") != name:
             raise ApiError(f"UniFi: the network '{before.get('name')}' was not renamed to '{name}', though UniFi said ok")
         may_differ = {"name"} | ({"setting_preference"} - before.keys())
@@ -1948,6 +1954,7 @@ def plan_vlans(opn_vlans: list[dict], unifi_nets: list[dict], cfg: dict,
     if guard_tmpl and not supports_guard:
         plan.notes.append("vlans.dhcp_guard is set but DHCP Guarding needs the official API "
                           "(unifi.api_key); left alone")
+        plan.not_done.append("vlans")
         guard_tmpl = None
     if not parents:
         plan.notes.append("vlans.parents is empty: syncing VLANs on every parent, including WAN "
@@ -2052,6 +2059,7 @@ def plan_vlans(opn_vlans: list[dict], unifi_nets: list[dict], cfg: dict,
     delete = setting(cfg, "vlans", "delete_unused")
     if delete and not supports_guard:
         plan.notes.append("vlans.delete_unused needs the official API (unifi.api_key); nothing deleted")
+        plan.not_done.append("vlans")
         delete = False
     for tag, net in sorted(by_tag.items()):
         if tag in wanted_tags or not can_be_unused(net):
@@ -2068,6 +2076,8 @@ def plan_vlans(opn_vlans: list[dict], unifi_nets: list[dict], cfg: dict,
             said += " UniFi shows no Wi-Fi name, device, client or port profile on it, but a switch port can still carry it."
         if unknown:
             said += f" Not known: {'; '.join(unknown)}."
+            if delete and not uses:
+                plan.not_done.append("vlans")
         origin = origin_of(net)
         stays = "Left as is" if uses else ("Left as is; delete it in UniFi" + " Fabric" * (origin == "ORCHESTRATED")
                                            + " if it is stale")
@@ -3204,20 +3214,20 @@ def may_write_notes(classic: UniFiClassic, official: UniFiOfficial | None) -> bo
 
 def drop_codes(a: Action, classic: UniFiClassic) -> bool:
     """The joins job's code off the notes of the devices that have a Hosts entry now. False: UniFi refused, and took none."""
-    taken = refused = False
+    refused = False
     clients = clients_by_mac(classic)
     for c in (clients[mac] for mac in a.payload["macs"] if mac in clients):
         note = c.get("note") or ""
         if SEEN_MARK_RE.search(note):
             try:
                 classic.update_client(c["_id"], {"note": without_mark(note, SEEN_MARK_RE)})
-                a.made = taken = True           # already here: a later one can stop the run
+                a.made = True                   # already here: a later one can stop the run
             except ApiError as err:
                 if not not_taken(err):
                     raise
                 refused = True
                 say(f"warning: UniFi didn't change the note of {norm_mac(c.get('mac'))}; left as is: {err}", file=sys.stderr)
-    return taken or not refused
+    return a.made or not refused
 
 
 def send_join(a: Action, classic: UniFiClassic, official: UniFiOfficial | None, ntfy: tuple[str, str | None]) -> bool:
@@ -3410,7 +3420,7 @@ def apply(plan: Plan, opn: OPNsense, classic: UniFiClassic, nets_api: Any, direc
             a.made = made
     except BaseException as exc:
         first = exc
-        if isinstance(exc, Taken):
+        if isinstance(exc, Taken) or isinstance(exc, Terminated) and exc.taken:
             a.made = True
         if isinstance(exc, (Refused, NotSent)):      # nothing saved yet: no reload
             touched.discard(fresh)
@@ -4387,8 +4397,8 @@ def https_address(server: str, url: str) -> str:
 
 
 def certificate_problem(url: str) -> str:
-    """Why url's certificate doesn't pass the check, "" when it does. Asked before any key or password is sent.
-    Unreachable: no connection for another reason."""
+    """Why the certificate of url, an https one, doesn't pass the check, "" when it does. Asked before any key or
+    password is sent. Unreachable: no connection for another reason."""
     try:
         Http(url, True).request("GET", "/")
     except Unreachable as err:
@@ -4815,7 +4825,7 @@ def config_text(a: dict[str, Any]) -> str:
         "",
         "[names]".ljust(36) + " # device names",
         kv("enabled", a["names"]),
-        kv("direction", "opnsense_to_unifi", "OPNsense owns the names (Hosts entries -> UniFi client names)"),
+        kv("direction", "opnsense_to_unifi", '"opnsense_to_unifi" = OPNsense owns the names (Hosts entries -> UniFi client names)'),
         " " * 37 + '# "unifi_to_opnsense" = the old direction; "both" is not built yet',
         kv("name_from", "host", '"host" (the Hosts entry\'s host name) or "description" (falls back to host)'),
         kv("create_missing", True, "add devices UniFi hasn't seen yet, so they show up already named"),
@@ -5375,8 +5385,6 @@ def run(cfg: dict, jobs: list[str], *, do_apply: bool, force: bool,
                              or setting(vlans_cfg, "vlans", "default_name") == "rename")
             total.add(plan_networks(opn, official, nets, vlans_cfg, classic_nets, use.of, exclude, opn_vlans()))
             total.notes += excluded_changed(exclude, nets, total, opn_tags)
-            if setting(vlans_cfg, "vlans", "delete_unused") and "clients" in kept and cut_short(kept["known clients"]):
-                total.not_done.append("vlans")          # it asked what uses a network: none is deleted
         except ApiError as err:
             with_left_out(err)
             raise
@@ -5527,7 +5535,8 @@ def run(cfg: dict, jobs: list[str], *, do_apply: bool, force: bool,
 
 class Terminated(BaseException):
     """SIGTERM during a run (systemd's time limit, a container stop): not an Exception, so only
-    apply's finally (the reloads) and main see it."""
+    apply's finally (the reloads) and main see it. taken: UniFi had said ok to the change it stopped."""
+    taken = False
 
 
 def _on_sigterm(signum: int, frame: Any) -> None:

@@ -196,6 +196,7 @@ const field=(k,label,help,o={})=>`<div class="f"><label for="${id(k)}">${label}$
 const more=(rows,n,extra,id)=>`<ul class="changes">${rows.slice(0,n).join("")}</ul>${rows.length>n?`<details class="plain" id="${id}"><summary id="${id}-s">${rows.length-n+extra} more</summary><ul class="changes">${rows.slice(n).join("")}${extra?`<li class="mute">and ${extra} more</li>`:""}</ul></details>`:""}`;
 const change=c=>`<li><span>${esc(c.text)}</span><span class="mute">${c.left?"Not made":(JOBS[c.job]||[c.job])[0]}</span>${(c.lines||[]).length?`<small>${c.lines.map(esc).join("<br>")}</small>`:""}</li>`;
 const changes=(r,id="d-more")=>more((r.changes||[]).map(change),12,r.more||0,id);
+const noteList=a=>`<ul class="changes">${a.map(x=>`<li class="mute">${esc(x)}</li>`).join("")}</ul>`;
 const reason=r=>`${r.why?`<p>${esc(r.why)}</p>`:""}${(r.fails||[]).length?`<ul class="changes">${r.fails.map(x=>`<li>${esc(x)}</li>`).join("")}</ul>`:""}`;
 const count=r=>(r.changes||[]).length+(r.more||0);
 const head=(right="")=>`<div class="top"><span class="name">unifi-opnsense-sync<small>${esc(st?.version)}</small></span>${right}</div>`;
@@ -214,20 +215,20 @@ function bar(){
  <div class="ends"><span>${esc(when(from))}</span><span>Now</span></div></section>`}
 function over(){
  const r=st.last, k=r?.kind, off=!!st.running||!!st.problem, wait=k==="waiting"&&!r.applied;
- const undone=(r?.changes||[]).filter(c=>c.left).length, wrote=e=>e.kind==="changed"||e.made, tags=Object.keys(JOBS).map(j=>jobState(j,r)[1]);
+ const undone=(r?.changes||[]).filter(c=>c.left).length, wrote=e=>e.made, tags=Object.keys(JOBS).map(j=>jobState(j,r)[1]);
  const title=st.problem?["bad",Object.keys(st.jobs).length?"No runs":"config.toml can't be read"]:st.running?["","Running\u2026"]:!r?["","No run yet"]:k==="failed"?["bad",r.limit?"The last run stopped at a limit":"The last run failed"]:k==="waiting"?["warn",headOf(r)]:r.beyond?.length?["warn","Some changes not made"]:undone?["warn",`${n1(undone,"change")} not made`]:tags.some(t=>t.endsWith("to check"))?["warn","Wi-Fi to check"]:tags.includes("Not checked")?["","Not everything was checked"]:["ok","Everything is in sync"];
  const last=hist.find(wrote);
  const next=st.paused?"Paused: no runs on their own until you resume.":st.running?"":st.next<now()+5?"The next one starts now.":`Next at ${when(st.next)}.`;
  const sub=st.problem?esc(st.problem):[r?`Last run ${when(r.t)}, ${took(r.took)}.`:"",next,last&&k!=="failed"?`Last change ${when(last.t)}.`:""].filter(Boolean).join(" ");
  const main=wait?button("Make these changes","apply",{main:1,off}):r?.limit?button(st.apply?"Allow this once":"Make these changes anyway","force",{main:1,off}):button("Run now","run",{main:1,off});
  const rows=hist.filter(wrote).flatMap(e=>(e.changes||[]).filter(c=>!c.left).map(c=>[c,e])).slice(0,4);
- return `<div class="state"><div role="status"><h1 class="${title[0]}">${title[1]}</h1><p>${sub}</p>${st.apply||st.problem?"":`<p class="mute">Changes are off: each run only shows what it would change. <button class="link" id="b-turnon" data-group="0">Turn them on</button></p>`}</div>
+ return `<div class="state"><div role="status"><h1 class="${title[0]}">${title[1]}</h1><p>${sub}</p>${st.apply!==false||st.problem?"":`<p class="mute">Changes are off: each run only shows what it would change. <button class="link" id="b-turnon" data-group="0">Turn them on</button></p>`}</div>
  <div class="btns">${main}${wait||r?.limit?button("Run now","run",{off}):""}${st.apply||r?.limit?button("Dry run","dry",{off}):""}${button(st.paused?"Resume":"Pause","pause")}</div></div>
  ${rest()}${k==="failed"&&!st.running?`<div class="card pad gap">${reason(r)}${r.limit?`<div style="margin-top:8px">${changes(r)}</div>`:""}</div>`:""}
  ${bar()}
  <section class="card pad gap"><h2>Latest changes</h2>${rows.length?`<ul class="changes">${rows.map(([c,e])=>`<li><span>${esc(c.text)}</span><span class="mute num">${esc(when(e.t))}</span></li>`).join("")}</ul>`:`<p class="mute">None yet.</p>`}<button class="link" id="b-allruns" data-tab="runs">All runs</button></section>
  <section class="card">${Object.keys(JOBS).map(j=>jobRow(j,r)).join("")}</section>
- ${r?.notes?.length?`<details class="card" style="margin-top:14px" id="d-notes"><summary id="d-notes-s">Notes (${r.notes.length})</summary><div class="in"><ul class="changes">${r.notes.map(x=>`<li class="mute">${esc(x)}</li>`).join("")}</ul></div></details>`:""}`}
+ ${r?.notes?.length?`<details class="card" style="margin-top:14px" id="d-notes"><summary id="d-notes-s">Notes (${r.notes.length})</summary><div class="in">${noteList(r.notes)}</div></details>`:""}`}
 function jobState(j,r){
  const its=(r?.changes||[]).filter(c=>c.job===j&&(!r.applied||c.left));
  const unknown=!r||!r.planned||((r.not_done||[]).includes(j)&&!its.length)||!r.jobs.includes(j);
@@ -240,7 +241,7 @@ function jobRow(j,r){const [cls,tag,what]=jobState(j,r);
 
 // ---- Runs
 function runs(){
- const fits=e=>(filter==="all"||(filter==="bad"?e.kind==="failed":e.made||e.kind==="changed"||e.kind==="waiting"))&&(!job||(e.changes||[]).some(c=>c.job===job));
+ const fits=e=>(filter==="all"||(filter==="bad"?e.kind==="failed":e.made||e.kind==="waiting"))&&(!job||(e.changes||[]).some(c=>c.job===job));
  const L=hist.filter(fits);let d="";
  const rows=L.map(e=>{const end=e.to||e.t, h=day(end)!==d?`<h3>${esc(d=day(end))}</h3>`:"", range=`${esc(when(e.t))} to ${esc(date(e.t)===date(end)?clock(end):when(end))}`;
   if(e.kind==="quiet")return h+`<div class="ent"><span></span><span class="q">${e.n>1?`${e.n} runs without changes, ${range}`:`No changes at ${clock(e.t)}`}</span></div>`;
@@ -260,13 +261,13 @@ function control(f){
   if(open[f.key])return `<input type="password" ${a} value="${esc(edits[f.key]||"")}" autocomplete="new-password">`;
   return `<span class="sec"><span class="mute">${edits[f.key]===""?"Will be removed":f.set?"Set, never shown":"Not set"}</span>${f.locked?"":`<span><button class="btn" id="${id(f.key)}" data-open="${esc(f.key)}" ${busy?"disabled":""} aria-label="${f.set?"Replace":"Add"} ${esc(f.label)}">${f.set?"Replace":"Add"}</button>${f.set&&!f.key.startsWith("opnsense.")&&edits[f.key]!==""?` <button class="link" data-drop="${esc(f.key)}" ${busy?"disabled":""} aria-label="Remove ${esc(f.label)}">Remove</button>`:""}</span>`}</span>`}
  if(f.kind==="lines"||f.kind==="map")return `<textarea rows="3" ${a} spellcheck="false">${esc(v)}</textarea>`;
- return `<input type="${f.kind==="number"&&f.key!=="run.minutes"?"number":"text"}" ${f.kind==="number"?'inputmode="decimal"':""} ${a} value="${esc(v)}" autocomplete="off" spellcheck="false">`}
+ return `<input type="${f.kind==="number"&&f.key!=="run.minutes"?"number":"text"}" ${f.kind==="number"?`inputmode="${f.key==="run.minutes"?"decimal":"numeric"}"`:""} ${a} value="${esc(v)}" autocomplete="off" spellcheck="false">`}
 // A secret's label is no part of its button: a click on it would press that.
-const setting=f=>`<div class="set"><label ${f.kind==="secret"&&!open[f.key]?"":`for="${id(f.key)}"`}>${esc(f.label)}${f.help?`<span class="help">${esc(f.help)}</span>`:""}${f.locked?`<span class="help">${esc(f.locked)}</span>`:""}<code>${esc(f.key.replace(/^\./,"").replace("run.apply","SYNC_ARGS").replace("run.minutes","SYNC_INTERVAL"))}</code></label><div>${control(f)}${why(f.key)}</div></div>`;
+const setting=f=>`<div class="set"><label ${f.kind==="secret"&&!open[f.key]?"":`for="${id(f.key)}"`}>${esc(f.label)}${f.help?`<span class="help">${esc(f.help)}</span>`:""}${f.locked?`<span class="help">${esc(f.locked)}</span>`:""}<code>${esc(f.key.replace(/^\./,"").replace("run.apply","SYNC_ARGS").replace("run.minutes","SYNC_INTERVAL (seconds)"))}</code></label><div>${control(f)}${why(f.key)}</div></div>`;
 function saveBar(){
  const dirty=Object.keys(edits).length;
  if(checked){const bad=checked.kind==="failed", n=count(checked);
-  return `<div class="save"><div class="out" role="status">${bad?`<b class="bad">With these settings the next run would fail</b>${reason(checked)}${checked.limit?changes(checked):""}`:n?`<b>${edits["run.apply"]??st.apply?`The next run would make ${n1(n,"change")}`:`${n1(n,"change")} would be waiting`}</b>${changes(checked)}`:checked.not_done?.length?"<b>Not everything was checked</b>":`<b class="ok">Nothing would change with these settings.</b>`}${checked.notes.length?`<details class="plain" id="d-check"><summary id="d-check-s">Notes (${checked.notes.length})</summary><ul class="changes">${checked.notes.map(x=>`<li class="mute">${esc(x)}</li>`).join("")}</ul></details>`:""}</div>${err.error&&!err.field?`<p class="why" role="alert">${esc(err.error)}</p>`:""}<div><span></span><span class="btns">${button("Discard","discard")}${button(bad?"Save anyway":"Save","save",{main:1,wait:"Saving\u2026"})}</span></div></div>`}
+  return `<div class="save"><div class="out" role="status">${bad?`<b class="bad">With these settings the next run would fail</b>${reason(checked)}${checked.limit?changes(checked):""}`:n?`<b>${edits["run.apply"]??st.apply?`The next run would make ${n1(n,"change")}`:`${n1(n,"change")} would be waiting`}</b>${changes(checked)}`:checked.not_done?.length?"<b>Not everything was checked</b>":`<b class="ok">Nothing would change with these settings.</b>`}${checked.notes.length?`<details class="plain" id="d-check"><summary id="d-check-s">Notes (${checked.notes.length})</summary>${noteList(checked.notes)}</details>`:""}</div>${err.error&&!err.field?`<p class="why" role="alert">${esc(err.error)}</p>`:""}<div><span></span><span class="btns">${button("Discard","discard")}${button(bad?"Save anyway":"Save","save",{main:1,wait:"Saving\u2026"})}</span></div></div>`}
  return `<div class="save">${err.error&&!err.field?`<p class="why" role="alert">${esc(err.error)}</p>`:""}<div><span class="mute" role="status">${busy==="check"?"Trying them without changing anything\u2026":said||(dirty?`${n1(dirty,"setting")} not saved yet.`:"No unsaved changes.")}</span><span class="btns">${button("Discard","discard",{off:!dirty})}${button("Check changes","check",{main:1,off:!dirty,wait:"Checking\u2026"})}</span></div></div>`}
 const groupName=g=>`${esc(g.name)}${g.fields.some(f=>f.key in edits)?` <span class="chg" aria-label="changed">\u2022</span>`:""}`;
 function adv(){
@@ -298,7 +299,7 @@ const cert=(c,who)=>c===""?["Certificate",`<span class="ok">Valid</span>`,"Check
 const foot=(main,name,o={})=>`<div class="foot">${o.back===false?"<span></span>":`<button type="button" class="btn" id="b-back" data-do="back" ${busy?"disabled":""}>Back</button>`}<span class="btns">${o.x||""}${button(main,name,{main:1,wait:o.wait||"Trying\u2026",off:o.off})}</span></div>`;
 const chk=(k,b,s,on,extra="")=>`<label class="chk"><input type="checkbox" id="${id(k)}" data-pick="${esc(k)}" ${on?"checked":""} ${extra}><span><b>${b}</b>${s?`<small>${s}</small>`:""}</span></label>`;
 const done=()=>st.setup;
-const secretField=(k,label,help,set)=>set&&!open[k]?`<div class="f"><label>${label}</label><div class="sec"><span class="mute">Set, not shown again</span><button type="button" class="btn" id="open-${id(k)}" data-open="${k}">Change</button></div></div>`:field(k,label,help,{pw:1});
+const secretField=(k,label,help,set)=>set&&!open[k]?`<div class="f"><label>${label}</label><div class="sec"><span class="mute">Set, not shown again</span><button type="button" class="btn" id="open-${id(k)}" data-open="${k}" aria-label="Change ${label}" ${busy?"disabled":""}>Change</button></div></div>`:field(k,label,help,{pw:1});
 const PAGES=[null,
  ()=>{const o=done().opnsense;
   if(o&&!open.opn)return `<h1>Connect OPNsense</h1>${result([["Address",esc(host(o.url))],cert(o.certificate,"OPNsense"),["Key",`<span class="ok">Accepted</span>`,"Not shown again."]])}${foot("Continue","next",{back:false,x:button("Change","redo-opn")})}`;
@@ -306,7 +307,7 @@ const PAGES=[null,
  ()=>{const u=done().unifi;
   if(u&&!open.unifi)return `<h1>Connect UniFi</h1>${result([["Address",esc(host(u.url))],cert(u.certificate,"UniFi"),[u.key&&u.admin?"Key and admin":u.key?"Key":"Admin",`<span class="ok">Accepted</span>`,"Not shown again."],...(u.sites.length>1?[]:[["Site",esc(u.sites[0][1])]])])}${u.sites.length>1?`<div class="f"><label for="site">Site</label><select id="site">${u.sites.map(([r,n])=>`<option value="${esc(r)}" ${r===((err.error||busy)&&V.site||u.site)?"selected":""}>${esc(n)}</option>`).join("")}</select></div>`:""}${rest()}${foot("Continue","next",{x:button("Change","redo-unifi")})}`;
   const both=mode==="both", admin=both||mode==="admin";
-  return `<h1>Connect UniFi</h1><p class="mute">${both?"The API key stays. This local-only admin (Site Admin), without two-step login, does what the key can't.":admin?"Use a local-only admin (Site Admin) without two-step login.":"The key comes from UniFi Network &gt; Integrations (before 11: Settings &gt; Control Plane &gt; Integrations) &gt; Create API Key."}</p>${both?"":field("unifi.url","Address",`UniFi OS Server uses port 11443, a console none${admin?", a self-hosted Network Application 8443":""}.`,{ph:"https://192.168.1.20:11443"})}
+  return `<h1>Connect UniFi</h1><p class="mute">${both?"The API key stays. This local-only admin (Site Admin), without two-step login, does what the key can't.":admin?"Use a local-only admin (Site Admin) without two-step login.":"The key comes from UniFi Network &gt; Integrations (before 11: Settings &gt; Control Plane &gt; Integrations) &gt; Create API Key."}</p>${both?"":field("unifi.url","Address",`UniFi OS Server uses port 11443; a console needs none${admin?"; a self-hosted Network Application 8443":""}.`,{ph:"https://192.168.1.20:11443"})}
   ${admin?field("unifi.username","Username","")+field("unifi.password","Password","",{pw:1}):field("unifi.api_key","API key","",{pw:1})}
   ${both?"":`<button type="button" class="link" id="b-mode" data-do="mode" style="margin-top:8px">${admin?"Use an API key instead":"No API key? Use a local admin"}</button>`}${rest()}${HTTP()}${foot("Connect","try-unifi")}`},
  ()=>{const cards=done().opnsense.cards, p=pick, short=(p.names||p.aliases)&&!done().unifi.reads_names;p.seen=true;
@@ -327,10 +328,12 @@ const PAGES=[null,
   const n=count(dry);
   if(dry.kind==="failed"&&!dry.limit)return `<h1 class="bad">The dry run failed</h1><p class="mute">Nothing has been changed or saved.</p><div style="margin-top:12px">${reason(dry)}</div>${rest()}${foot("Try again","dry-first")}`;
   return `<h1>${n?`The first run would make ${n1(n,"change")}`:dry.not_done?.length?"Not everything was checked":"Everything already matches"}</h1><p class="mute">Nothing has been changed yet.</p>${n?`<div class="card" style="padding:4px 16px;margin-top:14px">${changes(dry)}</div>`:""}
+  ${n&&dry.not_done?.length?`<p class="note">Not checked: ${[...new Set(dry.not_done)].map(j=>JOBS[j][0]).join(", ")}.</p>`:""}
   ${dry.limit?`<p class="note">${esc(dry.why.replace(/\.?$/,"."))} If the list looks right, allow it for this run only.</p>`:""}
-  ${dry.notes.length?`<details class="plain" id="d-dry"><summary id="d-dry-s">Notes (${dry.notes.length})</summary><ul class="changes">${dry.notes.map(x=>`<li class="mute">${esc(x)}</li>`).join("")}</ul></details>`:""}
-  <p style="margin-top:14px">${!st.minutes?"SYNC_INTERVAL must be a number of seconds over 0: no runs until it is.":dry.limit?`After that, runs start every ${n1(+st.minutes.toFixed(1),"minute")} and keep to the limit.`:`A run starts now, then every ${n1(+st.minutes.toFixed(1),"minute")}. With changes off, each run only shows what it would do.`}</p>
-  ${rest()}${foot(dry.limit?"Allow once and turn on":"Turn on changes","finish",{x:button("Keep changes off","finish-off"),wait:"Saving\u2026"})}`}];
+  ${dry.notes.length?`<details class="plain" id="d-dry"><summary id="d-dry-s">Notes (${dry.notes.length})</summary>${noteList(dry.notes)}</details>`:""}
+  <p style="margin-top:14px">${!st.minutes?"SYNC_INTERVAL must be a number of seconds over 0: no runs until it is.":dry.limit?`After that, runs start every ${every()} and keep to the limit.`:`A run starts now, then every ${every()}. With changes off, each run only shows what it would do.`}</p>
+  ${rest()}${foot(dry.limit?"Allow once and turn on":"Turn on changes","finish",{x:button("Keep changes off","finish-off",{wait:"Saving\u2026"}),wait:"Saving\u2026"})}`}];
+const every=()=>n1(Math.max(.1,+st.minutes.toFixed(1)),"minute");
 const ADMIN=what=>`<div class="note bad">This UniFi key can't read device names. ${what} a local admin.<br><button type="button" class="link" data-do="add-admin">Add a local admin</button></div>`;
 function answer(i){const s=done();
  return i===1?`${host(s.opnsense.url)}, key accepted`:i===2?`${host(s.unifi.url)}, ${s.unifi.key?"key accepted":"admin signed in"}`:i===3?["vlans","names","aliases"].filter(j=>s.jobs?.[j]).map(j=>JOBS[j][0]).join(", "):
@@ -338,10 +341,10 @@ function answer(i){const s=done();
 function wizard(){
  return `<p class="phase">Step ${step} of 5</p><div class="wiz"><ol class="steps" aria-label="Steps">${[1,2,3,4,5].map(i=>`<li class="${i<step?"done":i===step?"now":""}" ${i===step?'aria-current="step"':""}><span class="dot" aria-hidden="true">${i<step?"\u2713":i}</span><span><b>${STEPS[i]}</b>${i<step?`<small>${esc(answer(i))}</small>`:""}</span></li>`).join("")}</ol><form class="card pad">${PAGES[step]()}</form></div>`}
 function begin(){               // where the setup was: the server keeps the answers until its end
- const s=st.setup;step=!s.opnsense?1:!s.unifi?2:!s.jobs?3:!s.alerts?4:5;mode="key";open={};pick=null;choose()}
+ const s=st.setup;step=!s.opnsense?1:!s.unifi?2:!s.jobs?3:!s.alerts?4:5;mode="key";open={};pick=null}
 function choose(){const s=st.setup, asked=pick?.asked, blind=pick?.blind;if(!s.unifi||!s.opnsense)return;       // asked: what the user did with its box; blind: it couldn't be ticked
  const j=s.jobs||{vlans:true,names:s.unifi.reads_names,aliases:false,parents:s.opnsense.cards.filter(c=>c.on).map(c=>c.id)};
- pick={vlans:j.vlans,names:j.names,aliases:j.aliases,parents:[...j.parents],asked,blind:!s.unifi.reads_names,joins:asked!=null?asked&&s.unifi.reads_names:s.alerts?.ntfy&&!blind?s.alerts.joins:s.unifi.reads_names};
+ pick={vlans:j.vlans,names:j.names,aliases:j.aliases,parents:[...j.parents],asked,blind:blind||!s.unifi.reads_names,joins:asked!=null?asked&&s.unifi.reads_names:s.alerts?.ntfy&&!blind?s.alerts.joins:s.unifi.reads_names};
  V.cards=s.opnsense.cards.length?"":j.parents.join(", ")}
 // After UniFi or its site changed: what was ticked but not sent yet stays.
 function again(){const p=pick,c=V.cards;choose();if(p?.seen){const{vlans,names,aliases,parents,seen}=p;Object.assign(pick,{vlans,names,aliases,parents,seen});V.cards=c}}
@@ -414,7 +417,8 @@ document.addEventListener("click",e=>{
  else if(d.open){open[d.open]=true;if(edits[d.open]===""){delete edits[d.open];checked=null}       // not removed after all
   if(d.open==="alerts.ntfy_url"&&st.setup?.alerts?.token)open["alerts.ntfy_token"]=true;draw();$(id(d.open))?.focus();return}
  else if(d.drop){edit(d.drop,"");draw();$(id(d.drop))?.focus();return}
- else{if(d.group!==undefined){group=+d.group;tab="adv"}else tab=d.tab;err={};
+ else{if(t.id==="b-allruns"){filter="all";job=""}
+  if(d.group!==undefined){group=+d.group;tab="adv"}else tab=d.tab;err={};
   if(tab==="adv"&&(!sets||!Object.keys(edits).length)){draw();getSettings().catch(x=>{if(x.status===401)return load().catch(()=>{});err=x}).then(draw);return}}
  draw();if(hit)$("r"+hit)?.scrollIntoView({block:"center"})});
 document.addEventListener("submit",e=>e.preventDefault());         // Enter clicks the form's main button
