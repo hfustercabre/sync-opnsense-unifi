@@ -216,6 +216,23 @@ const CASES = {
     await page.press("Check changes");
     assert.match(page.text, /Refused/);             // the next one is shown again
   },
+  async "a refusal after another tab signed out leaves the group that is open"() {
+    const page = await panelWith(run());
+    page.answers.settings = {groups: [...fields, {name: "Limits", fields: [{key: ".max_changes", label: "Most changes", help: "", kind: "number", choices: [], value: 5}]}]};
+    await page.click({tab: "adv"});
+    for (const out of [false, true]) {
+      await page.click({group: "0"});
+      await page.type({key: "unifi.site"}, "halle");
+      page.answers.check = () => {
+        page.click({group: "1"});
+        if (out) page.storage({key: "panel", newValue: null});
+        return {status: 400, error: "Refused.", field: "unifi.site"};
+      };
+      await page.press("Check changes");
+      assert.match(page.text, out ? /Most changes/ : /Refused/);
+      assert.doesNotMatch(page.text, out ? /Refused/ : /Most changes/);
+    }
+  },
   async "the site picked in the setup is sent"() {
     const answers = {state: setup(), "setup/site"({site}) { answers.state.setup.unifi.site = site; return {}; }};
     const page = await open(answers);
