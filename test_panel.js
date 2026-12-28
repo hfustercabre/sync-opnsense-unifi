@@ -190,6 +190,7 @@ const CASES = {
     await page.type({key: "unifi.site"}, "halle");
     await page.press("Sign out");
     assert.match(page.text, /1 setting not saved yet/);
+    assert.match(page.text, /No space left on device/);
     assert.deepEqual(page.kept, {panel: "abc"});
   },
   async "a check that ends after another tab signed out shows nothing"() {
@@ -647,7 +648,7 @@ const CASES = {
     await page.click({do: "signout"});
     assert.doesNotMatch(page.text, /Choose a new password/);
   },
-  async "a refused \"Forgot it\" doesn't say that a code is in the log"() {
+  async "a refused \"Forgot it\" goes back to the sign-in, unless there was a code in the last minute"() {
     for (const [status, says, not] of [[403, /Sign in/, /The code is in/], [429, /The code is in/, /Forgot it/]]) {
       const page = await open({state: {screen: "signin"}, code: {status, error: "Refused.", field: status === 429 ? "code" : ""}});
       await page.click({do: "forgot"});

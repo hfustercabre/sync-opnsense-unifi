@@ -176,6 +176,7 @@ FIELDS: dict[str, Field] = {f[0]: f for _, fields in GROUPS for f in fields}
 VARIABLES = {"opnsense.key": "OPN_KEY", "opnsense.secret": "OPN_SECRET", "unifi.api_key": "UNIFI_API_KEY",
              "unifi.username": "UNIFI_USER", "unifi.password": "UNIFI_PASS", "alerts.ntfy_url": "NTFY_URL",
              "alerts.ntfy_token": "NTFY_TOKEN", "alerts.healthchecks_url": "HC_URL"}
+SET_UP = "There is a config.toml now: change it in Advanced."
 RUN_VARIABLES = {"run.apply": "SYNC_ARGS", "run.minutes": "SYNC_INTERVAL"}
 # What is sent to an address: a new one, or a change of its certificate check to anything but Yes, needs it again, or it
 # could go to someone else.
@@ -372,7 +373,8 @@ def write_file(path: Path, text: str, mode: int = 0o600, keep: bool = False) -> 
 WRITING = threading.Lock()          # held while both files are written: main waits for it
 
 
-# Bad once the sign-in of who asks is over. Asked again right before anything is kept: a server can take its time before that.
+# Bad once the sign-in of who asks is over. Asked again before anything is kept or a check's result told:
+# a server can take its time before that.
 STILL_IN: contextvars.ContextVar[Callable[[], None]] = contextvars.ContextVar("still_in", default=lambda: None)
 
 
@@ -497,7 +499,7 @@ class Door:
         self.code_made = float("-inf")
         self.wrong: dict[str, tuple[int, float]] = {}
         self.wrong_all = 0, 0.0
-        self.known: set[str] = set()                # who signed in from there: others' wrong passwords don't hold it up
+        self.known: set[str] = set()                # addresses someone signed in from: others' wrong passwords don't hold them up
 
     @property
     def has_password(self) -> bool:
@@ -1390,7 +1392,7 @@ class Setup:
     def finish(self, given: dict[str, Any]) -> None:
         with self.lock:
             if CONFIG.exists():
-                raise Bad("There is a config.toml now: change it in Advanced.", status=409)
+                raise Bad(SET_UP, status=409)
             text, env = self._files()
             apply = given.get("apply") is True
             if "SYNC_ARGS" in os.environ and applies(os.environ["SYNC_ARGS"]) != apply:
@@ -1618,7 +1620,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if what not in self.panel.actions:
             raise Bad("Not here.", status=404)
         if what.startswith("setup/") and CONFIG.exists():           # its answers tell what is set on the container
-            raise Bad("There is a config.toml now: change it in Advanced.", status=409)
+            raise Bad(SET_UP, status=409)
         return self._json(200, self.panel.actions[what](given) or {})
 
 

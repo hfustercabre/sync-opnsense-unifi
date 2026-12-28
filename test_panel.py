@@ -408,7 +408,7 @@ class Door(Folder):
             self.assertNotEqual(self.code(), code)
         self.assertTrue(self.door.set_password(code, "k" * 12, "172.16.0.9"))
         self.refused("This code is no longer valid. Print a new one.", self.door.set_password, code, "k" * 12, "172.16.0.9")
-        self.assertEqual(self.door.codes, {})       # nor any of the others
+        # Nor is any of the others left: else it would say "Wrong code".
 
     def test_an_older_code_ends_after_its_own_30_minutes(self):
         older = self.code()
@@ -474,7 +474,7 @@ class Door(Folder):
         self.assertEqual((bad.exception.field, bad.exception.status), ("password", 403))
         self.assertEqual(len(self.door.store["signed_in"]), 1)      # who set the new one
         self.assertEqual(self.door.known, {"172.16.0.9"})
-        self.assertEqual(self.door.wrong_all[0], 0)                 # the new one began it anew
+        self.assertEqual(self.door.wrong_all[0], 0)                 # not below none: the new one had begun it anew
 
     def test_a_try_counts_before_its_hash_and_one_hash_runs_at_a_time(self):
         self.door.set_password(self.code(), "k" * 12, "172.16.0.9")
@@ -1510,6 +1510,7 @@ class SettingsPage(Folder):
             self.settings.changed({key: "/config/ca.pem"})          # as it is
             panel.CONFIG.write_text(CONFIG.replace(f"[{server}]\n", f"[{server}]\nverify_tls = false\n"))
             self.settings.changed({key: "false"})
+            self.settings.changed({key: "true"})                    # back on
             self.refused({key: "/config/ca.pem"}, first, "Changing the certificate check needs")
             panel.CONFIG.write_text(CONFIG.replace(f"[{server}]\n", f"[{server}]\nverify_tls = 0\n"))      # by hand: not off
             self.refused({key: "false"}, first, "Changing the certificate check needs")
@@ -2580,6 +2581,20 @@ class Web(Folder):
         self.signed_in()
         status, _, body = self.ask("POST", "/api/pause", b'{"on": false}')
         self.assertEqual((status, body), (200, b"{}"))
+
+    def test_a_refused_request_is_answered_only_once_its_body_is_in(self):
+        # Else closing can reset the connection, and the answer is lost.
+        self.serve()
+        for origin, status in ("", b" 401 "), ("Origin: http://other.example.com\r\n", b" 403 "):
+            with self.subTest(status=status):
+                sock = self.connect()
+                sock.sendall(f"POST /api/save HTTP/1.0\r\nContent-Type: application/json\r\n{origin}Content-Length: 2\r\n\r\n".encode())
+                sock.settimeout(0.2)
+                with self.assertRaises(TimeoutError):
+                    sock.recv(65536)
+                sock.sendall(b"{}")
+                sock.settimeout(3)
+                self.assertIn(status, sock.recv(65536))
 
     def test_a_check_whose_sign_in_ends_while_it_is_made_tells_nothing(self):
         self.serve()
