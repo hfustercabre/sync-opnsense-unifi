@@ -9,7 +9,6 @@ import base64
 import contextlib
 import hashlib
 import http.client
-import http.cookies
 import io
 import ipaddress
 import json
@@ -361,7 +360,7 @@ class Door(Folder):
 
     def code(self):
         self.assertTrue(self.door.new_code())
-        return re.fullmatch(r"Code to set the panel's password: (\w{4}-\w{4}) \(for 30 minutes\)", self.said[-1])[1]
+        return re.fullmatch(r"Code to set the panel's password: (\w{4}-\w{4}-\w{4}) \(for 30 minutes\)", self.said[-1])[1]
 
     def refused(self, text, what, *args, status=400):
         with self.assertRaises(panel.Bad) as bad:
@@ -386,24 +385,30 @@ class Door(Folder):
         self.now += 30 * 60 + 0.5
         self.refused(over, self.door.set_password, code, "k" * 12)
 
-    def test_wrong_codes_count_down_to_none(self):
+    def test_nobody_can_use_up_or_replace_the_code_in_the_log(self):
         code = self.code()
-        for left in ("4 tries left.", "3 tries left.", "2 tries left.", "1 try left."):
-            with self.assertRaisesRegex(panel.Bad, "Fill this in.") as bad:             # no try
-                self.door.set_password(" - ", "k" * 12)
-            self.assertEqual(bad.exception.field, "code")
-            self.refused(f"Wrong code. {left}", self.door.set_password, "x", "k" * 12)
-        self.refused("Wrong code, and no tries left. Print a new one.", self.door.set_password, "x", "k" * 12)
+        with self.assertRaisesRegex(panel.Bad, "Fill this in.") as bad:
+            self.door.set_password(" - ", "k" * 12)
+        self.assertEqual(bad.exception.field, "code")
+        for _ in range(29):                         # someone else, for as long as it is good
+            for wrong in "x", code[:-1], code + "A", "A" * 12:
+                self.refused("Wrong code. Use the newest one in the log.", self.door.set_password, wrong, "k" * 12)
+            self.now += 60
+            self.assertNotEqual(self.code(), code)
+        self.assertTrue(self.door.set_password(code, "k" * 12))
         self.refused("This code is no longer valid. Print a new one.", self.door.set_password, code, "k" * 12)
-        for _ in range(2):                          # a new one has them all again, also after one with some left
+        self.assertEqual(self.door.codes, {})       # nor any of the others
+
+    def test_the_codes_kept_are_bounded(self):
+        for _ in range(100):
             self.now += 60
             self.code()
-            self.refused("Wrong code. 4 tries left.", self.door.set_password, "x", "k" * 12)
+        self.assertEqual(len(self.door.codes), 31)
 
     def test_a_sign_out_that_cannot_be_saved_still_ends_here(self):
         token = self.door.set_password(self.code(), "k" * 12)
         with mock.patch.object(panel, "write_file", side_effect=OSError("full")):
-            self.door.sign_out(token)               # no error: the answer takes the cookie back
+            self.door.sign_out(token)               # no error
         self.assertFalse(self.door.knows(token))
         self.assertEqual(self.said[-1], "panel: panel.json can't be written: full")
 
@@ -476,6 +481,50 @@ class Door(Folder):
         self.refused(slow, self.door.sign_in, "k" * 12, "172.16.0.1", status=429)
         self.now += 29.5
         self.assertTrue(self.door.sign_in("k" * 12, "172.16.0.1"))
+
+    def test_one_device_with_many_addresses_is_one(self):
+        self.door.set_password(self.code(), "k" * 12)
+        for its, other in (([f"2001:db8:5:1::{i}" for i in range(1, 7)], "2001:db8:5::1"),
+                           (["fe80::1:1%eth0", "fe80::2", "fe80::2%eth1", "fe80:1::1", "fe80:2::1", "febf::1"], "fd00:5::1"),
+                           (["::ffff:172.16.0.7", "172.16.0.7"] * 3, "::ffff:172.16.0.8")):
+            with self.subTest(its=its):
+                for address in its[:5]:
+                    self.wrong(address=address)
+                self.now += 0.5
+                self.refused("Too many wrong passwords. Try again in 30 seconds.", self.door.sign_in, "k" * 12, its[5], status=429)
+                self.wrong(address=other)
+
+    def test_wrong_passwords_of_all_addresses_together_slow_new_ones_down(self):
+        self.door.set_password(self.code(), "k" * 12)
+        self.door.sign_in("k" * 12, "172.16.0.1")
+        self.door = panel.Door()                    # started again
+        self.door.sign_in("k" * 12, "172.16.0.1")
+        for i in range(50):                         # the 50th is still one of those let through
+            self.wrong(address=f"172.16.1.{i}")
+        self.now += 0.5
+        slow = "Too many wrong passwords. Try again in 30 seconds."
+        self.refused(slow, self.door.sign_in, "k" * 12, "198.51.100.1", status=429)
+        self.wrong()                                # who signed in before isn't held up: its own count alone
+        self.assertTrue(self.door.sign_in("k" * 12, "172.16.0.1"))
+        self.now += 30
+        self.wrong(address="198.51.100.2")            # one for them all
+        self.now += 0.5
+        self.refused(slow, self.door.sign_in, "k" * 12, "198.51.100.1", status=429)
+        self.now += 60
+        code = self.code()
+        self.wrong(address="198.51.100.3")
+        self.door.set_password(code, "s" * 12)      # the way in for the owner meanwhile; it starts anew
+        for i in range(50):
+            self.wrong(address=f"203.0.113.{i}")
+        self.now += 0.5
+        self.refused(slow, self.door.sign_in, "s" * 12, "172.16.0.1", status=429)       # signed in with the old one
+
+    def test_right_passwords_do_not_count_as_wrong(self):
+        self.door.set_password(self.code(), "k" * 12)
+        for i in range(60):
+            self.door.sign_in("k" * 12, f"172.16.1.{i}")
+        self.wrong(address="198.51.100.1")
+        self.assertEqual(self.door.wrong_all[0], 1)
 
     def test_a_right_password_or_a_new_one_forgets_the_wrong_ones(self):
         self.door.set_password(self.code(), "k" * 12)
@@ -1386,9 +1435,59 @@ class SettingsPage(Folder):
         panel.CONFIG.write_text(CONFIG.replace('api_key = "env:UNIFI_API_KEY"', signin))
         panel.ENV_FILE.write_text(ENV + "UNIFI_USER=admin\nUNIFI_PASS=pw\n")
         uni, key = {"unifi.url": "other.example.com"}, {"unifi.api_key": "new"}
-        self.refused(uni | key, "unifi.username", "again")
+        self.refused(uni | key, "unifi.username", "A new address needs")
         self.refused(uni | key | {"unifi.username": "admin"}, "unifi.password", "again")
         self.refused({"opnsense.url": "other.example.com", "opnsense.key": "new"}, "opnsense.secret", "again")
+
+    def test_checking_a_certificate_less_needs_everything_that_is_sent_there(self):
+        for server, first, its in (("opnsense", "opnsense.key", {"opnsense.key": "k", "opnsense.secret": "s"}),
+                                   ("unifi", "unifi.api_key", {"unifi.api_key": "k"})):
+            key = server + ".verify_tls"
+            for now in "", "verify_tls = true\n", 'verify_tls = "/config/ca.pem"\n':
+                panel.CONFIG.write_text(CONFIG.replace(f"[{server}]\n", f"[{server}]\n{now}"))
+                for given in "false", "/config/other.pem":
+                    with self.subTest(now=now, given=given):
+                        self.refused({key: given}, first, "Checking the certificate less needs")
+                        self.assertIn("verify_tls", self.settings.changed({key: given} | its)[0])
+                self.settings.changed({key: "true"})
+            self.settings.changed({key: "/config/ca.pem"})          # as it is
+            panel.CONFIG.write_text(CONFIG.replace(f"[{server}]\n", f"[{server}]\nverify_tls = false\n"))
+            self.settings.changed({key: "false"})
+        with mock.patch.dict(os.environ, {"UNIFI_API_KEY": "k"}):
+            panel.CONFIG.write_text(CONFIG)
+            self.refused({"unifi.verify_tls": "false"}, "unifi.verify_tls", "UNIFI_API_KEY is set on the container: change this by hand in config.toml.")
+
+    def test_a_save_while_a_new_address_is_tried_frees_no_key(self):
+        # The new server decides how long that takes: with the key taken out meanwhile, the old one must not go there.
+        for do in self.settings.check, self.settings.save:
+            panel.CONFIG.write_text(CONFIG)
+            panel.ENV_FILE.write_text(ENV)
+            ran = []
+
+            def slow(server, url):
+                self.settings.save({"unifi.api_key": ""})
+                return url
+            with self.subTest(do=do.__name__), mock.patch.object(panel.sync, "https_address", slow), \
+                    mock.patch.object(self.settings.runner, "check", lambda config, values, *args: ran.append((config, values)) or [  # noqa: B023
+                        {"kind": "quiet", "why": "", "changes": [], "more": 0, "limit": False, "notes": [], "not_done": [], "lines": [], "jobs": []}]):
+                with contextlib.suppress(panel.Bad):
+                    do({"unifi.url": "http://other.example.com"})
+                sent = [values.get("UNIFI_API_KEY") for config, values in ran if "other.example.com" in config]
+                self.assertNotIn("key", sent)
+                if "other.example.com" in panel.CONFIG.read_text():
+                    self.assertNotIn("UNIFI_API_KEY=key", panel.ENV_FILE.read_text())
+
+    def test_what_is_decided_on_is_what_is_sent(self):
+        # Both files changed by hand between two looks at them: there is only one.
+        reads = []
+        real = Path.read_text
+
+        def read(path, *args, **kw):
+            reads.append(path.name)
+            return real(path, *args, **kw)
+        with mock.patch.object(Path, "read_text", read), mock.patch.object(panel, "env_file", side_effect=AssertionError("again")):
+            self.refused({"unifi.url": "other.example.com"}, "unifi.api_key", "again")
+        self.assertEqual(reads.count("config.toml"), 1)
 
     def test_the_same_ntfy_address_or_none_needs_no_token(self):
         panel.CONFIG.write_text(CONFIG + '[alerts]\nntfy_url = "env:NTFY_URL"\nntfy_token = "env:NTFY_TOKEN"\n')
@@ -2234,7 +2333,7 @@ class Web(Folder):
     def setUp(self):
         super().setUp()
         self.panel = panel.Panel()
-        self.enterContext(mock.patch.multiple(panel.Handler, create=True, panel=self.panel, tls=False, page=b"<p>page</p>",
+        self.enterContext(mock.patch.multiple(panel.Handler, create=True, panel=self.panel, page=b"<p>page</p>",
                                        policy="default-src 'none'"))
 
     def serve(self, dualstack=True):
@@ -2319,7 +2418,7 @@ class Web(Folder):
         self.serve()
         self.enterContext(mock.patch.object(panel, "MAX_BODY", 16))
         for length, body, status in (("x", b"", 413), ("-1", b"{}", 413), (None, b"", 413), ("1" * 5000, b"", 413),
-                                     ("17", b"{" + b" " * 15 + b"}", 413),
+                                     ("17", b"{" + b" " * 15 + b"}", 413), ("16", b"{" * 16, 401),
                                      ("16", b"{" + b" " * 14 + b"}", 401), ("0", b"", 401)):
             with self.subTest(length=length):
                 self.assertEqual(self.ask("POST", "/api/nothing", body, Content_Length=length)[0], status)
@@ -2379,11 +2478,48 @@ class Web(Folder):
         status, _, body = self.ask("POST", "/api/pause", b'{"on": false}')
         self.assertEqual((status, body), (200, b"{}"))
 
-    def test_signing_out_takes_the_cookie_back_at_once(self):
+    def test_before_a_sign_in_little_is_read_and_less_looked_into(self):
+        self.serve()
+        fits = b'{"password": "' + b"p" * (16 * 1024 - 16) + b'"}'
+        self.assertEqual(len(fits), 16 * 1024)
+        for what in "signin", "password", "code":
+            self.assertIn(self.ask("POST", "/api/" + what, fits)[0], (200, 400, 403))
+            self.assertEqual(self.ask("POST", "/api/" + what, fits + b" ")[0], 413)
+        with mock.patch.object(panel.json, "loads", side_effect=AssertionError("looked into")):
+            self.assertEqual(self.ask("POST", "/api/save", b"[" * 200_000)[0], 401)
+        self.signed_in()
+        self.assertEqual(self.ask("POST", "/api/pause", b'{"on": false}' + b" " * 200_000)[0], 200)
+
+    def test_the_headers_are_bounded_together(self):
+        self.serve()
+        start, line, end = b"GET / HTTP/1.0\r\n", b"X: " + b"a" * 1019 + b"\r\n", b"\r\n"
+        self.assertEqual(len(line), 1024)
+        last = b"X: " + b"a" * (1024 - 3 - 2 - len(end)) + b"\r\n"         # the first line isn't counted among them
+        self.assertIn(b" 200 ", self.send(start + line * 63 + last + end))
+        self.assertNotIn(b" 200 ", self.send(start + line * 64 + end))
+        self.assertNotIn(b" 200 ", self.send(start + b"X: " + b"a" * 65000 + b"\r\n" + line + end))
+
+    def test_plain_http_under_a_name_a_website_could_have(self):
+        for origin, public in (("http://sync.example.com:8443", True), ("http://sync.example.com.", True), ("http://a.lan.example", True),
+                               ("https://sync.example.com", False), ("http://172.16.0.1:8443", False), ("http://[2001:db8::1]:8443", False),
+                               ("http://nas:8443", False), ("http://NAS.local", False), ("http://nas.home.arpa.", False),
+                               *((f"http://nas.{end}", False) for end in ("lan", "home", "internal", "localdomain", "localhost")),
+                               ("http://localhost", False), ("", False), ("http://[", True)):
+            with self.subTest(origin=origin):
+                self.assertEqual(panel.public_name(origin), public)
+        self.serve()
+        status, _, body = self.ask("POST", "/api/signin", b"{}", Origin="http://sync.example.com", Host="sync.example.com")
+        self.assertEqual((status, json.loads(body)["error"]), (403, "Open this page by its IP address, or through an HTTPS proxy."))
+
+    def test_the_setup_is_over_once_there_is_a_config(self):
         self.serve()
         self.signed_in()
-        headers = self.ask("POST", "/api/signout", Cookie="panel=abc")[1]
-        self.assertEqual(headers["Set-Cookie"], "panel=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0")
+        steps = [what for what in self.panel.actions if what.startswith("setup/")]
+        self.assertEqual(len(steps), 7)
+        panel.CONFIG.write_text(CONFIG)
+        for what in steps:
+            status, _, body = self.ask("POST", "/api/" + what, b'{"url": "https://u.example.com", "user": "a", "password": "b"}')
+            self.assertEqual((what, status, json.loads(body)["error"]), (what, 409, "There is a config.toml now: change it in Advanced."))
 
     def test_it_listens_on_every_address_of_the_kinds_the_host_has(self):
         for dualstack, family, asked in ((True, socket.AF_INET6, "::"), (False, socket.AF_INET, "0.0.0.0")):
@@ -2922,7 +3058,7 @@ class PanelTest(test_sync.FakeServers):
         self.addCleanup(shutil.rmtree, self.tmp)
         self.config = self.tmp / "config"
         self.config.mkdir()
-        self.port, self.cookie, self.proc = free_port(), "", None
+        self.port, self.session, self.proc = free_port(), "", None
         self.tls_context = None
         self.addCleanup(self.stop)
 
@@ -2970,13 +3106,13 @@ class PanelTest(test_sync.FakeServers):
         return got
 
     def ask(self, path, body=None, method=None, **headers):
-        """(status, JSON) of one request, with the cookie it has."""
+        """(status, JSON) of one request, with the sign-in it has."""
         conn = (http.client.HTTPSConnection("127.0.0.1", self.port, timeout=60, context=self.tls_context) if self.tls_context
                 else http.client.HTTPConnection("127.0.0.1", self.port, timeout=60))
         try:
             headers = {k.replace("_", "-"): v for k, v in headers.items() if v is not None}
-            if self.cookie:
-                headers.setdefault("Cookie", self.cookie)
+            if self.session:
+                headers.setdefault("X-Panel-Session", self.session)
             if body is not None:
                 headers.setdefault("Content-Type", "application/json")
             conn.request(method or ("GET" if body is None else "POST"), path,
@@ -2986,11 +3122,14 @@ class PanelTest(test_sync.FakeServers):
             raw = answer.read().decode()
         finally:
             conn.close()
-        for value in self.headers.get_all("Set-Cookie") or []:
-            morsel = next(iter(http.cookies.SimpleCookie(value).values()))
-            self.set_cookie, self.cookie = value, f"{morsel.key}={morsel.value}" if morsel.value else ""
+        self.assertNotIn("Set-Cookie", self.headers)         # every app on this host would get it
         self.answers = getattr(self, "answers", "") + raw
-        return answer.status, json.loads(raw) if "json" in self.headers["Content-Type"] else raw
+        data = json.loads(raw) if "json" in self.headers["Content-Type"] else raw
+        if answer.status == 200 and path in ("/api/signin", "/api/password"):
+            self.session = data["session"]
+        elif answer.status == 200 and path == "/api/signout":
+            self.session = ""
+        return answer.status, data
 
     def do(self, what, /, **body):
         status, data = self.ask("/api/" + what, body)
@@ -3003,7 +3142,7 @@ class PanelTest(test_sync.FakeServers):
         self.assertIn(text, got[1]["error"])
 
     def code(self):
-        return re.findall(r"panel's password: ([A-Z0-9]{4}-[A-Z0-9]{4}) \(", self.logged())[-1]
+        return re.findall(r"panel's password: ([A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}) \(", self.logged())[-1]
 
     def state(self):
         return self.ask("/api/state")[1]
@@ -3042,24 +3181,23 @@ class PanelTest(test_sync.FakeServers):
             self.assertEqual(self.ask("/api/" + path, {})[0], 401, path)
         self.refused("code", "code", "Use that one", 429)
         self.refused("password", "password", "At least 12", code=self.code(), password="short")
-        code = self.code()
-        for left in "4 tries", "3 tries", "2 tries", "1 try", "no tries":
-            self.refused("password", "code", left, code="AAAA-AAAA", password=PASSWORD)
-        self.refused("password", "code", "no longer valid", code=code, password=PASSWORD)       # the right one too
-        self.refused("code", "code", "Wait a minute", 429)
+        for _ in range(20):
+            self.refused("password", "code", "Wrong code", code="AAAA-AAAA-AAAA", password=PASSWORD)
         self.assertEqual(self.logged().count("panel's password:"), 1)
+        self.do("password", code=self.code(), password=PASSWORD)
+        self.refused("code", "code", "Wait a minute", 429)
 
     def test_password_and_sessions(self):
         self.write()
         self.start()
         self.do("password", code=self.code().lower().replace("-", " "), password=PASSWORD)
-        self.assertRegex(self.set_cookie, r"^panel=[\w-]{43}; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800$")
+        self.assertRegex(self.session, r"^[\w-]{43}$")
         self.assertEqual(self.state()["screen"], "panel")
         store = self.config / "panel.json"
         self.assertEqual(stat.S_IMODE(store.stat().st_mode), 0o600)
         self.assertNotIn(PASSWORD, store.read_text())
-        self.assertNotIn(self.cookie.partition("=")[2], store.read_text())
-        first, self.cookie = self.cookie, ""
+        self.assertNotIn(self.session, store.read_text())
+        first, self.session = self.session, ""
         self.assertEqual(self.state()["screen"], "signin")
         self.refused("password", "code", "no longer valid", code=self.code(), password=PASSWORD)      # used once
         for _ in range(panel.SLOW_AFTER):
@@ -3070,17 +3208,19 @@ class PanelTest(test_sync.FakeServers):
         self.assertNotIn("panel's password:", self.logged().rpartition("Panel: http")[2])
         self.refused("signin", "password", "Wrong password", 403, password=5)
         self.do("signin", password=PASSWORD)
-        second = self.cookie
+        second = self.session
         self.do("signout")
-        for cookie, screen in ((second, "signin"), (first, "panel"), ("panel=x", "signin"), ("panel", "signin"),
-                               ('other={"a": 1}; ' + first + "; b=2", "panel"), ("x" + first, "signin")):   # other apps' beside it
-            self.cookie = cookie
+        for session, screen in ((second, "signin"), (first, "panel"), ("x", "signin"), ("x" + first, "signin"), (first + "x", "signin")):
+            self.session = session
             self.assertEqual(self.state()["screen"], screen)
+        self.session = ""
+        for name in "panel", "__Host-panel":        # a cookie, which other apps on this host would get too, is no sign-in
+            self.assertEqual(self.ask("/api/state", Cookie=f"{name}={first}")[1]["screen"], "signin")
+            self.assertEqual(self.ask("/api/pause", {"on": True}, Cookie=f"{name}={first}")[0], 401)
         # Forgotten: a new code, a new password; the old sessions end.
-        self.cookie = ""
         self.do("code")
         self.do("password", code=self.code(), password=PASSWORD + "2")
-        self.cookie = first
+        self.session = first
         self.assertEqual(self.state()["screen"], "signin")
         self.refused("signin", "password", "Wrong password", 403, password=PASSWORD)
 
@@ -3091,6 +3231,10 @@ class PanelTest(test_sync.FakeServers):
         ok = {"Origin": f"http://{host}", "Sec_Fetch_Site": "same-origin"}
         for headers, status in ((ok, 200), ({}, 200), ({**ok, "Origin": "https://127.0.0.1"}, 200),
                                 ({"Origin": "https://sync.example.com", "X_Forwarded_Host": "sync.example.com"}, 200),
+                                ({"Origin": f"http://localhost:{self.port}", "Host": f"localhost:{self.port}"}, 200),
+                                # A website whose name now points here:
+                                ({"Origin": f"http://evil.example:{self.port}", "Host": f"evil.example:{self.port}"}, 403),
+                                ({"Origin": "http://[", "Host": "["}, 403),
                                 ({**ok, "Origin": "http://evil.example"}, 403), ({"Origin": "null"}, 403),
                                 ({"Sec_Fetch_Site": "cross-site"}, 403), ({"Sec_Fetch_Site": "same-site"}, 403),
                                 ({**ok, "Content_Type": "text/plain"}, 403),
@@ -3115,7 +3259,6 @@ class PanelTest(test_sync.FakeServers):
         self.tls_context.check_hostname = False
         with socket.create_connection(("127.0.0.1", self.port)):       # one that says nothing holds nobody up
             self.do("password", code=self.code(), password=PASSWORD)
-        self.assertRegex(self.set_cookie, r"^__Host-panel=.*; Secure$")
         self.assertEqual(self.state()["screen"], "setup")
         made = cert.read_text()
         self.stop()

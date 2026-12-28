@@ -6,8 +6,9 @@ const src = fs.readFileSync(process.argv[2], "utf8").split("<script>")[1].split(
 const plain = html => html.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").replaceAll("&#39;", "'");
 const NOW = Math.floor(Date.now() / 60000) * 60 + 10;     // not at a minute's end, when the page is drawn anew
 
-function open(answers, protocol = "https:") {
-  const calls = [], handlers = {}, timers = [];
+function open(answers, protocol = "https:", kept = {}) {          // kept: what the browser has of an earlier visit; null: it keeps nothing
+  const calls = [], handlers = {}, timers = [], sessions = [];
+  const localStorage = {getItem: k => kept[k] ?? null, setItem(k, v) { kept[k] = String(v); }, removeItem(k) { delete kept[k]; }};
   let html = "", cache = {}, draws = 0, active = null, opened = [];
   const attr = (tag, name) => tag.match(new RegExp(`\\s${name}="([^"]*)"`))?.[1];
   function find(id) {                               // the part of the page with this id, its value as the page wrote it
@@ -35,7 +36,7 @@ function open(answers, protocol = "https:") {
     querySelectorAll: () => opened.map(id => ({id})), addEventListener: (name, f) => { handlers[name] = f; }};
   const fetch = async (url, options) => {
     const what = url.slice("/api/".length), body = options.body && JSON.parse(options.body);
-    calls.push([what, body]);
+    calls.push([what, body]); sessions.push(options.headers?.["X-Panel-Session"]);
     if (body) assert.deepEqual([options.method, options.headers?.["Content-Type"]], ["POST", "application/json"]);
     let answer = typeof answers[what] === "function" ? answers[what](body) : answers[what] ?? {};
     if (answer === "down") throw new TypeError("no connection");
@@ -43,11 +44,11 @@ function open(answers, protocol = "https:") {
     const status = answer.status || 200;
     return {ok: status < 400, status, json: async () => { if (answer === "no JSON" || answer.raw) throw new SyntaxError("no JSON"); return answer; }};
   };
-  new Function("document", "fetch", "location", "setTimeout", "addEventListener", src)(
-    document, fetch, {protocol}, (f, ms) => timers.push([f, ms]), (name, f) => { handlers[name] = f; });
+  new Function("document", "fetch", "location", "setTimeout", "addEventListener", "localStorage", src)(
+    document, fetch, {protocol}, (f, ms) => timers.push([f, ms]), (name, f) => { handlers[name] = f; }, localStorage);
   const settle = async () => { for (let i = 0; i < 30; i++) await new Promise(r => setImmediate(r)); };
   const page = {
-    answers, calls, find, settle, sent: what => calls.filter(c => c[0] === what).map(c => c[1]),
+    answers, calls, sessions, kept, find, settle, sent: what => calls.filter(c => c[0] === what).map(c => c[1]),
     get html() { return html; }, get text() { return plain(html); }, get draws() { return draws; },
     document, get focused() { return active?.id; }, unfold(id) { opened = [id]; },
     async click(dataset) {                          // only what is on the page and can be clicked
@@ -102,6 +103,32 @@ const NO_NAMES = {unifi: {...unifi, reads_names: false}};
 const HOSTILE = '<img src=x onerror="alert(1)">';
 
 const CASES = {
+  async "a sign-in is kept by the browser, sent with every request, and gone after signing out"() {
+    for (const kept of [{}, null]) {
+      const answers = {state: {screen: "signin", new: false}, history: entries, signout: {},
+        signin() { answers.state = state(run()); return {session: "abc"}; }};
+      const page = await open(answers, "https:", kept);
+      assert.deepEqual(page.sessions, [undefined]);
+      await page.type({v: "password"}, "p".repeat(12));
+      await page.press("Sign in");
+      assert.deepEqual(page.sessions.slice(1), [undefined, "abc", "abc"]);       // the sign-in, then state and history
+      if (kept) assert.deepEqual(kept, {panel: "abc"});
+      answers.state = {screen: "signin", new: false};
+      await page.press("Sign out");
+      assert.deepEqual(page.sessions.slice(-2), ["abc", undefined]);
+      if (kept) assert.deepEqual(kept, {});
+    }
+    const back = await open({state: state(run()), history: entries}, "https:", {panel: "abc"});
+    assert.deepEqual(back.sessions, ["abc", "abc"]);
+  },
+  async "a new password signs in too"() {
+    const answers = {state: {screen: "password", new: true}, password() { answers.state = setup(); return {session: "abc"}; }};
+    const page = await open(answers);
+    await page.type({v: "code"}, "AAAA-AAAA-AAAA");
+    for (const key of ["password", "again"]) await page.type({v: key}, "p".repeat(12));
+    await page.press("Continue");
+    assert.deepEqual([page.kept, page.sessions.at(-1)], [{panel: "abc"}, "abc"]);
+  },
   async "the site picked in the setup is sent"() {
     const answers = {state: setup(), "setup/site"({site}) { answers.state.setup.unifi.site = site; return {}; }};
     const page = await open(answers);

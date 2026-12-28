@@ -155,9 +155,14 @@ let sets=null, group=0, edits={}, checked=null;              // Advanced
 let step=0, ended="", V={}, open={}, mode="key", dry=null, pick=null;   // setup: V holds what is typed until it is sent
 let gate="", err={}, busy="", drawn="";
 
+// The sign-in: kept for this address and port alone, where a cookie would go to every app on this host.
+let mine="";                                                 // in a browser that keeps nothing: until the page is closed
+const session=()=>{try{return localStorage.getItem("panel")||mine}catch{return mine}};
+const signed=s=>{mine=s;try{if(s)localStorage.setItem("panel",s);else localStorage.removeItem("panel")}catch{}};
+
 async function api(what,body){
- let r;
- try{r=await fetch("/api/"+what,body===undefined?{cache:"no-store"}:{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)})}
+ let r;const headers={};if(session())headers["X-Panel-Session"]=session();
+ try{r=await fetch("/api/"+what,body===undefined?{cache:"no-store",headers}:{method:"POST",headers:{...headers,"Content-Type":"application/json"},body:JSON.stringify(body)})}
  catch{throw{error:"The panel doesn't answer. Is the container running?",field:""}}
  let d={};try{d=await r.json()}catch{if(r.ok)throw{error:"The panel doesn't answer. Is the container running?",field:""}}      // a proxy's own page
  if(!r.ok)throw{error:d.error||`HTTP ${r.status}`,field:d.field||"",status:r.status};
@@ -287,7 +292,7 @@ function door(){
  if(st.screen==="signin"&&gate!=="forgot")return `<form class="card pad gate"><h1>Sign in</h1>${field("password","Password","",{pw:1,auto:"current-password"})}${rest()}${HTTP()}<div class="foot"><button type="button" class="link" data-do="forgot">Forgot it</button>${button("Sign in","signin",{main:1})}</div></form>`;
  const forgot=st.screen==="signin";
  return `<form class="card pad gate"><h1>${forgot?"Choose a new password":st.new?"Set up the sync":"Choose the panel's password"}</h1><p>${forgot?"The code is in the container's log.":st.new?"First, a password for this panel. Then the addresses and keys.":"Your settings and keys stay as they are."}</p>
- ${field("code","Code from the container's log","",{cls:"code",ph:"XXXX-XXXX",auto:"one-time-code"})}
+ ${field("code","Code from the container's log","",{cls:"code",ph:"XXXX-XXXX-XXXX",auto:"one-time-code"})}
  <p class="small mute" style="margin-top:6px">It's valid for 30 minutes. <button type="button" class="link" id="b-code" data-do="code">Print a new one</button>${said?` <span role="status">${said}</span>`:""}</p>
  ${field("password","Password","At least 12 characters.",{pw:1,auto:"new-password"})}${field("again","Password again","",{pw:1,auto:"new-password"})}${rest()}${HTTP()}
  <div class="foot">${forgot?`<button type="button" class="btn" id="b-signinpage" data-do="signinpage">Back</button>`:"<span></span>"}${button(st.new?"Continue":"Save password","password",{main:1})}</div></form>`}
@@ -356,11 +361,11 @@ const DO={
  code:()=>act("code",async()=>{await api("code",{});said="Done, look at the log."}),
  forgot:()=>act("forgot",async()=>{gate="forgot";V={};await api("code",{})}),
  signinpage(){gate="";err={};V={};draw()},
- signin:()=>act("signin",async()=>{await api("signin",{password:V.password||""});V={};await load()}),
+ signin:()=>act("signin",async()=>{signed((await api("signin",{password:V.password||""})).session);V={};await load()}),
  password:()=>act("password",async()=>{
   if((V.password||"")!==(V.again||""))throw{error:"The two passwords differ.",field:"again"};
-  await api("password",{code:V.code||"",password:V.password||""});V={};gate="";await load()}),
- signout:()=>act("signout",async()=>{await api("signout",{});edits={};open={};checked=null;await load()}),
+  signed((await api("password",{code:V.code||"",password:V.password||""})).session);V={};gate="";await load()}),
+ signout:()=>act("signout",async()=>{await api("signout",{});signed("");edits={};open={};checked=null;await load()}),
  ...Object.fromEntries(["run","dry","apply","force"].map(w=>[w,()=>act(w,async()=>{await api("run",{what:w});await load()})])),
  pause:()=>act("pause",async()=>{await api("pause",{on:!st.paused});await load()}),
  discard(){edits={};open={};checked=null;err={};said="";draw()},
