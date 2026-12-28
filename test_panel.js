@@ -256,7 +256,7 @@ const CASES = {
       assert.match(page.text, title);
       assert.doesNotMatch(page.text, /Not checked:/);
     }
-    for (const [not_done, said] of [[["names", "wifi", "names"], true], [[], false]]) {
+    for (const [not_done, said] of [[["names", "wifi"], true], [[], false]]) {
       const page = await open({state: setup({jobs, alerts: {}}), "setup/dry": run({kind: "waiting", applied: false, changes: [change], not_done})});
       await page.press("Try it");
       assert.match(page.text, /The first run would make 1 change/);
@@ -1118,11 +1118,11 @@ const CASES = {
   },
   async "a check that ends at a limit lists the changes"() {
     const page = await panelWith(run());
-    Object.assign(page.answers, {settings: {groups: fields}, check: run({kind: "failed", why: "Too many", limit: true, changes: [change]})});
+    Object.assign(page.answers, {settings: {groups: fields}, check: run({kind: "failed", why: "Too many", limit: true, changes: [change], not_done: ["aliases"]})});
     await page.click({tab: "adv"});
     await page.type({key: "unifi.site"}, "halle");
     await page.click({do: "check"});
-    assert.match(page.text, /the next run would fail.*Too many.*Halle.*Save anyway/);
+    assert.match(page.text, /the next run would fail.*Too many.*Halle.*Not checked: Aliases\..*Save anyway/);
   },
   async "what is clicked or typed in keeps the focus"() {
     // draw() writes the page anew and finds the focus again by its id.

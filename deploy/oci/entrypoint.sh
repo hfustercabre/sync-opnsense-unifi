@@ -66,7 +66,7 @@ while :; do
         rc=$?
         echo "The panel has stopped: the runs go on without it until the container is started again."
         panel=
-        # Killed (143: it was asked to stop, and waited for its run): a run of its own may still be going.
+        # Killed (not 143: asked to stop, it waited for its run): a run of its own may still be going.
         if [ "$rc" -gt 128 ] && [ "$rc" != 143 ]; then sleep 300 & wait $!; fi
     fi
     say=
