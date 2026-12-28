@@ -1040,7 +1040,8 @@ class Settings:
             tls = FIELDS[key][3] == "tls"
             old = self._variable(cfg, key, kept)[1] if key in VARIABLES else self._value(cfg, key)
             new = secret(key, given[key]) if key in VARIABLES else config[split_key(key)]
-            if new is True or new == (old.rstrip("/") if isinstance(old, str) else old):
+            old = old.rstrip("/") if isinstance(old, str) else old
+            if new is True or type(new) is type(old) and new == old:        # 0 is no False
                 continue                            # the same one, or a certificate checked in full
             for secret_key in its:
                 if self._variable(cfg, secret_key, kept)[1] is not None and secret_key not in given:
@@ -1548,7 +1549,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             with contextlib.suppress(ValueError):
                 return urllib.parse.urlsplit(value if "://" in value else f"//{value}").hostname
             return None
-        return host(origin) in [host(self.headers[h]) for h in ("Host", "X-Forwarded-Host") if self.headers.get(h)]
+        # "null": a page that hides where it is from; this one never does.
+        return origin != "null" and host(origin) in [host(self.headers[h]) for h in ("Host", "X-Forwarded-Host") if self.headers.get(h)]
 
     def _body(self, most: int) -> dict[str, Any]:
         length = self.headers.get("Content-Length") or ""

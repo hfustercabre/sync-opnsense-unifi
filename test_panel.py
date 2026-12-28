@@ -459,6 +459,7 @@ class Door(Folder):
         self.assertEqual((bad.exception.field, bad.exception.status), ("password", 403))
         self.assertEqual(len(self.door.store["signed_in"]), 1)      # who set the new one
         self.assertEqual(self.door.known, {"172.16.0.9"})
+        self.assertEqual(self.door.wrong_all[0], 0)                 # the new one began it anew
 
     def test_a_try_counts_before_its_hash_and_one_hash_runs_at_a_time(self):
         self.door.set_password(self.code(), "k" * 12, "172.16.0.9")
@@ -1494,6 +1495,8 @@ class SettingsPage(Folder):
             panel.CONFIG.write_text(CONFIG.replace(f"[{server}]\n", f"[{server}]\nverify_tls = false\n"))
             self.settings.changed({key: "false"})
             self.refused({key: "/config/ca.pem"}, first, "Changing the certificate check needs")
+            panel.CONFIG.write_text(CONFIG.replace(f"[{server}]\n", f"[{server}]\nverify_tls = 0\n"))      # by hand: not off
+            self.refused({key: "false"}, first, "Changing the certificate check needs")
         with mock.patch.dict(os.environ, {"UNIFI_API_KEY": "k"}):
             panel.CONFIG.write_text(CONFIG)
             self.refused({"unifi.verify_tls": "false"}, "unifi.verify_tls", "UNIFI_API_KEY is set on the container: change the certificate check by hand in config.toml.")
@@ -1543,6 +1546,7 @@ class SettingsPage(Folder):
             with mock.patch.object(panel.sync, "read_env_file", wraps=panel.sync.read_env_file) as values, \
                     mock.patch.object(self.settings.runner, "check", return_value=[QUIET]) as check:
                 self.settings.check({"unifi.url": "other.example.com", "unifi.api_key": "new"})
+            self.assertEqual(reads.count("config.toml"), 2)         # one for each call
         self.assertEqual((values.call_count, check.call_args[0][1]["UNIFI_API_KEY"]), (1, "new"))
 
     def test_the_same_ntfy_address_or_none_needs_no_token(self):
@@ -3350,6 +3354,7 @@ class PanelTest(test_sync.FakeServers):
                                 # One that can't be read:
                                 ({"Origin": "http://[", "Host": "["}, 403),
                                 ({**ok, "Origin": "http://evil.example"}, 403), ({"Origin": "null"}, 403),
+                                ({"Origin": "null", "X_Forwarded_Host": "null"}, 403),
                                 ({"Sec_Fetch_Site": "cross-site"}, 403), ({"Sec_Fetch_Site": "same-site"}, 403),
                                 ({**ok, "Content_Type": "text/plain"}, 403),
                                 ({**ok, "Content_Type": "application/x-www-form-urlencoded"}, 403)):
