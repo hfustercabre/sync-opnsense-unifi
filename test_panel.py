@@ -547,11 +547,14 @@ class Door(Folder):
         self.now += 0.5
         self.refused(slow, self.door.sign_in, "s" * 12, "172.16.0.1", status=429)       # signed in with the old one
 
-    def test_a_right_password_starts_no_wait_for_the_others(self):
+    def test_a_right_password_starts_or_ends_no_wait_for_the_others(self):
         self.door.set_password(self.code(), "k" * 12, "172.16.0.9")
         for i in range(50):
             self.wrong(address=f"172.16.1.{i}")
-        self.now += 30
+        self.now += 1
+        self.door.sign_in("k" * 12, "172.16.0.9")
+        self.refused("Too many wrong passwords. Try again in 30 seconds.", self.door.sign_in, "k" * 12, "198.51.100.1", status=429)
+        self.now += 29
         self.door.sign_in("k" * 12, "172.16.0.9")
         self.now += 0.5
         self.assertTrue(self.door.sign_in("k" * 12, "198.51.100.1"))
@@ -2201,8 +2204,19 @@ class Finish(Steps):
         self.setup.opn["cards"] = []                # what this step would keep is another
         its = [dict(self.setup.opn), dict(self.setup.unifi), dict(self.setup.jobs), dict(self.setup.alerts)]
 
+        answered = []                               # the sign-in ends while the server is asked
+
         def over():
-            raise panel.Bad("Sign in first.", status=401)
+            if answered:
+                raise panel.Bad("Sign in first.", status=401)
+
+        def then(ask):
+            def asked(*args):
+                result = ask(*args)
+                answered.append(True)
+                return result
+            return asked
+        self.runner.check.side_effect = then(lambda *_: [{"lines": []}])
         kept = panel.STILL_IN.set(over)
         self.addCleanup(panel.STILL_IN.reset, kept)
         for name, step in (("opnsense", self.opn), ("unifi", lambda: self.uni(key="", **ADMIN)),
@@ -2210,7 +2224,9 @@ class Finish(Steps):
                            ("jobs", lambda: self.setup.what({"names": True, "parents": []})),
                            ("alerts", lambda: self.setup.tell({"hc": "https://hc.example.com/x"})), ("dry", self.setup.dry),
                            ("finish", lambda: self.setup.finish({}))):
-            with self.subTest(step=name):
+            with self.subTest(step=name), mock.patch.object(panel.sync, "parent_choices", then(panel.sync.parent_choices)), \
+                    mock.patch.object(panel.Setup, "_reads_names", staticmethod(then(panel.Setup._reads_names))):
+                answered[:] = [True] if name in ("jobs", "alerts", "finish") else []       # these ask no server
                 self.refused(lambda _, step=step: step(), None, "", "Sign in first.", 401)
                 self.assertEqual([self.setup.opn, self.setup.unifi, self.setup.jobs, self.setup.alerts], its)
         self.assertEqual(list(self.tmp.iterdir()), [])
