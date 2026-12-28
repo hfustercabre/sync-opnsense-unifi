@@ -159,6 +159,7 @@ let gate="", err={}, busy="", drawn="";
 let mine="";                                                 // in a browser that keeps nothing: until the page is closed
 const session=()=>{let s=mine;try{s=mine||localStorage.getItem("panel")||""}catch{}return /^[\w-]*$/.test(s)?s:""};      // else no request could be sent
 const signed=s=>{try{if(s)localStorage.setItem("panel",s);else localStorage.removeItem("panel");mine=""}catch{mine=s}};
+const forget=()=>{edits={};open={};checked=null};            // what was typed in Advanced
 
 async function api(what,body){
  let r;const s=session(),headers=s?{"X-Panel-Session":s}:{};
@@ -170,8 +171,7 @@ async function api(what,body){
 
 async function load(){
  st=await api("state");lost=false;
- if(st.screen!=="panel"){hist=[];sets=null;histRev="";tab="over";
-  if(st.screen==="signin"&&!session()){edits={};open={};checked=null}}      // signed out, here or in another tab: what was typed is for nobody else
+ if(st.screen!=="panel"){hist=[];sets=null;histRev="";tab="over"}
  else{skew=st.now-Date.now()/1000;const rev=`${st.rev} ${st.last?.t}`;      // the count starts again with the panel
   if(rev!==histRev){hist=(await api("history",{})).entries;histRev=rev}}}
 
@@ -366,12 +366,12 @@ const DO={
  password:()=>act("password",async()=>{
   if((V.password||"")!==(V.again||""))throw{error:"The two passwords differ.",field:"again"};
   signed((await api("password",{code:V.code||"",password:V.password||""})).session);V={};gate="";await load()}),
- signout:()=>act("signout",async()=>{await api("signout",{});signed("");await load()}),
+ signout:()=>act("signout",async()=>{await api("signout",{});signed("");forget();await load()}),
  ...Object.fromEntries(["run","dry","apply","force"].map(w=>[w,()=>act(w,async()=>{await api("run",{what:w});await load()})])),
  pause:()=>act("pause",async()=>{await api("pause",{on:!st.paused});await load()}),
- discard(){edits={};open={};checked=null;err={};said="";draw()},
+ discard(){forget();err={};said="";draw()},
  check:()=>act("check",async()=>{checked=await api("check",{values:edits})}),
- save:()=>act("save",async()=>{await api("save",{values:edits});edits={};open={};checked=null;await getSettings();await load();said="Saved. The next run uses the new settings."}),
+ save:()=>act("save",async()=>{await api("save",{values:edits});forget();await getSettings();await load();said="Saved. The next run uses the new settings."}),
  // the setup
  back(){if(step===1||(step===2&&open.unifi&&done().unifi))open.opn=open.unifi=false;else step--;for(const k in open)if(k.startsWith("alerts.")&&!V[k]&&!(k==="alerts.ntfy_token"&&V["alerts.ntfy_url"]))delete open[k];      // "Change" with nothing typed; a new address needs its token
   err={};dry=null;draw()},
@@ -438,6 +438,7 @@ document.addEventListener("change",e=>{const t=e.target,d=t.dataset;
  else if(d.key&&(t.type==="checkbox"||t.tagName==="SELECT")){
   const v=sets.flatMap(g=>g.fields).find(f=>f.key===d.key).value;       // the CA file it had
   edit(d.key,t.type==="checkbox"?t.checked:t.value!=="file"?t.value:v==="true"||v==="false"?"":v);draw()}});
+addEventListener("storage",e=>{if(e.key==="panel"&&!e.newValue){forget();draw()}});      // another tab signed out: for nobody else
 addEventListener("beforeunload",e=>{if(Object.keys(edits).length)e.preventDefault()});
 
 // Overview and Runs follow the runs; the other screens change only by what is done on them.

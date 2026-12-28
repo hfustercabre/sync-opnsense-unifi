@@ -72,6 +72,7 @@ function open(answers, protocol = "https:", kept = {}) {          // kept: what 
       handlers[how]({target: {dataset, value, type: "text", tagName: "INPUT", ...more}}); await settle();
     },
     leave() { let asks = false; handlers.beforeunload({preventDefault() { asks = true; }}); return asks; },
+    storage(change) { handlers.storage(change); },
     async timer() { const [f] = timers.shift(); f(); await settle(); },
     card(title) { return plain(html.split('<div class="job">').find(part => part.includes(`<b>${title}</b>`))); },
   };
@@ -135,15 +136,24 @@ const CASES = {
     tabs[0].answers.settings = {groups: fields};
     await tabs[0].click({tab: "adv"});
     await tabs[0].type({key: "unifi.site"}, "halle");
+    for (const other of [{key: "panel", newValue: "three"}, {key: "x", newValue: null}]) tabs[0].storage(other);
+    assert.match(tabs[0].text, /1 setting not saved yet/);
     await tabs[1].press("Sign out");
+    tabs[0].storage({key: "panel", newValue: null});            // the browser tells the other tabs
+    assert.match(tabs[0].text, /No unsaved changes/);           // what was typed is for nobody else
     tabs[0].answers.state = {screen: "signin"};
     await tabs[0].timer();
     assert.equal(tabs[0].sessions.at(-1), undefined);
     assert.match(tabs[0].text, /Sign in/);
-    await tabs[0].type({v: "password"}, "p");
-    await tabs[0].press("Sign in");
-    await tabs[0].click({tab: "adv"});
-    assert.match(tabs[0].text, /No unsaved changes/);           // what was typed is for nobody else
+  },
+  async "signing out forgets what was typed, also when the panel stops answering"() {
+    const page = await panelWith(run());
+    page.answers.settings = {groups: fields};
+    await page.click({tab: "adv"});
+    await page.type({key: "unifi.site"}, "halle");
+    page.answers.state = "down";
+    await page.press("Sign out");
+    assert.match(page.text, /No unsaved changes/);
   },
   async "a new password signs in too"() {
     const answers = {state: {screen: "password", new: true}, password() { answers.state = setup(); return {session: "abc"}; }};
