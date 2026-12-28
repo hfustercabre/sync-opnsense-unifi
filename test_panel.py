@@ -1524,10 +1524,10 @@ class SettingsPage(Folder):
                     mock.patch.object(self.settings.runner, "check", lambda config, values, *args: ran.append((config, values)) or [  # noqa: B023
                         QUIET]):
                 do({"unifi.url": "http://other.example.com"})
-            self.assertIn("UNIFI_API_KEY=\n", panel.ENV_FILE.read_text())
-            sent = [values["UNIFI_API_KEY"] for config, values in ran if "other.example.com" in config]
-            saved = "other.example.com" in panel.CONFIG.read_text()
-            self.assertEqual((sent, saved), ([""], False) if do == self.settings.check else ([], True))
+                self.assertIn("UNIFI_API_KEY=\n", panel.ENV_FILE.read_text())
+                sent = [values["UNIFI_API_KEY"] for config, values in ran if "other.example.com" in config]
+                saved = "other.example.com" in panel.CONFIG.read_text()
+                self.assertEqual((sent, saved), ([""], False) if do == self.settings.check else ([], True))
 
     def test_what_is_decided_on_is_what_is_sent(self):
         # Both files changed by hand between two looks at them: config.toml is read once, and so are sync.env's values.
@@ -2618,9 +2618,11 @@ class Web(Folder):
                 self.assertEqual(panel.public_name(origin), public)
         self.serve()
         with mock.patch.object(panel.Handler, "_body", autospec=True, side_effect=panel.Handler._body) as read:
-            status, _, body = self.ask("POST", "/api/signin", b"{}", Origin="http://sync.example.com", Host="sync.example.com")
-        self.assertEqual(read.call_count, 1)
-        self.assertEqual((status, json.loads(body)["error"]), (403, "Open this page by its IP address, or through an HTTPS proxy."))
+            for host, text in (("sync.example.com", "Open this page by its IP address or a local name, or through an HTTPS proxy."),
+                               ("nas.local", "Not from this page.")):
+                status, _, body = self.ask("POST", "/api/signin", b"{}", Origin="http://sync.example.com", Host=host)
+                self.assertEqual((status, json.loads(body)["error"]), (403, text))
+        self.assertEqual(read.call_count, 2)        # each body, or the answer can get lost
 
     def test_the_setup_is_over_once_there_is_a_config(self):
         self.serve()

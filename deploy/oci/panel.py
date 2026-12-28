@@ -1569,12 +1569,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         try:
-            if not self._from_here():
-                raise Bad("Not from this page.", status=403)
-            if public_name(self.headers.get("Origin") or ""):
+            refused = "Not from this page." if not self._from_here() else \
+                "Open this page by its IP address or a local name, or through an HTTPS proxy." \
+                if public_name(self.headers.get("Origin") or "") else ""
+            if refused:
                 with contextlib.suppress(Bad):
                     self._body(0)                   # read, or the answer can get lost
-                raise Bad("Open this page by its IP address, or through an HTTPS proxy.", status=403)
+                raise Bad(refused, status=403)
             what = self.path.removeprefix("/api/")
             self._act(what, self._body(MAX_BODY if self._signed_in() else MAX_OPEN if what in OPEN else 0))
         except Bad as err:
