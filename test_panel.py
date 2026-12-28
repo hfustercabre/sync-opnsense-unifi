@@ -371,11 +371,13 @@ class Door(Folder):
         for _ in range(times):
             self.refused("Wrong password.", self.door.sign_in, "no", address, status=403)
 
-    def test_a_code_printed_while_the_new_password_is_hashed_ends_too(self):
+    def test_while_a_new_password_is_hashed_its_code_is_used_and_one_printed_ends_too(self):
         code, hashed = self.code(), panel.password_hash
         self.now += 60
 
         def meanwhile(password, salt):
+            with mock.patch.object(panel, "password_hash", hashed), mock.patch.object(self.door, "hashing", threading.Lock()):
+                self.refused("This code is no longer valid. Print a new one.", self.door.set_password, code, "s" * 12, "172.16.0.1")
             self.assertTrue(self.door.new_code())
             return hashed(password, salt)
         with mock.patch.object(panel, "password_hash", meanwhile):
