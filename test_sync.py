@@ -7678,6 +7678,14 @@ class RefusedChanges(Shapes):
         self.assertEqual(self.report(**unused)["not_done"], ["vlans"])
         with mock.patch.dict(unused["vlans"], delete_unused=False):
             self.assertEqual(self.report(**unused)["not_done"], [])
+        self.net("halle", "Halle", 318)                            # a second one: the job is named once
+        self.assertEqual(self.report(**unused)["not_done"], ["vlans"])
+        for net in FakeUniFi.state["onets"][-2:]:                  # never deleted, so nothing is held back
+            net["metadata"] = {"origin": "ORCHESTRATED"}
+        self.assertEqual(self.report(**unused)["not_done"], [])
+        for nets in FakeUniFi.state["nets"], FakeUniFi.state["onets"]:
+            nets.pop()
+        FakeUniFi.state["onets"][-1]["metadata"] = {"origin": "USER_DEFINED"}
         self.client("c", "02:00:00:00:01:79", "alt")               # in use: it stays, whatever else isn't known
         self.assertEqual(self.report(**unused)["not_done"], [])
         FakeUniFi.state["users"].pop()

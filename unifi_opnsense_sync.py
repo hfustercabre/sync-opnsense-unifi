@@ -341,7 +341,7 @@ class Plan:
     def add(self, other: Plan) -> None:
         self.actions += other.actions
         self.notes += other.notes
-        self.not_done += other.not_done
+        self.not_done[:] = dict.fromkeys([*self.not_done, *other.not_done])       # each job once
 
 
 # The keys and passwords sent to OPNsense and UniFi (once sent): an error that quotes their answer
@@ -2076,9 +2076,9 @@ def plan_vlans(opn_vlans: list[dict], unifi_nets: list[dict], cfg: dict,
             said += " UniFi shows no Wi-Fi name, device, client or port profile on it, but a switch port can still carry it."
         if unknown:
             said += f" Not known: {'; '.join(unknown)}."
-            if delete and not uses:
-                plan.not_done.append("vlans")
         origin = origin_of(net)
+        if delete and unknown and not uses and origin in (None, "USER_DEFINED"):       # the others are never deleted
+            plan.not_done.append("vlans")
         stays = "Left as is" if uses else ("Left as is; delete it in UniFi" + " Fabric" * (origin == "ORCHESTRATED")
                                            + " if it is stale")
         if delete and use and not uses and not unknown:

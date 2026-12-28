@@ -1044,6 +1044,12 @@ const CASES = {
       if (wanted !== undefined) await page.type({key: "run.apply"}, "", "change", {type: "checkbox", checked: wanted});
       await page.click({do: "check"});
       assert.match(page.text, text);
+      assert.doesNotMatch(page.text, /Not checked:/);
+      await page.press("Discard");
+      page.answers.check.not_done = ["names"];
+      await page.type({key: "unifi.site"}, "halle");
+      await page.click({do: "check"});
+      assert.match(page.text, /1 change.* Halle Names Not checked: Names\./);
     }
   },
   async "a save that fails says why, also after a check"() {

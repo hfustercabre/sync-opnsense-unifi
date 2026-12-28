@@ -199,6 +199,7 @@ const changes=(r,id="d-more")=>more((r.changes||[]).map(change),12,r.more||0,id)
 const noteList=a=>`<ul class="changes">${a.map(x=>`<li class="mute">${esc(x)}</li>`).join("")}</ul>`;
 const reason=r=>`${r.why?`<p>${esc(r.why)}</p>`:""}${(r.fails||[]).length?`<ul class="changes">${r.fails.map(x=>`<li>${esc(x)}</li>`).join("")}</ul>`:""}`;
 const count=r=>(r.changes||[]).length+(r.more||0);
+const unchecked=r=>r.not_done?.length?`<p class="note">Not checked: ${[...new Set(r.not_done)].map(j=>JOBS[j][0]).join(", ")}.</p>`:"";
 const head=(right="")=>`<div class="top"><span class="name">unifi-opnsense-sync<small>${esc(st?.version)}</small></span>${right}</div>`;
 
 // ---- Overview
@@ -267,7 +268,7 @@ const setting=f=>`<div class="set"><label ${f.kind==="secret"&&!open[f.key]?"":`
 function saveBar(){
  const dirty=Object.keys(edits).length;
  if(checked){const bad=checked.kind==="failed", n=count(checked);
-  return `<div class="save"><div class="out" role="status">${bad?`<b class="bad">With these settings the next run would fail</b>${reason(checked)}${checked.limit?changes(checked):""}`:n?`<b>${edits["run.apply"]??st.apply?`The next run would make ${n1(n,"change")}`:`${n1(n,"change")} would be waiting`}</b>${changes(checked)}`:checked.not_done?.length?"<b>Not everything was checked</b>":`<b class="ok">Nothing would change with these settings.</b>`}${checked.notes.length?`<details class="plain" id="d-check"><summary id="d-check-s">Notes (${checked.notes.length})</summary>${noteList(checked.notes)}</details>`:""}</div>${err.error&&!err.field?`<p class="why" role="alert">${esc(err.error)}</p>`:""}<div><span></span><span class="btns">${button("Discard","discard")}${button(bad?"Save anyway":"Save","save",{main:1,wait:"Saving\u2026"})}</span></div></div>`}
+  return `<div class="save"><div class="out" role="status">${bad?`<b class="bad">With these settings the next run would fail</b>${reason(checked)}${checked.limit?changes(checked):""}`:n?`<b>${edits["run.apply"]??st.apply?`The next run would make ${n1(n,"change")}`:`${n1(n,"change")} would be waiting`}</b>${changes(checked)}${unchecked(checked)}`:checked.not_done?.length?"<b>Not everything was checked</b>":`<b class="ok">Nothing would change with these settings.</b>`}${checked.notes.length?`<details class="plain" id="d-check"><summary id="d-check-s">Notes (${checked.notes.length})</summary>${noteList(checked.notes)}</details>`:""}</div>${err.error&&!err.field?`<p class="why" role="alert">${esc(err.error)}</p>`:""}<div><span></span><span class="btns">${button("Discard","discard")}${button(bad?"Save anyway":"Save","save",{main:1,wait:"Saving\u2026"})}</span></div></div>`}
  return `<div class="save">${err.error&&!err.field?`<p class="why" role="alert">${esc(err.error)}</p>`:""}<div><span class="mute" role="status">${busy==="check"?"Trying them without changing anything\u2026":said||(dirty?`${n1(dirty,"setting")} not saved yet.`:"No unsaved changes.")}</span><span class="btns">${button("Discard","discard",{off:!dirty})}${button("Check changes","check",{main:1,off:!dirty,wait:"Checking\u2026"})}</span></div></div>`}
 const groupName=g=>`${esc(g.name)}${g.fields.some(f=>f.key in edits)?` <span class="chg" aria-label="changed">\u2022</span>`:""}`;
 function adv(){
@@ -328,7 +329,7 @@ const PAGES=[null,
   const n=count(dry);
   if(dry.kind==="failed"&&!dry.limit)return `<h1 class="bad">The dry run failed</h1><p class="mute">Nothing has been changed or saved.</p><div style="margin-top:12px">${reason(dry)}</div>${rest()}${foot("Try again","dry-first")}`;
   return `<h1>${n?`The first run would make ${n1(n,"change")}`:dry.not_done?.length?"Not everything was checked":"Everything already matches"}</h1><p class="mute">Nothing has been changed yet.</p>${n?`<div class="card" style="padding:4px 16px;margin-top:14px">${changes(dry)}</div>`:""}
-  ${n&&dry.not_done?.length?`<p class="note">Not checked: ${[...new Set(dry.not_done)].map(j=>JOBS[j][0]).join(", ")}.</p>`:""}
+  ${n?unchecked(dry):""}
   ${dry.limit?`<p class="note">${esc(dry.why.replace(/\.?$/,"."))} If the list looks right, allow it for this run only.</p>`:""}
   ${dry.notes.length?`<details class="plain" id="d-dry"><summary id="d-dry-s">Notes (${dry.notes.length})</summary>${noteList(dry.notes)}</details>`:""}
   <p style="margin-top:14px">${!st.minutes?"SYNC_INTERVAL must be a number of seconds over 0: no runs until it is.":dry.limit?`After that, runs start every ${every()} and keep to the limit.`:`A run starts now, then every ${every()}. With changes off, each run only shows what it would do.`}</p>

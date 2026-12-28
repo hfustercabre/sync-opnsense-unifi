@@ -130,7 +130,7 @@ shift
 """, 1))
         self.short_sleep("300")
         for shell in SHELLS:
-            for rc in "0", "1", "137":
+            for rc in "0", "1", "143", "137":
                 with self.subTest(shell=shell, rc=rc):
                     (self.config / "config.toml").unlink(missing_ok=True)       # neither of these is the loop's to say
                     (self.config / "paused").touch()
