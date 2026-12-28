@@ -97,6 +97,9 @@ details>.in{padding:0 20px 18px}
 .set code{display:block;font:12px/1.5 var(--mono);color:var(--mute)}
 input[type=text],input[type=password],input[type=number],textarea,.set select,.f select{width:100%;background:var(--field);border:1px solid var(--edge);border-radius:5px;padding:7px 9px;min-height:40px}
 textarea{resize:vertical;min-height:76px}
+.pw{display:flex} .pw input{min-width:0;border-radius:5px 0 0 5px}
+.pw button{flex:none;width:62px;background:var(--field);color:var(--act);border:1px solid var(--edge);border-left:0;border-radius:0 5px 5px 0;padding:0;cursor:pointer}
+.pw [aria-invalid=true]+button{border-color:var(--bad)} .pw button:disabled{opacity:.6;cursor:default} .pw :focus-visible{position:relative}
 input[type=checkbox]{width:20px;height:20px;accent-color:var(--act);justify-self:start}
 input:disabled,select:disabled,textarea:disabled{opacity:.6}
 [aria-invalid=true]{border-color:var(--bad)!important}
@@ -107,7 +110,7 @@ input:disabled,select:disabled,textarea:disabled{opacity:.6}
 .save .out{display:block;max-height:40vh;overflow:auto;margin-bottom:10px}
 /* password and setup */
 .gate{max-width:420px;margin:36px auto} .gate h1{font-size:26px}
-.f{margin-top:16px} .f label{font-weight:550;display:block} .f input,.f select,.f .sec{margin-top:6px;min-height:44px}
+.f{margin-top:16px} .f label{font-weight:550;display:block} .f input,.f select,.f .sec,.f .pw{margin-top:6px;min-height:44px} .f .pw input{margin-top:0}
 .f input.code{font:600 20px/1.2 var(--mono);letter-spacing:.08em;text-transform:uppercase}
 .foot{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-top:22px;flex-wrap:wrap}
 .res{list-style:none;margin:16px 0 0;padding:0;border-top:1px solid var(--line)}
@@ -154,12 +157,13 @@ let tab="over", filter="all", job="", hit=0, said="";
 let sets=null, group=0, edits={}, checked=null;              // Advanced
 let step=0, ended="", V={}, open={}, mode="key", dry=null, pick=null;   // setup: V holds what is typed until it is sent
 let gate="", err={}, busy="", drawn="", gone=false;           // gone: another tab signed out meanwhile
+let shown={};                                                // the passwords and keys shown as they are typed, until the next button
 
 // The sign-in: kept for this address and port alone, where a cookie would go to every app on this host.
 let mine="";                                                 // in a browser that keeps nothing: until the page is closed
 const session=()=>{let s=mine;try{s=mine||localStorage.getItem("panel")||""}catch{}return /^[\w-]*$/.test(s)?s:""};      // else no request could be sent
 const signed=s=>{try{if(s)localStorage.setItem("panel",s);else localStorage.removeItem("panel");mine=""}catch{mine=s}};
-const forget=()=>{edits={};open={};checked=null};            // what was typed in Advanced
+const forget=()=>{edits={};open={};shown={};checked=null};   // what was typed in Advanced, and what is shown on any screen
 
 async function api(what,body){
  let r;const s=session(),headers=s?{"X-Panel-Session":s}:{};
@@ -198,7 +202,10 @@ const why=k=>err.error&&err.field===k?`<p class="why" id="${id(k)}-e" role="aler
 const id=k=>"f-"+k.replace(/\W/g,"_");
 const mark=k=>err.error&&err.field===k?`aria-invalid="true" aria-describedby="${id(k)}-e"`:"";
 const rest=()=>`<div id="rest"></div>`;       // for an error without a field on the screen: draw fills it
-const field=(k,label,help,o={})=>`<div class="f"><label for="${id(k)}">${label}${help?`<span class="help">${help}</span>`:""}</label><input id="${id(k)}" type="${o.pw?"password":"text"}" class="${o.cls||""}" data-v="${k}" value="${esc(V[k])}" placeholder="${o.ph||""}" autocomplete="${o.auto||(o.pw?"new-password":"off")}" autocapitalize="off" spellcheck="false" ${mark(k)}>${why(k)}</div>`;
+// A password or key: hidden, with a button at its end that shows it. No spell checker or autocorrect: a shown one is text to
+// them, to send away, change or learn.
+const secret=(k,label,attrs)=>`<div class="pw"><input type="${shown[k]?"text":"password"}" ${attrs} autocapitalize="off" autocorrect="off" spellcheck="false"><button type="button" id="show-${id(k)}" data-show="${esc(k)}" aria-label="${shown[k]?"Hide":"Show"} ${label}" ${busy?"disabled":""}>${shown[k]?"Hide":"Show"}</button></div>`;
+const field=(k,label,help,o={})=>`<div class="f"><label for="${id(k)}">${label}${help?`<span class="help">${help}</span>`:""}</label>${o.pw?secret(k,label,`id="${id(k)}" data-v="${k}" value="${esc(V[k])}" autocomplete="${o.auto||"new-password"}" ${mark(k)}`):`<input id="${id(k)}" type="text" class="${o.cls||""}" data-v="${k}" value="${esc(V[k])}" placeholder="${o.ph||""}" autocomplete="${o.auto||"off"}" autocapitalize="off" spellcheck="false" ${mark(k)}>`}${why(k)}</div>`;
 const more=(rows,n,extra,id)=>`<ul class="changes">${rows.slice(0,n).join("")}</ul>${rows.length>n?`<details class="plain" id="${id}"><summary id="${id}-s">${rows.length-n+extra} more</summary><ul class="changes">${rows.slice(n).join("")}${extra?`<li class="mute">and ${extra} more</li>`:""}</ul></details>`:""}`;
 const change=c=>`<li><span>${esc(c.text)}</span><span class="mute">${c.left?"Not made":(JOBS[c.job]||[c.job])[0]}</span>${(c.lines||[]).length?`<small>${c.lines.map(esc).join("<br>")}</small>`:""}</li>`;
 const changes=(r,id="d-more")=>more((r.changes||[]).map(change),12,r.more||0,id);
@@ -265,7 +272,7 @@ function control(f){
  if(f.kind==="tls"){const file=v!=="true"&&v!=="false";
   return `<div><select id="${id(f.key)}" data-key="${esc(f.key)}" ${f.locked||busy?"disabled":""} ${file?"":mark(f.key)}><option value="true" ${v==="true"?"selected":""}>Yes</option><option value="false" ${v==="false"?"selected":""}>No</option><option value="file" ${file?"selected":""}>Against this CA file</option></select>${file?`<input type="text" style="margin-top:6px" data-key="${esc(f.key)}" id="${id(f.key)}-file" aria-label="CA file" placeholder="/config/ca.pem" value="${esc(v)}" ${f.locked||busy?"disabled":""} ${mark(f.key)}>`:""}</div>`}
  if(f.kind==="secret"){
-  if(open[f.key])return `<input type="password" ${a} value="${esc(edits[f.key]||"")}" autocomplete="new-password">`;
+  if(open[f.key])return secret(f.key,esc(f.label),`${a} value="${esc(edits[f.key]||"")}" autocomplete="new-password"`);
   return `<span class="sec"><span class="mute">${edits[f.key]===""?"Will be removed":f.set?"Set, never shown":"Not set"}</span>${f.locked?"":`<span><button class="btn" id="${id(f.key)}" data-open="${esc(f.key)}" ${busy?"disabled":""} aria-label="${f.set?"Replace":"Add"} ${esc(f.label)}">${f.set?"Replace":"Add"}</button>${f.set&&!f.key.startsWith("opnsense.")&&edits[f.key]!==""?` <button class="link" data-drop="${esc(f.key)}" ${busy?"disabled":""} aria-label="Remove ${esc(f.label)}">Remove</button>`:""}</span>`}</span>`}
  if(f.kind==="lines"||f.kind==="map")return `<textarea rows="3" ${a} spellcheck="false">${esc(v)}</textarea>`;
  return `<input type="${f.kind==="number"&&f.key!=="run.minutes"?"number":"text"}" ${f.kind==="number"?`inputmode="${f.key==="run.minutes"?"decimal":"numeric"}"`:""} ${a} value="${esc(v)}" autocomplete="off" spellcheck="false">`}
@@ -416,7 +423,9 @@ function draw(){
  const f=keep&&$(keep);if(f){f.focus({preventScroll:true});if(sel&&sel[0]!==null)try{f.setSelectionRange(...sel)}catch{}}}
 
 document.addEventListener("click",e=>{
- const t=e.target.closest("[data-do],[data-tab],[data-ev],[data-group],[data-filter],[data-open],[data-drop]");if(!t)return;const d=t.dataset;
+ const t=e.target.closest("[data-show],[data-do],[data-tab],[data-ev],[data-group],[data-filter],[data-open],[data-drop]");if(!t)return;const d=t.dataset;
+ if(d.show){shown[d.show]=!shown[d.show];draw();return}
+ shown={};
  if(d.do){e.preventDefault();DO[d.do]();return}
  hit=0;
  if(d.ev){hit=+d.ev;tab="runs";filter="all";job=""}
@@ -428,6 +437,7 @@ document.addEventListener("click",e=>{
   if(d.group!==undefined){group=+d.group;tab="adv"}else tab=d.tab;err={};
   if(tab==="adv"&&(!sets||!Object.keys(edits).length)){draw();getSettings().catch(x=>{if(x.status===401)return load().catch(()=>{});err=x}).then(draw);return}}
  draw();if(hit)$("r"+hit)?.scrollIntoView({block:"center"})});
+document.addEventListener("mousedown",e=>{if(e.target.closest("[data-show]"))e.preventDefault()});      // the typing goes on in the field
 document.addEventListener("submit",e=>e.preventDefault());         // Enter clicks the form's main button
 document.addEventListener("input",e=>{const t=e.target,d=t.dataset;
  if(d.v)V[d.v]=t.value;

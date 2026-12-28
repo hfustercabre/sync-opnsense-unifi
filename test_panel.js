@@ -76,6 +76,11 @@ function open(answers, protocol = "https:", kept = {}) {          // kept: what 
       assert.ok(tag && !/ disabled[ >]/.test(tag), `no field to fill in: ${key}`);
       handlers[how]({target: {dataset, value, type: "text", tagName: "INPUT", ...more}}); await settle();
     },
+    down(dataset) {                                 // a mouse or finger pressed on it: may it take the focus?
+      let takes = true;
+      handlers.mousedown({target: {closest: sel => Object.keys(dataset).some(k => sel.includes(`[data-${k}]`)) ? {dataset} : null}, preventDefault() { takes = false; }});
+      return takes;
+    },
     leave() { let asks = false; handlers.beforeunload({preventDefault() { asks = true; }}); return asks; },
     storage(change) { handlers.storage(change); },
     async timer() { const [f] = timers.shift(); f(); await settle(); },
@@ -722,6 +727,54 @@ const CASES = {
     hidden(uni, "unifi_password");
     hidden(await open({state: setup({jobs})}), "alerts_ntfy_url", "alerts_ntfy_token", "alerts_healthchecks_url");
     assert.deepEqual(page.sent("signin")[0], {password: "x"});
+  },
+  async "a button at the end of each password field shows its text, until the next button"() {
+    const seen = (page, id) => [page.find("f-" + id).tag.match(/type="(\w+)"/)[1], page.find("f-" + id).value,
+      page.html.match(new RegExp(`id="show-f-${id}"[^>]* aria-label="([^"]*)"[^>]*>(\\w+)</button></div>`)).slice(1).join("|")];
+    const answers = {state: {screen: "password", new: true}, history: entries, settings: {groups: fields},
+      password: {status: 400, error: "Too short.", field: "password"}};
+    const page = await open(answers);
+    assert.deepEqual(seen(page, "password"), ["password", "", "Show Password|Show"]);
+    await page.type({v: "password"}, "Halle");
+    page.find("show-f-password").focus();
+    await page.click({show: "password"});
+    assert.deepEqual(seen(page, "password"), ["text", "Halle", "Hide Password|Hide"]);
+    assert.equal(page.focused, "show-f-password");
+    assert.equal(seen(page, "again")[0], "password");                  // each its own
+    assert.match(page.find("show-f-password").tag, /type="button"/);   // else Enter in the form would press it
+    assert.deepEqual([page.down({show: "password"}), page.down({do: "password"})], [false, true]);
+    assert.match(page.find("f-password").tag, /autocorrect="off" spellcheck="false"/);
+    await page.type({v: "password"}, "Halle2");
+    page.find("f-password").focus();
+    page.find("f-password").setSelectionRange(2, 2);
+    await page.click({show: "password"});
+    assert.deepEqual([page.focused, page.find("f-password").selectionStart], ["f-password", 2]);
+    assert.deepEqual(seen(page, "password"), ["password", "Halle2", "Show Password|Show"]);
+    await page.type({v: "again"}, "Halle2");
+    for (const v of ["password", "again"]) await page.click({show: v});
+    await page.click({do: "password"});                                 // refused: what was typed stays, hidden again
+    assert.match(page.text, /Too short/);
+    for (const v of ["password", "again"]) assert.deepEqual(seen(page, v).slice(0, 2), ["password", "Halle2"]);
+    assert.equal(page.sent("password").length, 1);
+
+    answers.state = state(run());
+    const adv = await open(answers);
+    await adv.click({tab: "adv"});
+    await adv.click({open: "unifi.api_key"});
+    assert.deepEqual(seen(adv, "unifi_api_key"), ["password", "", "Show Key|Show"]);
+    await adv.type({key: "unifi.api_key"}, "schl", "input", {type: "password"});
+    await adv.click({show: "unifi.api_key"});
+    assert.deepEqual(seen(adv, "unifi_api_key"), ["text", "schl", "Hide Key|Hide"]);
+    assert.match(adv.find("f-unifi_api_key").tag, /autocorrect="off" spellcheck="false"/);
+    await adv.click({tab: "over"});
+    await adv.click({tab: "adv"});
+    assert.deepEqual(seen(adv, "unifi_api_key").slice(0, 2), ["password", "schl"]);
+    const uni = await open({state: setup({unifi: undefined})});
+    await uni.click({show: "unifi.api_key"});
+    assert.equal(seen(uni, "unifi_api_key")[0], "text");
+    uni.storage({key: "panel", newValue: null});                        // another tab signed out
+    await uni.settle();
+    assert.equal(seen(uni, "unifi_api_key")[0], "password");
   },
   async "a page over plain http says so"() {
     for (const [protocol, said] of [["http:", true], ["https:", false]])
