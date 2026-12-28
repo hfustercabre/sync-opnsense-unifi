@@ -5,14 +5,16 @@ versions: [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-28
+
 ### Added
 
 - A panel in the container image, at port 8443: a guided setup in the browser, what its runs did (up to 90 days), runs
   and dry runs on request, a pause, turning changes on, and every setting of `config.toml`, with a look at what a change
   would do before it is saved. It has a password and its own certificate (README, The panel). A container without
   `config.toml` serves it from the start (`PANEL=off`: never). One that already has a `config.toml` stays as it is,
-  without a panel, until `PANEL=on` is set (Docker: to use it, also publish the port with `-p 8443:8443`). The
-  installer's installs (LXC, Docker Compose, OPNsense) have no panel.
+  without a panel, until `PANEL=on` is set. Docker: to reach it, publish the port with `-p 8443:8443`. The installer's
+  installs (LXC, Docker Compose, OPNsense) have no panel.
 
 ## [0.5.0] - 2026-12-26
 
@@ -598,7 +600,8 @@ First release. Tested against fake servers only, not yet against a real OPNsense
 - `install.sh`: installs a release, checked against `SHA256SUMS`, as an LXC systemd timer, a
   Docker Compose service, or an OPNsense cron job.
 
-[Unreleased]: https://github.com/hfustercabre/sync-opnsense-unifi/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/hfustercabre/sync-opnsense-unifi/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/hfustercabre/sync-opnsense-unifi/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/hfustercabre/sync-opnsense-unifi/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/hfustercabre/sync-opnsense-unifi/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/hfustercabre/sync-opnsense-unifi/compare/v0.3.2...v0.4.0
