@@ -1490,8 +1490,10 @@ class ApplyReloads(unittest.TestCase):
                        s.Action("aliases", "update", "set a", {"name": "a"}, ref="a1")])
         start = time.monotonic()
         with mock.patch.object(s, "RELOAD_RETRY", 10), redirect_stdout(io.StringIO()), \
-                self.assertRaises(s.Terminated):
+                self.assertRaises(s.Terminated) as ctx:
             s.apply(plan, opn, None, None, "unifi_to_opnsense")
+        self.assertIsInstance(ctx.exception.__context__, s.Terminated)      # nothing else went wrong on the way
+        self.assertFalse(plan.actions[0].made)
         self.assertLess(time.monotonic() - start, 5)
         self.assertEqual(calls, ["add_host", "apply_dnsmasq"])
         self.assertIsNotNone(s._stop_at)
@@ -1665,6 +1667,7 @@ class Quiet(BaseHTTPRequestHandler):
 
 
 class FakeOPNsense(Quiet):
+    login = b"k:s"
     state: ClassVar[dict] = {}
     calls: ClassVar[list] = []
     fail_paths: ClassVar[set] = set()          # paths that answer {"result": "failed"}
@@ -1703,7 +1706,7 @@ class FakeOPNsense(Quiet):
 
     def _handle(self, method):
         raw = self._body()                      # first: an answer before it can reach the script as a broken pipe
-        expected = "Basic " + base64.b64encode(b"k:s").decode()
+        expected = "Basic " + base64.b64encode(self.login).decode()
         if self.headers.get("Authorization") != expected:
             return self._send({"status": 401}, 401)
         if method == "POST" and not raw:
@@ -1802,6 +1805,7 @@ class FakeUniFi(Quiet):
     key_on_classic; local login /api/auth/login with an x-csrf-token header; /proxy/network).
     mode 'legacy': self-hosted Network Application (/api/login, csrf_token cookie, no prefix,
     no official API)."""
+    api_key = "key"
     state: ClassVar[dict] = {}
     mode = "os"
     key_on_classic = True
@@ -1827,7 +1831,7 @@ class FakeUniFi(Quiet):
 
     def _classic_authed(self, write):
         self.who = "key"
-        if self.mode == "os" and self.key_on_classic and self.headers.get("X-API-KEY") == "key":
+        if self.mode == "os" and self.key_on_classic and self.headers.get("X-API-KEY") == self.api_key:
             return True
         self.who = "login"
         cookie = self.headers.get("Cookie") or ""
@@ -1876,7 +1880,7 @@ class FakeUniFi(Quiet):
         return None
 
     def _official(self, method, path, query, body):
-        if self.headers.get("X-API-KEY") != "key":
+        if self.headers.get("X-API-KEY") != self.api_key:
             return self._send({"statusCode": 401, "code": "api.authentication.missing-credentials",
                                "message": "Missing credentials"}, 401)
         st = self.state
@@ -2232,10 +2236,19 @@ class FakeServers(unittest.TestCase):
             path = os.path.join(d, "config.toml")
             with open(path, "w") as f:
                 f.write(to_toml(cfg))
-            out, err = io.StringIO(), io.StringIO()
-            with redirect_stdout(out), redirect_stderr(err):
+            out, err, real = io.StringIO(), io.StringIO(), s.apply
+            self.plan = None                                # an earlier run's
+
+            def noted(plan, *rest):
+                self.plan = plan
+                return real(plan, *rest)
+            with redirect_stdout(out), redirect_stderr(err), mock.patch.object(s, "apply", noted):
                 rc = s.main(["-c", path, *args])
         return rc, out.getvalue(), err.getvalue()
+
+    def made(self):
+        """Of the last run's changes, in their order: which were made."""
+        return [a.made for a in self.plan.actions]
 
     def check(self, *jobs):
         out = io.StringIO()
@@ -4097,6 +4110,7 @@ class OpnsenseTrouble(FakeServers):
             with self.subTest(job=job), self.deleted_meanwhile(name):
                 out, err = self.go(self.one_change(), job)
                 self.assertEqual((err, FakeOPNsense.state[rows], self.reloads), (self.GONE, [], []))
+                self.assertEqual(self.made(), [False])
                 self.assertNotIn("POST", {method for method, _ in FakeOPNsense.calls})
                 self.assertIn("Done.", out)
 
@@ -6582,9 +6596,15 @@ class Setup(FakeServers):
             self.assertEqual(f.read(), "old sync.env")
         self.assertIn("SYNC_ARGS", s.read_env_file(self.env))
 
-    def test_written_sync_env_names_its_rules(self):
+    def test_written_sync_env_names_its_rules_after_the_run_settings(self):
         # As the example does: the values read_env_file refuses are named in the file itself.
         self.assertIn("# no quotes or backslashes, no spaces around", s.env_text({}))
+        lines = s.env_text({"OPN_KEY": "k"}, dict.fromkeys(s.RUN_SETTINGS, "x")).splitlines()
+        self.assertEqual(lines[0], "SYNC_ARGS=x")
+        self.assertIn("SYNC_ARGS=--apply once", lines[1])
+        self.assertEqual(lines[2:6], ["SYNC_INTERVAL=x", "PANEL=x", "PANEL_PORT=x", "PANEL_HTTP=x"])
+        self.assertTrue(lines[6].startswith("# Secrets for "), lines[6])
+        self.assertEqual([x for x in lines[6:] if x and not x.startswith("#")], ["OPN_KEY=k"])
 
     def test_unreadable_old_sync_env_says_the_run_settings_are_not_kept(self):
         with open(self.env, "w") as f:
@@ -6592,17 +6612,18 @@ class Setup(FakeServers):
         rc, out, _ = self.setup("y", *self.happy())
         self.assertEqual(rc, 0, out)
         self.assertRegex(out, r"\nCouldn't read the old sync\.env \(.*backslash.*\): SYNC_ARGS and "
-                              r"SYNC_INTERVAL not kept\.\n")
+                              r"the other run settings not kept\.\n")
         self.assertEqual(s.read_env_file(self.env)["SYNC_ARGS"], "")
 
     def test_new_sync_env_keeps_the_run_settings(self):
-        # The setup asks for neither: a second --setup keeps how and how often Docker runs.
+        # The setup asks for none of them: a second --setup keeps how Docker runs and the web page's settings.
         with open(self.env, "w") as f:
-            f.write("SYNC_ARGS=--apply --only names\nSYNC_INTERVAL=3600\nOPN_KEY=old\n")
+            f.write("SYNC_ARGS=--apply --only names\nSYNC_INTERVAL=3600\nOPN_KEY=old\nPANEL=on\nPANEL_PORT=8000\n")
         rc, out, _ = self.setup("y", *self.happy())
         self.assertEqual(rc, 0, out)
         env = s.read_env_file(self.env)
         self.assertEqual((env["SYNC_ARGS"], env["SYNC_INTERVAL"]), ("--apply --only names", "3600"))
+        self.assertEqual((env["PANEL"], env["PANEL_PORT"], env.get("PANEL_HTTP")), ("on", "8000", None))
         self.assertNotEqual(env.get("OPN_KEY"), "old")
         # Kept --apply: said, and no advice to set it.
         self.assertIn(f"Wrote {self.env}\nKept SYNC_ARGS=--apply --only names from the old sync.env: "
@@ -6823,6 +6844,8 @@ class Setup(FakeServers):
         self.assertEqual(out.count("That address must start with https:// or http://. Use another."), 5, out)
         env = s.read_env_file(self.env)
         self.assertEqual((env["NTFY_URL"], env["HC_URL"]), ("https://ntfy.example/topic", "https://hc.example:8080/p"))
+        for wrong in "http//ntfy.example/x", "a b://x", "htps:/ntfy.example/x":
+            self.assertEqual(s.alert_answer(wrong)[1], "must start with https:// or http://", wrong)
 
     def test_not_unifi_os_asks_key_again(self):
         # A self-hosted Network Application has no official API: a blank key must then reach the login.
@@ -7553,7 +7576,8 @@ class Shapes(FakeServers):
 
 
 class RefusedChanges(Shapes):
-    """A network or name UniFi won't take, now or in any run: the rest is made, and the run fails."""
+    """A network or name UniFi won't take, now or in any run: the rest is made, and the run fails.
+    Also what --report-fd and --no-alerts give, of such a run and others."""
 
     def setUp(self):
         super().setUp()
@@ -7575,6 +7599,156 @@ class RefusedChanges(Shapes):
         self.assertEqual(len(FakeAlerts.got), 2)
         self.assertIn("'Presse'", FakeAlerts.got[0][2])
 
+    def test_the_report_tells_what_was_made(self):
+        FakeUniFi.state["bad_names"] = ["Presse"]
+        for args, applied in ((), None), (("--apply",), True):
+            report = self.report(*args, rc=1 if args else 0, wifi={"enabled": True, "networks": {"Haus": "Büro"}})
+            self.assertEqual((report["planned"], report.get("applied")), (True, applied))
+            self.assertEqual((report["jobs"], report["not_done"], "stop" in report), (["vlans", "names", "wifi"], [], False))
+            self.assertEqual({c["job"] for c in report["changes"]}, {"vlans", "names"})
+            self.assertEqual({c["text"].partition("'")[2].partition("'")[0]: c["made"] for c in report["changes"]},
+                             {"Presse": False, "Lager": bool(args), "kasse": bool(args)})
+
+    def report(self, *args, rc=0, **cfg):
+        read, write = os.pipe()
+        self.go("--report-fd", str(write), *args, rc=rc, **cfg)
+        os.set_blocking(read, False)                # without a report: an error, no wait for one
+        with os.fdopen(read, encoding="utf-8") as f:
+            return json.load(f)
+
+    def test_the_report_is_out_before_the_alerts(self):
+        # A SIGTERM during them ends the run.
+        read, write = os.pipe()
+        self.addCleanup(os.close, read)
+        os.set_blocking(read, False)
+        with mock.patch.object(s, "send_alerts", side_effect=lambda *a: got.append(json.loads(os.read(read, 65536)))):
+            got = []
+            self.go("--report-fd", str(write))
+        self.assertEqual([report["planned"] for report in got], [True])
+
+    def test_no_alerts_and_a_report_however_the_run_ends(self):
+        def term(*args, report, **kwargs):
+            report.update(planned=True, applied=True)
+            signal.raise_signal(signal.SIGTERM)
+
+        def broken(*args, report, **kwargs):
+            report.update(planned=True)
+            raise KeyError("x")
+        sent = len(FakeAlerts.got)
+        for name, run, rc, cfg, want in (("refused config", s.run, 1, {"nonsense": 1}, {}),
+                                         ("SIGTERM", term, 143, {}, {"planned": True, "applied": True}),
+                                         ("unexpected", broken, 1, {}, {"planned": True})):
+            with self.subTest(name), mock.patch.object(s, "run", run):
+                read, write = os.pipe()
+                self.addCleanup(os.close, read)
+                os.set_blocking(read, False)        # without a report: an error, no wait for one
+                code, out, err = self.run_main(dict(self.cfg, **cfg), "--report-fd", str(write), "--no-alerts")
+                self.assertEqual(code, rc, out + err)
+                self.assertEqual(json.loads(os.read(read, 65536)), want)
+        self.assertEqual(len(FakeAlerts.got), sent)
+
+    def test_the_report_names_the_jobs_not_done(self):
+        # Also those that don't fail the run: the panel would show them as in sync.
+        for given, rc, want in (({"wifi": {"enabled": True}}, 0, ["wifi"]), ({"joins": {"enabled": True}}, 0, []),
+                                ({"wifi": {"enabled": True, "networks": {"Haus": "Büro"}}}, 0, []),
+                                ({"joins": {"enabled": True, "exclude_networks": ["Halle"]}}, 0, ["joins"]),
+                                ({"joins": {"enabled": True}, "alerts": {}}, 0, ["joins"]),
+                                ({"joins": {"enabled": True}, "alerts": {"ntfy_url": "env:NTFY_NONE"}}, 0, ["joins"])):
+            with self.subTest(given=given):
+                self.assertEqual(self.report(rc=rc, **given)["not_done"], want)
+        only_joins = {"joins": {"enabled": True}, "vlans": {"enabled": False}, "names": {"enabled": False}}
+        with mock.patch.object(s, "reserved_macs", return_value=set()):
+            self.assertEqual(self.report(**only_joins)["not_done"], ["joins"])
+        FakeUniFi.official_deny = {"devices"}
+        self.client("n", "02:00:00:00:01:77", name="Neu", last_seen=1, last_ip="172.18.5.77", last_connection_network_name="Standard")
+        self.assertEqual(self.report(**only_joins)["not_done"], ["joins"])
+        FakeOPNsense.state["hosts"].append(opn_host("p", "presse", "172.18.5.78", "02:00:00:00:01:78"))
+        self.assertEqual(self.report(names={"create_missing": True})["not_done"], ["names"])
+        FakeUniFi.official_deny = set()
+        self.assertEqual(self.report(names={"create_missing": True})["not_done"], [])
+        self.net("alt", "Alt", 299)
+        self.connect("z", "02:00:00:00:01:99", "d")
+        for cut in s.CLIENTS_CUT, len(FakeUniFi.state["users"]):
+            for unused in False, True:                              # a client missing from the list could be on it
+                with self.subTest(cut=cut, unused=unused), mock.patch.object(s, "CLIENTS_CUT", cut):
+                    got = self.report(vlans={"parents": ["ix0"], "delete_unused": unused}, names={"enabled": False})["not_done"]
+                    self.assertEqual(got, ["vlans"] if unused and cut == len(FakeUniFi.state["users"]) else [])
+        del FakeUniFi.state["connected"]                            # what uses the network isn't known
+        unused = {"vlans": {"parents": ["ix0"], "delete_unused": True}, "names": {"enabled": False}}
+        self.assertEqual(self.report(**unused)["not_done"], ["vlans"])
+        with mock.patch.dict(unused["vlans"], delete_unused=False):
+            self.assertEqual(self.report(**unused)["not_done"], [])
+        self.net("halle", "Halle", 318)                            # a second one: the job is named once
+        self.assertEqual(self.report(**unused)["not_done"], ["vlans"])
+        for net in FakeUniFi.state["onets"][-2:]:                  # never deleted, so nothing is held back
+            net["metadata"] = {"origin": "ORCHESTRATED"}
+        self.assertEqual(self.report(**unused)["not_done"], [])
+        for nets in FakeUniFi.state["nets"], FakeUniFi.state["onets"]:
+            nets.pop()
+        FakeUniFi.state["onets"][-1]["metadata"] = {"origin": "USER_DEFINED"}
+        self.client("c", "02:00:00:00:01:79", "alt")               # in use: it stays, whatever else isn't known
+        self.assertEqual(self.report(**unused)["not_done"], [])
+        FakeUniFi.state["users"].pop()
+        with mock.patch.object(s, "CLIENTS_CUT", len(FakeUniFi.state["users"])):
+            self.assertEqual(self.report(aliases={"enabled": True})["not_done"], ["names", "aliases"])
+            self.assertEqual(self.report(names={"direction": "unifi_to_opnsense"})["not_done"], ["names"])
+            self.assertEqual(self.report(**only_joins)["not_done"], ["joins"])
+            self.assertEqual(self.report(**only_joins | {"alerts": {}, "aliases": {"enabled": True}})["not_done"], ["joins", "aliases"])
+        FakeOPNsense.state["hosts"] = []
+        self.assertEqual(self.report(vlans={"enabled": False}, names={})["not_done"], ["names"])
+        FakeUniFi.state["users"] = []
+        self.assertEqual(self.report(rc=1, aliases={"enabled": True})["not_done"], ["names", "aliases"])
+        self.with_password()
+        self.assertEqual(self.report(vlans={"enabled": False}, names={"enabled": False}, wifi={"enabled": True})["not_done"], ["wifi"])
+        for given in {"delete_unused": True}, {"dhcp_guard": "172.18.{vlan}.1"}:       # they need an API key
+            with self.subTest(given=given):
+                self.assertEqual(self.report(vlans={"parents": ["ix0"], **given}, names={"enabled": False})["not_done"], ["vlans"])
+
+    def test_what_the_report_holds(self):
+        def report(given):
+            read, write = os.pipe()
+            s.write_report(write, given)
+            with os.fdopen(read) as f:
+                return json.load(f)
+        self.assertEqual(report({"stop": "x"}), {"stop": "x"})          # no plan was made
+        plan = s.Plan()
+        plan.notes.append("Büro\x1b")
+        plan.actions += [s.Action("joins", "send", "2 devices\x1b", {"lines": ["Kiste\x1b", "Halle"]}), s.Action("names", "update", "x", {})]
+        got = report({"plan": plan})
+        self.assertEqual([(c["job"], c["text"], c["made"]) for c in got["changes"]],
+                         [("joins", s.printable("2 devices\x1b"), False), ("names", "x", False)])
+        self.assertEqual((got["notes"], [c["lines"] for c in got["changes"]]),
+                         ([s.printable("Büro\x1b")], [[s.printable("Kiste\x1b"), "Halle"], []]))
+        read, write = os.pipe()
+        os.close(read)
+        s.write_report(write, {})                               # nobody reads it any more: no error
+
+    def test_the_report_of_a_stopped_or_failed_run_and_none_unasked(self):
+        got = self.report("--apply", rc=2, max_changes=1)
+        self.assertIn("limit 1", got["stop"])
+        self.assertEqual((got["planned"], "applied" in got, len(got["changes"])), (True, False, 3))
+        users, FakeUniFi.state["users"] = FakeUniFi.state["users"], []
+        self.assertIn("no clients at all", self.report("--apply", rc=2, max_changes=1)["stop"])
+        FakeUniFi.state["users"] = users
+        self.assertEqual(self.report(rc=1, unifi=dict(self.cfg["unifi"], api_key="wrong"))["planned"], False)
+        with mock.patch.object(s, "write_report") as written:               # not asked for
+            self.go()
+        self.assertFalse(written.called)
+        self.assertNotIn("report-fd", s.arg_parser().format_help())
+        self.assertNotIn("no-alerts", s.arg_parser().format_help())
+
+    def test_no_alerts(self):
+        sent = len(FakeAlerts.got)
+        FakeUniFi.state["bad_names"] = ["Presse"]           # a run that fails, which ntfy is told of
+        self.go("--no-alerts", "--apply", rc=1)
+        ping = {"alerts": {"healthchecks_url": self.a_url + "/hc"}}
+        self.go("--no-alerts", **ping)                      # nor the ping of one that ends well
+        self.assertEqual(len(FakeAlerts.got), sent)
+        self.go(**ping)
+        self.assertEqual(len(FakeAlerts.got), sent + 1)
+        self.go("--apply", rc=1)
+        self.assertEqual(len(FakeAlerts.got), sent + 2)
+
     def test_a_networks_new_name(self):
         self.net("p", "Werkstatt", 205)
         FakeUniFi.state["bad_names"] = ["Presse"]
@@ -7594,6 +7768,7 @@ class RefusedChanges(Shapes):
         FakeUniFi.state["bad_names"] = ["Presse"]
         out = self.go("--apply", rc=1, **cfg)
         self.assertEqual(self.left(), ["Standard", "Halle", "Hof", "Tor", "Lager"])
+        self.assertEqual([a.made for a in self.plan.actions if (a.job, a.op) == ("vlans", "update")], [False] * 4)
         for name in ("Halle", "Hof", "Tor"):
             self.assertIn(f"warning: not done: another UniFi network is still called {name}\n", out)
         self.assertIn("error: UniFi refused 1 change: UniFi: network VLAN 204: rename 'Halle' -> 'Presse'", out)
@@ -8473,8 +8648,20 @@ class NetworkWrites(Shapes):
         with mock.patch.object(s.UniFiClassic, "networks", networks):
             out = self.go("--apply", rc=1)
         self.assertIn("error: UniFi took a network's change, but it couldn't be checked: UniFi GET rest/networkconf: HTTP 502", out)
+        self.assertEqual(self.made(), [True])
         self.assertEqual((self.official_puts(), self.classic_row()), ([], before))
         self.assertIn("Everything is in sync", self.go("--apply"))
+
+    def test_a_stop_while_it_is_read_back_leaves_it_made(self):
+        real = s.UniFiClassic.networks
+
+        def networks(classic):
+            if self.classic_row()["name"] == "Presse":                    # saved
+                raise s.Terminated
+            return real(classic)
+        with mock.patch.object(s.UniFiClassic, "networks", networks):
+            self.go("--apply", rc=143)
+        self.assertEqual(self.made(), [True])
 
     def test_with_a_password_a_version_that_takes_only_whole_networks(self):
         self.self_hosted()
@@ -8572,11 +8759,27 @@ class DefaultName(Shapes):
         FakeUniFi.put_also = {"x_secret": "geheim2", "igmp_snooping": True}
         out = self.go("--apply", rc=1, vlans={"parents": ["ix0"], "default_name": "rename"})
         self.assertIn("changed more than its name (igmp_snooping, x_secret)", out)
+        self.assertEqual(self.made(), [True])
         self.assertNotIn("geheim", out)
         FakeUniFi.put_also = {"name": "Standard"}                              # said ok, did nothing
         FakeUniFi.state["nets"][0].update(name="Standard", x_secret="geheim")
         FakeUniFi.state["onets"][0]["name"] = "Standard"
         self.assertIn("was not renamed", self.go("--apply", rc=1, vlans={"parents": ["ix0"], "default_name": "rename"}))
+        self.assertEqual(self.made(), [False])
+
+    def test_a_stop_during_a_rename(self):
+        # Before UniFi said ok: not made. While it is read back: made.
+        for at, made in (1, False), (2, True):
+            looks, real = [], s.UniFiClassic._whole
+
+            def whole(classic, net_id, looks=looks, at=at, real=real):
+                looks.append(net_id)
+                if len(looks) == at:
+                    raise s.Terminated
+                return real(classic, net_id)
+            with self.subTest(at=at), mock.patch.object(s.UniFiClassic, "_whole", whole):
+                self.go("--apply", rc=143, vlans={"parents": ["ix0"], "default_name": "rename"})
+                self.assertEqual((self.made(), self.names()), ([made], ["Halle" if made else "Standard"]))
 
     def test_a_network_not_listed_after_its_rename_is_an_error(self):
         networks = s.UniFiClassic.networks
@@ -8620,6 +8823,7 @@ class DefaultName(Shapes):
         cfg = {"vlans": {"parents": ["ix0"], "default_name": "rename"}, "names": {}}
         out = self.go("--apply", **cfg)
         self.assertIn("warning: UniFi didn't rename it; left as is: UniFi PUT rest/networkconf", out)
+        self.assertEqual([a.made for a in self.plan.actions if a.payload.get("default")], [False])
         self.assertEqual((self.names(), FakeUniFi.state["users"][0]["name"]), (["Standard", "Werkstatt"], "kasse"))
         FakeUniFi.put_status = 500
         self.go("--apply", rc=1, **cfg)
@@ -9523,6 +9727,7 @@ class OldNetworks(Shapes):
         self.vlan(206, "Presse")
         out = self.go("--apply", vlans=self.on)
         self.assertIn("warning: UniFi didn't delete it; left as is", out)
+        self.assertEqual({a.op: a.made for a in self.plan.actions}, {"create": True, "delete": False})
         self.assertIn("Presse", self.left())
         FakeUniFi.state["no_delete"], FakeUniFi.key_writes = False, False
         self.go("--apply", rc=1, vlans=self.on)
@@ -10588,6 +10793,7 @@ class Joins(Shapes):
         out = self.go("--apply", rc=1, **cfg)
         self.assertIn("warning: joins: no message, as UniFi refused a network or its name; the next run tries again\n", out)
         self.assertRegex(out, "error: UniFi refused 1 change: .*; then joins: no message, as ")
+        self.assertEqual([a.made for a in self.plan.actions if a.op == "send"], [False])
         self.assertEqual([title for title, _ in self.sent() if "without a Hosts entry" in title], [])
         self.assertEqual((self.note(self.A), self.note(self.B)), ("#x #nodns", None))
         FakeUniFi.state["bad_names"] = []
@@ -10629,10 +10835,11 @@ class Joins(Shapes):
     def test_ntfy_failing_writes_no_code(self):
         FakeAlerts.status = 500
         self.assertIn("no code written, the next run tries again", self.go("--apply"))
+        self.assertEqual(self.made(), [False])
         self.assertEqual((self.note(self.A), self.note(self.B)), ("#x #nodns", None))
         FakeAlerts.status, FakeAlerts.got = 200, []
         self.go("--apply")
-        self.assertEqual(len(self.sent()), 1)
+        self.assertEqual((len(self.sent()), self.made()), (1, [True]))
 
     def test_ntfy_refusing_is_an_error(self):
         # As the next message would be: a wrong token or address. A server in trouble or a limit passes.
@@ -11239,6 +11446,39 @@ class Joins(Shapes):
                 out = self.go("--apply", rc=rc)
                 self.assertEqual(f"warning: UniFi didn't change the note of {self.A}; left as is" in out, rc == 0)
                 self.assertNotIn(s.SEEN_MARK, self.note(self.B))
+
+    def test_what_counts_as_made_of_the_codes_taken_off(self):
+        # As planned but gone meanwhile: done. One taken off, then an error: made, though the run fails.
+        # made: a.made as drop_codes leaves it; apply then takes what it returns.
+        macs = [self.A, self.B]
+        for notes, errors, want, made in ((("", ""), (), True, False), (("CODE", ""), (400,), False, False),
+                                          (("CODE", "CODE"), (400, None), True, True), (("CODE", "CODE"), (None, 500), None, True)):
+            with self.subTest(notes=notes, errors=errors):
+                a = s.Action("joins", "note", "x", {"macs": macs})
+                clients = {mac: {"_id": mac, "mac": mac, "note": note} for mac, note in zip(macs, notes, strict=True)}
+                classic = mock.Mock()
+                classic.update_client.side_effect = [status and s.ApiError("no", status) for status in errors]
+                with mock.patch.object(s, "clients_by_mac", return_value=clients), mock.patch.object(s, "say"), \
+                        mock.patch.object(s, "SEEN_MARK_RE", re.compile("CODE")):
+                    if want is None:
+                        self.assertRaises(s.ApiError, s.drop_codes, a, classic)
+                    else:
+                        self.assertIs(s.drop_codes(a, classic), want)
+                self.assertIs(a.made, made)
+
+    def test_what_counts_as_made(self):
+        def made(rc=0):
+            self.go("--apply", rc=rc)
+            return [(a.op, a.made) for a in self.plan.actions]
+        def refused(classic, ref, fields):
+            raise s.ApiError("no such client", 400)
+        with mock.patch.object(s.UniFiClassic, "update_client", refused):
+            self.assertEqual(made(rc=1), [("send", True)])                        # the message is out, the code isn't written
+        self.go("--apply")
+        FakeOPNsense.state["hosts"].append(opn_host("a", "waage", "172.18.5.20", self.A))
+        with mock.patch.object(s.UniFiClassic, "update_client", refused):
+            self.assertEqual(made(), [("update", False)])
+        self.assertEqual(made(), [("update", True)])
 
     def test_a_copied_code_does_not_count(self):
         FakeUniFi.state["users"][1]["note"] = f"tisch unifi-seen:{s.seen_code(self.A)}"
@@ -11988,6 +12228,8 @@ class SetupNew(Setup):
         self.assertIn("That address has no topic", out)
         with mock.patch("builtins.input", Answers("hc.example")), redirect_stdout(io.StringIO()):
             self.assertEqual(s.ask_alert_url("healthchecks.io ping address"), "https://hc.example")
+        # A blank before the scheme is no wrong scheme.
+        self.assertEqual(s.alert_answer(" http://ntfy.example"), ("http://ntfy.example", None))
 
     def test_no_card_typed_is_asked_again(self):
         FakeOPNsense.deny = {"interfaces/vlan_settings/get_item"}
@@ -12144,6 +12386,7 @@ class SetupCertificates(FakeServers):
                 with mock.patch.object(s.Http, "request", side_effect=err), redirect_stdout(io.StringIO()):
                     if passed:
                         self.assertTrue(s.certificate_ok("UniFi", "https://unifi.example"))
+                        self.assertTrue(s.certificate_ok("UniFi", "HTTPS://unifi.example"))
                     else:
                         self.assertRaises(s.Unreachable, s.certificate_ok, "UniFi", "https://unifi.example")
 

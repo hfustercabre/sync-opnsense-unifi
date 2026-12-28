@@ -1,0 +1,448 @@
+<!DOCTYPE html>
+<!-- The page panel.py serves: the setup, Overview, Runs and Advanced. One file, nothing loaded from elsewhere.
+     Technologies: html, javascript. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>unifi-opnsense-sync</title>
+<link rel="icon" href="data:,">
+<style>
+:root{
+  --bg:#eef1f4; --card:#fff; --ink:#17202a; --mute:#566370; --line:#d3dae1; --edge:#8593a0; --field:#fff; --quiet:#b4c0ca;
+  --act:#1d57ad; --on-act:#fff; --ok:#0f7053; --ok-bg:#e0f2eb; --warn:#8f4e00; --warn-bg:#fbeed9; --bad:#ac231b; --bad-bg:#fbe6e4;
+  --chg:#1d57ad; --mono:ui-monospace,"SF Mono",Menlo,Consolas,monospace;
+}
+@media (prefers-color-scheme:dark){:root{
+  --bg:#11161b; --card:#1a2128; --ink:#e7ecf1; --mute:#9aa8b5; --line:#303b46; --edge:#6c7a87; --field:#131920; --quiet:#43505c;
+  --act:#86b4ff; --on-act:#0c1a30; --ok:#63cfa8; --ok-bg:#16332a; --warn:#f2b862; --warn-bg:#38290f; --bad:#ff958b; --bad-bg:#3d1c1a;
+  --chg:#86b4ff;
+}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
+button,input,select,textarea{font:inherit;color:inherit}
+:focus-visible{outline:2px solid var(--act);outline-offset:2px}
+#frame{container-type:inline-size;max-width:1080px;margin:0 auto 60px;padding:6px 16px 0}
+h1{font-size:30px;line-height:1.15;margin:0 0 6px;letter-spacing:-.015em;font-weight:680}
+h2{font-size:16px;margin:0 0 10px;font-weight:650}
+p{margin:0}
+.mute{color:var(--mute)} .ok{color:var(--ok)} .warn{color:var(--warn)} .bad{color:var(--bad)} .chg{color:var(--chg)}
+.num{font-variant-numeric:tabular-nums}
+.small{font-size:13.5px}
+.gap{margin-bottom:14px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:8px}
+.pad{padding:18px 20px}
+.top{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:10px 0 16px;flex-wrap:wrap}
+.top .name{font-weight:650} .top small{color:var(--mute);font-weight:400;margin-left:8px}
+.link{background:none;border:0;padding:4px 0;color:var(--act);cursor:pointer;text-decoration:underline;text-underline-offset:3px;text-align:left}
+.btn{border:1px solid var(--line);background:var(--card);border-radius:6px;padding:8px 14px;cursor:pointer;font-weight:550;min-height:40px}
+.btn:hover{border-color:var(--mute)}
+.btn.main{background:var(--act);border-color:var(--act);color:var(--on-act)}
+.btn:disabled{background:none;border-color:var(--line);color:var(--mute);cursor:default;font-weight:400}
+.btns{display:flex;gap:8px;flex-wrap:wrap}
+.tag{font-size:13px;font-weight:600;padding:2px 8px;border-radius:4px;white-space:nowrap}
+.tag.ok{background:var(--ok-bg)} .tag.warn{background:var(--warn-bg)} .tag.bad{background:var(--bad-bg)}
+.tag.off{color:var(--mute);border:1px solid var(--line);padding:1px 7px}
+.changes{margin:0;padding:0;list-style:none}
+.changes li{padding:9px 0;border-top:1px solid var(--line);display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 14px;overflow-wrap:anywhere}
+.changes li:first-child{border-top:0}
+.changes small{display:block;color:var(--mute);grid-column:1}
+.changes+details{border-top:1px solid var(--line)}
+pre{margin:0;font:13px/1.6 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere;color:var(--mute)}
+details>summary{cursor:pointer;font-weight:600;padding:14px 20px;list-style-position:inside}
+details>.in{padding:0 20px 18px}
+.plain>summary{padding:10px 0 8px;font-size:14px} .logbox{margin-top:10px;border-top:1px solid var(--line)}
+.note{font-size:14px;padding:10px 13px;border-radius:6px;margin-top:16px;background:var(--warn-bg)}
+.note.bad{background:var(--bad-bg);color:var(--ink)}
+.tabs{display:flex;gap:20px;border-bottom:1px solid var(--line);margin-bottom:18px}
+.tabs button{background:none;border:0;border-bottom:3px solid transparent;padding:8px 0;cursor:pointer;color:var(--mute);min-height:42px}
+.tabs button[aria-current]{color:var(--ink);font-weight:650;border-color:var(--act)}
+.state{display:flex;justify-content:space-between;gap:16px;align-items:center;flex-wrap:wrap;margin-bottom:16px}
+.job{display:grid;grid-template-columns:200px minmax(0,1fr) auto;gap:6px 18px;padding:15px 20px;border-top:1px solid var(--line);align-items:start;overflow-wrap:anywhere}
+.job:first-child{border-top:0}
+/* the day's bar: quiet runs small and grey, the ones to look at tall, coloured and labelled */
+.bar{padding:16px 20px 12px;margin-bottom:14px}
+.bar .t{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;align-items:baseline;font-size:14px}
+.bar .track{position:relative;height:74px;margin-top:6px}
+.bar svg{position:absolute;left:0;bottom:8px;width:100%;height:10px}
+.bar .ev{position:absolute;bottom:0;transform:translateX(-50%);background:none;border:0;padding:0;width:26px;height:74px;cursor:pointer;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;font-size:12.5px;font-weight:600}
+.bar .ev i{display:block;width:6px;height:38px;border-radius:2px;background:currentColor;margin-top:3px} .bar .ev.bad i{height:26px} .bar .ev span{white-space:nowrap}
+.ends{display:flex;justify-content:space-between;font-size:13px;color:var(--mute)}
+.key{display:flex;gap:14px;font-size:13px;color:var(--mute);flex-wrap:wrap}
+.key span{display:flex;align-items:center;gap:5px} .key i{width:6px;height:13px;border-radius:2px;background:currentColor}
+/* the diary */
+.filters{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px;align-items:center}
+.seg{display:flex;border:1px solid var(--line);border-radius:6px;background:var(--card);overflow:hidden}
+.seg button{background:none;border:0;padding:8px 13px;cursor:pointer;min-height:38px;border-left:1px solid var(--line)}
+.seg button:first-child{border-left:0} .seg button[aria-pressed=true]{background:var(--ink);color:var(--card);font-weight:600}
+.seg button:focus-visible{outline-offset:-3px}
+.filters select{background:var(--card);border:1px solid var(--line);border-radius:6px;padding:7px 10px;min-height:40px}
+.feed h3{font-size:13px;font-weight:650;color:var(--mute);margin:0;padding:18px 0 8px} .feed h3:first-child{padding-top:0}
+.feed .ent{display:grid;grid-template-columns:70px minmax(0,1fr);gap:0 14px}
+.feed .tm{font-weight:650;padding-top:15px;text-align:right;white-space:nowrap}
+.feed .q{color:var(--mute);font-size:13.5px;padding:9px 0}
+.feed .card{padding:13px 18px;margin:4px 0;overflow-wrap:anywhere}
+.feed .ttl{display:flex;justify-content:space-between;gap:10px;align-items:baseline;margin-bottom:4px}
+.feed .sel{outline:2px solid var(--act);outline-offset:1px}
+/* settings */
+.advgrid{display:grid;grid-template-columns:190px minmax(0,1fr);gap:16px;align-items:start}
+.groups{display:flex;flex-direction:column;gap:2px;padding:8px}
+.groups button{text-align:left;background:none;border:0;border-radius:5px;padding:8px 10px;cursor:pointer;min-height:38px}
+.groups button[aria-current]{background:var(--bg);font-weight:650}
+.set{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,280px);gap:4px 24px;padding:13px 0;border-top:1px solid var(--line);align-items:center}
+.set:first-of-type{border-top:0}
+.set label{font-weight:550}
+.help{display:block;font-size:13.5px;color:var(--mute);font-weight:400}
+.set code{display:block;font:12px/1.5 var(--mono);color:var(--mute)}
+input[type=text],input[type=password],input[type=number],textarea,.set select,.f select{width:100%;background:var(--field);border:1px solid var(--edge);border-radius:5px;padding:7px 9px;min-height:40px}
+textarea{resize:vertical;min-height:76px}
+input[type=checkbox]{width:20px;height:20px;accent-color:var(--act);justify-self:start}
+input:disabled,select:disabled,textarea:disabled{opacity:.6}
+[aria-invalid=true]{border-color:var(--bad)!important}
+.sec{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
+.why{color:var(--bad);font-size:14px;margin-top:5px;overflow-wrap:anywhere}
+.save{position:sticky;bottom:0;background:var(--card);border-top:1px solid var(--line);padding:12px 20px;border-radius:0 0 8px 8px}
+.save>div{display:flex;flex-wrap:wrap;gap:10px;justify-content:space-between;align-items:center}
+.save .out{display:block;max-height:40vh;overflow:auto;margin-bottom:10px}
+/* password and setup */
+.gate{max-width:420px;margin:36px auto} .gate h1{font-size:26px}
+.f{margin-top:16px} .f label{font-weight:550;display:block} .f input,.f select,.f .sec{margin-top:6px;min-height:44px}
+.f input.code{font:600 20px/1.2 var(--mono);letter-spacing:.08em;text-transform:uppercase}
+.foot{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-top:22px;flex-wrap:wrap}
+.res{list-style:none;margin:16px 0 0;padding:0;border-top:1px solid var(--line)}
+.res li{display:grid;grid-template-columns:120px minmax(0,1fr);gap:2px 14px;padding:10px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+.res li>span:first-child{color:var(--mute)} .res small{display:block;color:var(--mute);font-size:13.5px}
+.wiz{display:grid;grid-template-columns:240px minmax(0,1fr);gap:22px;align-items:start;max-width:920px;margin:auto}
+.steps{list-style:none;margin:0;padding:4px 0}
+.steps li{display:grid;grid-template-columns:26px minmax(0,1fr);gap:0 10px;padding:9px 0;color:var(--mute)}
+.steps small{display:block;font-size:13px;overflow-wrap:anywhere} .steps b{font-weight:500}
+.steps .now,.steps .now b{color:var(--ink);font-weight:650} .steps .done b{color:var(--ink)}
+.dot{width:24px;height:24px;border-radius:50%;border:1.5px solid var(--line);display:grid;place-items:center;font-size:13px;font-weight:600;background:var(--card)}
+.now .dot{border-color:var(--act);background:var(--act);color:var(--on-act)} .done .dot{border-color:var(--ok);color:var(--ok)}
+.phase{display:none;color:var(--mute);margin-bottom:10px;font-size:14px}
+.chk{display:grid;grid-template-columns:22px minmax(0,1fr);gap:0 12px;padding:13px 0;border-top:1px solid var(--line);cursor:pointer}
+.chk:first-of-type{border-top:0} .chk input{margin:2px 0 0} .chk b{font-weight:600} .chk small{display:block;color:var(--mute);font-size:13.5px;overflow-wrap:anywhere}
+.sub{margin:0 0 12px 34px;padding:2px 14px 6px;border-left:2px solid var(--line)} .sub .chk{padding:8px 0;border:0}
+@container (max-width:700px){
+  h1{font-size:25px}
+  .advgrid,.wiz,.set{grid-template-columns:minmax(0,1fr)} .wiz{gap:0} .steps{display:none} .phase{display:block}
+  .job{grid-template-columns:minmax(0,1fr) auto} .job>.what{grid-column:1/-1;grid-row:2}
+  .groups{flex-direction:row;flex-wrap:wrap}
+  .btns{width:100%} .btns .btn{flex:1} .state .btns .main,.foot .btns .main{flex:1 0 100%}
+  .bar .ev span{display:none} .bar .track,.bar .ev{height:46px}
+  .feed .ent{grid-template-columns:minmax(0,1fr)} .feed .tm{text-align:left;padding-top:8px}
+  .seg{width:100%} .seg button{flex:1;padding:8px 6px} .res li{grid-template-columns:minmax(0,1fr)}
+}
+</style>
+</head>
+<body>
+<main id="frame"><p class="mute" style="padding:40px 0">Loading…</p></main>
+<noscript><p style="padding:20px">This page needs JavaScript.</p></noscript>
+<script>
+"use strict";
+const $=id=>document.getElementById(id), frame=$("frame");
+const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const n1=(n,w)=>`${n} ${w}${n===1?"":"s"}`;
+const JOBS={vlans:["Networks","OPNsense VLANs to UniFi"],names:["Names","Device names"],aliases:["Aliases","UniFi tags to OPNsense"],
+ joins:["New devices","A message about new ones"],wifi:["Wi-Fi","Expected networks"]};
+const KIND={quiet:"ok",changed:"chg",waiting:"warn",failed:"bad"};
+
+// ---- what the page knows
+let st=null, hist=[], histRev="", skew=0, lost=false;      // the server's state and history
+let tab="over", filter="all", job="", hit=0, said="";
+let sets=null, group=0, edits={}, checked=null;              // Advanced
+let step=0, ended="", V={}, open={}, mode="key", dry=null, pick=null;   // setup: V holds what is typed until it is sent
+let gate="", err={}, busy="", drawn="";
+
+async function api(what,body){
+ let r;
+ try{r=await fetch("/api/"+what,body===undefined?{cache:"no-store"}:{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)})}
+ catch{throw{error:"The panel doesn't answer. Is the container running?",field:""}}
+ let d={};try{d=await r.json()}catch{if(r.ok)throw{error:"The panel doesn't answer. Is the container running?",field:""}}      // a proxy's own page
+ if(!r.ok)throw{error:d.error||`HTTP ${r.status}`,field:d.field||"",status:r.status};
+ return d}
+
+async function load(){
+ st=await api("state");lost=false;
+ if(st.screen!=="panel"){hist=[];sets=null;histRev="";tab="over"}
+ else{skew=st.now-Date.now()/1000;const rev=`${st.rev} ${st.last?.t}`;      // the count starts again with the panel
+  if(rev!==histRev){hist=(await api("history",{})).entries;histRev=rev}}}
+
+// One thing asked for by a click: its button says so, an error shows at its field.
+async function act(name,run){
+ if(busy)return;const was=document.activeElement?.id;busy=name;err={};said="";draw();
+ try{await run()}
+ catch(e){if(e.error===undefined)throw e;err=e;if(e.status===401||st?.screen==="setup")await load().catch(()=>{});      // signed out, or the panel started again and forgot
+  if(e.status===401)err={};
+  const i=sets?sets.findIndex(g=>g.fields.some(f=>f.key===e.field)):-1;if(tab==="adv"&&i>=0)group=i}
+ finally{busy="";draw();const f=document.querySelector("[aria-invalid=true]")||(was&&document.activeElement===document.body&&$(was));if(f)f.focus()}}
+
+// ---- times
+const at=t=>new Date(t*1000), clock=t=>at(t).toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"});
+const now=()=>Date.now()/1000+skew, date=t=>at(t).toDateString();
+function day(t){const y=at(now());y.setDate(y.getDate()-1);return date(t)===date(now())?"Today":date(t)===y.toDateString()?"Yesterday":
+ at(t).toLocaleDateString([],{weekday:"long",day:"numeric",month:"long"})}
+const when=t=>date(t)===date(now())?clock(t):`${day(t)} ${clock(t)}`;
+const took=s=>n1(Math.max(1,Math.round(s||0)),"second");
+
+// ---- parts
+const button=(label,name,o={})=>`<button type="${o.main?"submit":"button"}" class="btn ${o.main?"main":""}" id="b-${name}" data-do="${name}" ${o.off||busy?"disabled":""}>${busy===name&&o.wait?o.wait:label}</button>`;
+const why=k=>err.error&&err.field===k?`<p class="why" id="${id(k)}-e" role="alert">${esc(err.error)}</p>`:"";
+const id=k=>"f-"+k.replace(/\W/g,"_");
+const mark=k=>err.error&&err.field===k?`aria-invalid="true" aria-describedby="${id(k)}-e"`:"";
+const rest=()=>`<div id="rest"></div>`;       // for an error without a field on the screen: draw fills it
+const field=(k,label,help,o={})=>`<div class="f"><label for="${id(k)}">${label}${help?`<span class="help">${help}</span>`:""}</label><input id="${id(k)}" type="${o.pw?"password":"text"}" class="${o.cls||""}" data-v="${k}" value="${esc(V[k])}" placeholder="${o.ph||""}" autocomplete="${o.auto||(o.pw?"new-password":"off")}" autocapitalize="off" spellcheck="false" ${mark(k)}>${why(k)}</div>`;
+const more=(rows,n,extra,id)=>`<ul class="changes">${rows.slice(0,n).join("")}</ul>${rows.length>n?`<details class="plain" id="${id}"><summary id="${id}-s">${rows.length-n+extra} more</summary><ul class="changes">${rows.slice(n).join("")}${extra?`<li class="mute">and ${extra} more</li>`:""}</ul></details>`:""}`;
+const change=c=>`<li><span>${esc(c.text)}</span><span class="mute">${c.left?"Not made":(JOBS[c.job]||[c.job])[0]}</span>${(c.lines||[]).length?`<small>${c.lines.map(esc).join("<br>")}</small>`:""}</li>`;
+const changes=(r,id="d-more")=>more((r.changes||[]).map(change),12,r.more||0,id);
+const noteList=a=>`<ul class="changes">${a.map(x=>`<li class="mute">${esc(x)}</li>`).join("")}</ul>`;
+const reason=r=>`${r.why?`<p>${esc(r.why)}</p>`:""}${(r.fails||[]).length?`<ul class="changes">${r.fails.map(x=>`<li>${esc(x)}</li>`).join("")}</ul>`:""}`;
+const count=r=>(r.changes||[]).length+(r.more||0);
+const unchecked=r=>r.not_done?.length?`<p class="note">Not checked: ${r.not_done.map(j=>JOBS[j][0]).join(", ")}.</p>`:"";
+const head=(right="")=>`<div class="top"><span class="name">unifi-opnsense-sync<small>${esc(st?.version)}</small></span>${right}</div>`;
+
+// ---- Overview
+const entry=t=>hist.find(e=>e.t<=t&&t<=(e.to||e.t));
+function headOf(r){const n=count(r);
+ return r.kind==="failed"?(r.n>1?`${r.n} runs failed`:"This run failed"):r.kind==="waiting"?`${n1(n,"change")} ${(r.changes||[]).some(c=>c.left)?"not made":"waiting"}`:r.kind==="changed"?`${n1(r.made,"change")} made`:"No changes"}
+function bar(){
+ const from=now()-86400, x=t=>Math.min(99.5,Math.max(.5,(t-from)/864)), color={quiet:"--quiet",changed:"--chg",waiting:"--warn",failed:"--bad"};
+ const seen=new Set, events=[];let label=-9;
+ for(const [t,k] of st.recent){const e=k!=="quiet"&&t>from&&entry(t);if(e&&!seen.has(e)){seen.add(e);events.push([t,e])}}
+ return `<section class="card bar"><div class="t"><b>Last 24 hours</b><span class="key"><span class="chg"><i></i>Changed something</span><span class="bad"><i></i>Failed</span>${events.some(([,e])=>e.kind==="waiting")?`<span class="warn"><i></i>Waiting</span>`:""}<span><i style="color:var(--quiet)"></i>No changes</span></span></div>
+ <div class="track"><svg viewBox="0 0 1000 10" preserveAspectRatio="none" aria-hidden="true">${st.recent.filter(([t])=>t>from).map(([t,k])=>`<rect x="${(x(t)*10-1.4).toFixed(1)}" y="0" width="2.8" height="10" fill="var(${color[k]||"--quiet"})"/>`).join("")}</svg>${events.map(([t,e])=>{const show=x(t)-label>7;if(show)label=x(t);
+  return `<button class="ev num ${KIND[e.kind]}" style="left:${x(t)}%" id="ev-${e.t}" data-ev="${e.t}" aria-label="${esc(when(t))}: ${headOf(e)}" title="${esc(when(t))}: ${headOf(e)}">${show?`<span>${clock(t)}</span>`:""}<i></i></button>`}).join("")}</div>
+ <div class="ends"><span>${esc(when(from))}</span><span>Now</span></div></section>`}
+function over(){
+ const r=st.last, k=r?.kind, off=!!st.running||!!st.problem, wait=k==="waiting"&&!r.applied;
+ const undone=(r?.changes||[]).filter(c=>c.left).length, wrote=e=>e.made, tags=Object.keys(JOBS).map(j=>jobState(j,r)[1]);
+ const title=st.problem?["bad",Object.keys(st.jobs).length?"No runs":"config.toml can't be read"]:st.running?["","Running\u2026"]:!r?["","No run yet"]:k==="failed"?["bad",r.limit?"The last run stopped at a limit":"The last run failed"]:k==="waiting"?["warn",headOf(r)]:r.beyond?.length?["warn","Some changes not made"]:undone?["warn",`${n1(undone,"change")} not made`]:tags.some(t=>t.endsWith("to check"))?["warn","Wi-Fi to check"]:tags.includes("Not checked")?["","Not everything was checked"]:["ok","Everything is in sync"];
+ const last=hist.find(wrote);
+ const next=st.paused?"Paused: no runs on their own until you resume.":st.running?"":st.next<now()+5?"The next one starts now.":`Next at ${when(st.next)}.`;
+ const sub=st.problem?esc(st.problem):[r?`Last run ${when(r.t)}, ${took(r.took)}.`:"",next,last&&k!=="failed"?`Last change ${when(last.t)}.`:""].filter(Boolean).join(" ");
+ const main=wait?button("Make these changes","apply",{main:1,off}):r?.limit?button(st.apply?"Allow this once":"Make these changes anyway","force",{main:1,off}):button("Run now","run",{main:1,off});
+ const rows=hist.filter(wrote).flatMap(e=>(e.changes||[]).filter(c=>!c.left).map(c=>[c,e])).slice(0,4);
+ return `<div class="state"><div role="status"><h1 class="${title[0]}">${title[1]}</h1><p>${sub}</p>${st.apply!==false||st.problem?"":`<p class="mute">Changes are off: each run only shows what it would change. <button class="link" id="b-turnon" data-group="0">Turn them on</button></p>`}</div>
+ <div class="btns">${main}${wait||r?.limit?button("Run now","run",{off}):""}${st.apply||r?.limit?button("Dry run","dry",{off}):""}${button(st.paused?"Resume":"Pause","pause")}</div></div>
+ ${rest()}${k==="failed"&&!st.running?`<div class="card pad gap">${reason(r)}${r.limit?`<div style="margin-top:8px">${changes(r)}</div>`:""}</div>`:""}
+ ${bar()}
+ <section class="card pad gap"><h2>Latest changes</h2>${rows.length?`<ul class="changes">${rows.map(([c,e])=>`<li><span>${esc(c.text)}</span><span class="mute num">${esc(when(e.t))}</span></li>`).join("")}</ul>`:`<p class="mute">None yet.</p>`}<button class="link" id="b-allruns" data-tab="runs">All runs</button></section>
+ <section class="card">${Object.keys(JOBS).map(j=>jobRow(j,r)).join("")}</section>
+ ${r?.notes?.length?`<details class="card" style="margin-top:14px" id="d-notes"><summary id="d-notes-s">Notes (${r.notes.length})</summary><div class="in">${noteList(r.notes)}</div></details>`:""}`}
+function jobState(j,r){
+ const its=(r?.changes||[]).filter(c=>c.job===j&&(!r.applied||c.left));
+ const unknown=!r||!r.planned||((r.not_done||[]).includes(j)&&!its.length)||!r.jobs.includes(j);
+ const told=j==="wifi"?(r?.notes||[]).filter(x=>x.startsWith("Wi-Fi '")&&!/\([0-9a-f]{2}(:[0-9a-f]{2}){5}\): /.test(x)):[];      // it only tells; one with a MAC is of a device called so
+ return !(j in st.jobs)?["off","Not checked",""]:!st.jobs[j]?["off","Off","Switch it on in Advanced"]:unknown?[r?.kind==="failed"?"bad":"off","Not checked",st.only.includes(j)?"":"SYNC_ARGS has --only without it"]:
+  its.length?["warn",`${its.length} ${its.some(c=>c.left)?"not made":"waiting"}`,its.slice(0,5).map(c=>`<div>${esc(c.text)}</div>`).join("")+(its.length>5?`<div class="mute">and ${its.length-5} more</div>`:"")]:(r.beyond||[]).includes(j)?["warn",r.applied||r.kind==="failed"?"Not made":"Waiting",""]:      // past those the panel keeps
+  told.length?["warn",`${told.length} to check`,told.map(x=>`<div>${esc(x)}</div>`).join("")]:["ok","In sync",""]}
+function jobRow(j,r){const [cls,tag,what]=jobState(j,r);
+ return `<div class="job"><div><b>${JOBS[j][0]}</b><div class="mute small">${JOBS[j][1]}</div></div><div class="what ${cls==="warn"?"":"mute"}">${what}</div><span class="tag ${cls}">${tag}</span></div>`}
+
+// ---- Runs
+function runs(){
+ const fits=e=>(filter==="all"||(filter==="bad"?e.kind==="failed":e.made||e.kind==="waiting"))&&(!job||(e.changes||[]).some(c=>c.job===job));
+ const L=hist.filter(fits);let d="";
+ const rows=L.map(e=>{const end=e.to||e.t, h=day(end)!==d?`<h3>${esc(d=day(end))}</h3>`:"", range=`${esc(when(e.t))} to ${esc(date(e.t)===date(end)?clock(end):when(end))}`;
+  if(e.kind==="quiet")return h+`<div class="ent"><span></span><span class="q">${e.n>1?`${e.n} runs without changes, ${range}`:`No changes at ${clock(e.t)}`}</span></div>`;
+  return h+`<div class="ent"><span class="tm num">${clock(end)}</span><article class="card ${hit===e.t?"sel":""}" id="r${e.t}"><div class="ttl"><b class="${KIND[e.kind]}">${headOf(e)}</b><span class="mute num small">${e.n>1?`${n1(e.n,"run")}, ${range}`:took(e.took)}</span></div>${reason(e)}${count(e)?changes(e,`m${e.t}`):""}${e.log?`<details class="plain logbox" id="l${e.t}"><summary id="l${e.t}-s">Log of ${e.n>1?"the last":"this"} run</summary><pre>${esc(e.log)}</pre></details>`:""}</article></div>`});
+ return `<div class="filters"><div class="seg" role="group" aria-label="Show">${[["all","All"],["chg","Changes"],["bad","Failed"]].map(([k,l])=>`<button id="flt-${k}" data-filter="${k}" aria-pressed="${filter===k}">${l}</button>`).join("")}</div><select id="job" aria-label="Job"><option value="">All jobs</option>${Object.entries(JOBS).map(([k,[l]])=>`<option value="${k}" ${job===k?"selected":""}>${l}</option>`).join("")}</select></div>
+ ${rows.length?`<div class="feed">${rows.join("")}</div>`:`<p class="card pad mute">${hist.length?"No runs like that in the last 90 days.":"No runs yet."}</p>`}`}
+
+// ---- Advanced
+const value=f=>f.key in edits?edits[f.key]:f.value;
+function control(f){
+ const v=value(f), a=`id="${id(f.key)}" data-key="${esc(f.key)}" ${f.locked||busy?"disabled":""} ${mark(f.key)}`;
+ if(f.kind==="bool")return `<input type="checkbox" ${a} ${v?"checked":""}>`;
+ if(f.kind==="pick")return `<select ${a}>${f.choices.some(([k])=>k===v)?"":`<option selected disabled>${esc(v)}</option>`}${f.choices.map(([k,l])=>`<option value="${k}" ${k===v?"selected":""}>${l}</option>`).join("")}</select>`;
+ if(f.kind==="tls"){const file=v!=="true"&&v!=="false";
+  return `<div><select id="${id(f.key)}" data-key="${esc(f.key)}" ${f.locked||busy?"disabled":""} ${file?"":mark(f.key)}><option value="true" ${v==="true"?"selected":""}>Yes</option><option value="false" ${v==="false"?"selected":""}>No</option><option value="file" ${file?"selected":""}>Against this CA file</option></select>${file?`<input type="text" style="margin-top:6px" data-key="${esc(f.key)}" id="${id(f.key)}-file" aria-label="CA file" placeholder="/config/ca.pem" value="${esc(v)}" ${f.locked||busy?"disabled":""} ${mark(f.key)}>`:""}</div>`}
+ if(f.kind==="secret"){
+  if(open[f.key])return `<input type="password" ${a} value="${esc(edits[f.key]||"")}" autocomplete="new-password">`;
+  return `<span class="sec"><span class="mute">${edits[f.key]===""?"Will be removed":f.set?"Set, never shown":"Not set"}</span>${f.locked?"":`<span><button class="btn" id="${id(f.key)}" data-open="${esc(f.key)}" ${busy?"disabled":""} aria-label="${f.set?"Replace":"Add"} ${esc(f.label)}">${f.set?"Replace":"Add"}</button>${f.set&&!f.key.startsWith("opnsense.")&&edits[f.key]!==""?` <button class="link" data-drop="${esc(f.key)}" ${busy?"disabled":""} aria-label="Remove ${esc(f.label)}">Remove</button>`:""}</span>`}</span>`}
+ if(f.kind==="lines"||f.kind==="map")return `<textarea rows="3" ${a} spellcheck="false">${esc(v)}</textarea>`;
+ return `<input type="${f.kind==="number"&&f.key!=="run.minutes"?"number":"text"}" ${f.kind==="number"?`inputmode="${f.key==="run.minutes"?"decimal":"numeric"}"`:""} ${a} value="${esc(v)}" autocomplete="off" spellcheck="false">`}
+// A secret's label is no part of its button: a click on it would press that.
+const setting=f=>`<div class="set"><label ${f.kind==="secret"&&!open[f.key]?"":`for="${id(f.key)}"`}>${esc(f.label)}${f.help?`<span class="help">${esc(f.help)}</span>`:""}${f.locked?`<span class="help">${esc(f.locked)}</span>`:""}<code>${esc(f.key.replace(/^\./,"").replace("run.apply","SYNC_ARGS").replace("run.minutes","SYNC_INTERVAL (seconds)"))}</code></label><div>${control(f)}${why(f.key)}</div></div>`;
+function saveBar(){
+ const dirty=Object.keys(edits).length;
+ if(checked){const bad=checked.kind==="failed", n=count(checked);
+  return `<div class="save"><div class="out" role="status">${bad?`<b class="bad">With these settings the next run would fail</b>${reason(checked)}${checked.limit?changes(checked)+unchecked(checked):""}`:n?`<b>${edits["run.apply"]??st.apply?`The next run would make ${n1(n,"change")}`:`${n1(n,"change")} would be waiting`}</b>${changes(checked)}${unchecked(checked)}`:checked.not_done?.length?"<b>Not everything was checked</b>":`<b class="ok">Nothing would change with these settings.</b>`}${checked.notes.length?`<details class="plain" id="d-check"><summary id="d-check-s">Notes (${checked.notes.length})</summary>${noteList(checked.notes)}</details>`:""}</div>${err.error&&!err.field?`<p class="why" role="alert">${esc(err.error)}</p>`:""}<div><span></span><span class="btns">${button("Discard","discard")}${button(bad?"Save anyway":"Save","save",{main:1,wait:"Saving\u2026"})}</span></div></div>`}
+ return `<div class="save">${err.error&&!err.field?`<p class="why" role="alert">${esc(err.error)}</p>`:""}<div><span class="mute" role="status">${busy==="check"?"Trying them without changing anything\u2026":said||(dirty?`${n1(dirty,"setting")} not saved yet.`:"No unsaved changes.")}</span><span class="btns">${button("Discard","discard",{off:!dirty})}${button("Check changes","check",{main:1,off:!dirty,wait:"Checking\u2026"})}</span></div></div>`}
+const groupName=g=>`${esc(g.name)}${g.fields.some(f=>f.key in edits)?` <span class="chg" aria-label="changed">\u2022</span>`:""}`;
+function adv(){
+ if(!sets)return rest()+(err.error?"":`<p class="mute">Loading…</p>`);
+ return `<div class="advgrid"><nav class="card groups" aria-label="Groups">${sets.map((g,i)=>`<button id="g-${i}" data-group="${i}" ${i===group?'aria-current="true"':""}>${groupName(g)}</button>`).join("")}</nav>
+ <section class="card"><div class="pad"><h2>${esc(sets[group].name)}</h2>${sets[group].fields.map(setting).join("")}${sets[group].fields.some(f=>f.kind==="secret")?HTTP():""}</div>${saveBar()}</section></div>`}
+async function getSettings(){sets=(await api("settings",{})).groups}
+function edit(key,v){
+ const f=sets.flatMap(g=>g.fields).find(x=>x.key===key);
+ if(f.kind==="secret"?!v.trim()&&open[key]:v===f.value)delete edits[key];else edits[key]=v;
+ checked=null;said="";err={}}
+
+// ---- the password
+const HTTP=()=>location.protocol==="http:"?`<p class="note">This page isn't encrypted (http). Someone on this network could read what you type. Open it through an HTTPS proxy to avoid that.</p>`:"";
+function door(){
+ if(st.screen==="signin"&&gate!=="forgot")return `<form class="card pad gate"><h1>Sign in</h1>${field("password","Password","",{pw:1,auto:"current-password"})}${rest()}${HTTP()}<div class="foot"><button type="button" class="link" data-do="forgot">Forgot it</button>${button("Sign in","signin",{main:1})}</div></form>`;
+ const forgot=st.screen==="signin";
+ return `<form class="card pad gate"><h1>${forgot?"Choose a new password":st.new?"Set up the sync":"Choose the panel's password"}</h1><p>${forgot?"The code is in the container's log.":st.new?"First, a password for this panel. Then the addresses and keys.":"Your settings and keys stay as they are."}</p>
+ ${field("code","Code from the container's log","",{cls:"code",ph:"XXXX-XXXX",auto:"one-time-code"})}
+ <p class="small mute" style="margin-top:6px">It's valid for 30 minutes. <button type="button" class="link" id="b-code" data-do="code">Print a new one</button>${said?` <span role="status">${said}</span>`:""}</p>
+ ${field("password","Password","At least 12 characters.",{pw:1,auto:"new-password"})}${field("again","Password again","",{pw:1,auto:"new-password"})}${rest()}${HTTP()}
+ <div class="foot">${forgot?`<button type="button" class="btn" id="b-signinpage" data-do="signinpage">Back</button>`:"<span></span>"}${button(st.new?"Continue":"Save password","password",{main:1})}</div></form>`}
+
+// ---- the setup
+const STEPS=["","OPNsense","UniFi","What to sync","Alerts","Dry run"];
+const host=u=>u.replace(/^https?:\/\//i,"");
+const result=rows=>`<ul class="res">${rows.map(([k,v,s])=>`<li><span>${k}</span><span>${v}${s?`<small>${s}</small>`:""}</span></li>`).join("")}</ul>`;
+const cert=(c,who)=>c===""?["Certificate",`<span class="ok">Valid</span>`,"Checked at every run."]:c==="no https"?["Certificate","None",`The address is http: what is sent to ${who} isn't encrypted.`]:["Certificate","Not checked",`It isn't valid (${esc(c)}), so the sync can't tell if another device answers in ${who}'s place.`];
+const foot=(main,name,o={})=>`<div class="foot">${o.back===false?"<span></span>":`<button type="button" class="btn" id="b-back" data-do="back" ${busy?"disabled":""}>Back</button>`}<span class="btns">${o.x||""}${button(main,name,{main:1,wait:o.wait||"Trying\u2026",off:o.off})}</span></div>`;
+const chk=(k,b,s,on,extra="")=>`<label class="chk"><input type="checkbox" id="${id(k)}" data-pick="${esc(k)}" ${on?"checked":""} ${extra}><span><b>${b}</b>${s?`<small>${s}</small>`:""}</span></label>`;
+const done=()=>st.setup;
+const secretField=(k,label,help,set)=>set&&!open[k]?`<div class="f"><label>${label}</label><div class="sec"><span class="mute">Set, not shown again</span><button type="button" class="btn" id="open-${id(k)}" data-open="${k}" aria-label="Change ${label}" ${busy?"disabled":""}>Change</button></div></div>`:field(k,label,help,{pw:1});
+const PAGES=[null,
+ ()=>{const o=done().opnsense;
+  if(o&&!open.opn)return `<h1>Connect OPNsense</h1>${result([["Address",esc(host(o.url))],cert(o.certificate,"OPNsense"),["Key",`<span class="ok">Accepted</span>`,"Not shown again."]])}${foot("Continue","next",{back:false,x:button("Change","redo-opn")})}`;
+  return `<h1>Connect OPNsense</h1><p class="mute">The key comes from System &gt; Access &gt; Users, in the user's API keys. Its user needs Services: Dnsmasq DNS/DHCP: Settings, Interfaces: VLAN and, for aliases, Firewall: Alias: Edit.</p>${field("opnsense.url","Address","",{ph:"https://192.168.1.1"})}${field("opnsense.key","API key","",{pw:1})}${field("opnsense.secret","API secret","",{pw:1})}${rest()}${HTTP()}${foot("Connect","try-opn",{back:!!o})}`},
+ ()=>{const u=done().unifi;
+  if(u&&!open.unifi)return `<h1>Connect UniFi</h1>${result([["Address",esc(host(u.url))],cert(u.certificate,"UniFi"),[u.key&&u.admin?"Key and admin":u.key?"Key":"Admin",`<span class="ok">Accepted</span>`,"Not shown again."],...(u.sites.length>1?[]:[["Site",esc(u.sites[0][1])]])])}${u.sites.length>1?`<div class="f"><label for="site">Site</label><select id="site">${u.sites.map(([r,n])=>`<option value="${esc(r)}" ${r===((err.error||busy)&&V.site||u.site)?"selected":""}>${esc(n)}</option>`).join("")}</select></div>`:""}${rest()}${foot("Continue","next",{x:button("Change","redo-unifi")})}`;
+  const both=mode==="both", admin=both||mode==="admin";
+  return `<h1>Connect UniFi</h1><p class="mute">${both?"The API key stays. This local-only admin (Site Admin), without two-step login, does what the key can't.":admin?"Use a local-only admin (Site Admin) without two-step login.":"The key comes from UniFi Network &gt; Integrations (before 11: Settings &gt; Control Plane &gt; Integrations) &gt; Create API Key."}</p>${both?"":field("unifi.url","Address",`UniFi OS Server uses port 11443; a console needs none${admin?"; a self-hosted Network Application 8443":""}.`,{ph:"https://192.168.1.20:11443"})}
+  ${admin?field("unifi.username","Username","")+field("unifi.password","Password","",{pw:1}):field("unifi.api_key","API key","",{pw:1})}
+  ${both?"":`<button type="button" class="link" id="b-mode" data-do="mode" style="margin-top:8px">${admin?"Use an API key instead":"No API key? Use a local admin"}</button>`}${rest()}${HTTP()}${foot("Connect","try-unifi")}`},
+ ()=>{const cards=done().opnsense.cards, p=pick, short=(p.names||p.aliases)&&!done().unifi.reads_names;p.seen=true;
+  return `<h1>What to sync</h1><p class="mute" style="margin-bottom:8px">You can change this later in Advanced.</p>
+  ${chk("vlans","Networks","OPNsense's VLANs become networks in UniFi, with the same names.",p.vlans)}
+  ${p.vlans?`<div class="sub"><p id="cards" style="margin-top:4px;font-weight:550">Which OPNsense cards carry them?</p>${cards.length?cards.map(c=>chk("card:"+c.id,esc(c.text||c.id),c.vlans.length?esc(c.vlans.join(", ")):"",p.parents.includes(c.id),mark("parents"))).join(""):`<input type="text" id="f-cards" data-v="cards" aria-labelledby="cards" placeholder="igb1" value="${esc(V.cards)}" ${mark("parents")}>`}${why("parents")}</div>`:""}
+  ${chk("names","Names","Devices in OPNsense's Hosts get the same name in UniFi; ones it hasn't seen are added.",p.names)}
+  ${chk("aliases","Aliases","OPNsense aliases made from #tags in UniFi's device notes.",p.aliases)}
+  ${short?ADMIN("Names and Aliases also need"):rest()}${foot("Continue","jobs",{off:short})}`},
+ ()=>{const a=done().alerts||{};
+  return `<h1>Alerts</h1><p class="mute">All optional. Leave a field empty to go without.</p>
+  ${secretField("alerts.ntfy_url","ntfy address","A message when a run fails. Like https://ntfy.sh/your-topic.",a.ntfy)}
+  ${secretField("alerts.ntfy_token","ntfy token",open["alerts.ntfy_url"]&&a.token?"A new address needs it again.":"Only for a protected topic.",a.token)}
+  <div style="margin-top:6px">${chk("joins","Also tell me about new devices","Needs the ntfy address. The message has the device's name, MAC and IP address, network and maker. Sent only while changes are on.",pick.joins,done().unifi.reads_names?"":"disabled")}</div>${done().unifi.reads_names?"":ADMIN("New devices also need")}
+  ${secretField("alerts.healthchecks_url","healthchecks.io ping address","Warns you when the runs stop.",a.hc)}${rest()}${HTTP()}${foot("Continue","alerts")}`},
+ ()=>{
+  if(!dry)return `<h1>Dry run</h1><p class="mute" role="status">${busy?"Looking at what the first run would change. This can take a minute\u2026":"It shows what the first run would change, without changing anything."}</p>${rest()}${busy?"":foot("Try it","dry-first")}`;
+  const n=count(dry);
+  if(dry.kind==="failed"&&!dry.limit)return `<h1 class="bad">The dry run failed</h1><p class="mute">Nothing has been changed or saved.</p><div style="margin-top:12px">${reason(dry)}</div>${rest()}${foot("Try again","dry-first")}`;
+  return `<h1>${n?`The first run would make ${n1(n,"change")}`:dry.not_done?.length?"Not everything was checked":"Everything already matches"}</h1><p class="mute">Nothing has been changed yet.</p>${n?`<div class="card" style="padding:4px 16px;margin-top:14px">${changes(dry)}</div>`:""}
+  ${n?unchecked(dry):""}
+  ${dry.limit?`<p class="note">${esc(dry.why.replace(/\.?$/,"."))} If the list looks right, allow it for this run only.</p>`:""}
+  ${dry.notes.length?`<details class="plain" id="d-dry"><summary id="d-dry-s">Notes (${dry.notes.length})</summary>${noteList(dry.notes)}</details>`:""}
+  <p style="margin-top:14px">${!st.minutes?"SYNC_INTERVAL must be a number of seconds over 0: no runs until it is.":dry.limit?`After that, runs start every ${every()} and keep to the limit.`:`A run starts now, then every ${every()}. With changes off, each run only shows what it would do.`}</p>
+  ${rest()}${foot(dry.limit?"Allow once and turn on":"Turn on changes","finish",{x:button("Keep changes off","finish-off",{wait:"Saving\u2026"}),wait:"Saving\u2026"})}`}];
+const every=()=>n1(Math.max(.1,+st.minutes.toFixed(1)),"minute");
+const ADMIN=what=>`<div class="note bad">This UniFi key can't read device names. ${what} a local admin.<br><button type="button" class="link" data-do="add-admin">Add a local admin</button></div>`;
+function answer(i){const s=done();
+ return i===1?`${host(s.opnsense.url)}, key accepted`:i===2?`${host(s.unifi.url)}, ${s.unifi.key?"key accepted":"admin signed in"}`:i===3?["vlans","names","aliases"].filter(j=>s.jobs?.[j]).map(j=>JOBS[j][0]).join(", "):
+  [s.alerts?.ntfy&&"ntfy",s.alerts?.joins&&"new devices",s.alerts?.hc&&"healthchecks.io"].filter(Boolean).join(", ")||"None"}
+function wizard(){
+ return `<p class="phase">Step ${step} of 5</p><div class="wiz"><ol class="steps" aria-label="Steps">${[1,2,3,4,5].map(i=>`<li class="${i<step?"done":i===step?"now":""}" ${i===step?'aria-current="step"':""}><span class="dot" aria-hidden="true">${i<step?"\u2713":i}</span><span><b>${STEPS[i]}</b>${i<step?`<small>${esc(answer(i))}</small>`:""}</span></li>`).join("")}</ol><form class="card pad">${PAGES[step]()}</form></div>`}
+function begin(){               // where the setup was: the server keeps the answers until its end
+ const s=st.setup;step=!s.opnsense?1:!s.unifi?2:!s.jobs?3:!s.alerts?4:5;mode="key";open={};pick=null}
+function choose(){const s=st.setup, asked=pick?.asked, blind=pick?.blind;if(!s.unifi||!s.opnsense)return;       // asked: what the user did with its box; blind: it couldn't be ticked
+ const j=s.jobs||{vlans:true,names:s.unifi.reads_names,aliases:false,parents:s.opnsense.cards.filter(c=>c.on).map(c=>c.id)};
+ pick={vlans:j.vlans,names:j.names,aliases:j.aliases,parents:[...j.parents],asked,blind:blind||!s.unifi.reads_names,joins:asked!=null?asked&&s.unifi.reads_names:s.alerts?.ntfy&&!blind?s.alerts.joins:s.unifi.reads_names};
+ V.cards=s.opnsense.cards.length?"":j.parents.join(", ")}
+// After UniFi or its site changed: what was ticked but not sent yet stays.
+function again(){const p=pick,c=V.cards;choose();if(p?.seen){const{vlans,names,aliases,parents,seen}=p;Object.assign(pick,{vlans,names,aliases,parents,seen});V.cards=c}}
+const send=(...ks)=>Object.fromEntries(ks.map(k=>[k.split(".")[1],V[k]||""]));
+
+// ---- what the buttons do
+const DO={
+ code:()=>act("code",async()=>{await api("code",{});said="Done, look at the log."}),
+ forgot:()=>act("forgot",async()=>{gate="forgot";V={};await api("code",{})}),
+ signinpage(){gate="";err={};V={};draw()},
+ signin:()=>act("signin",async()=>{await api("signin",{password:V.password||""});V={};await load()}),
+ password:()=>act("password",async()=>{
+  if((V.password||"")!==(V.again||""))throw{error:"The two passwords differ.",field:"again"};
+  await api("password",{code:V.code||"",password:V.password||""});V={};gate="";await load()}),
+ signout:()=>act("signout",async()=>{await api("signout",{});edits={};open={};checked=null;await load()}),
+ ...Object.fromEntries(["run","dry","apply","force"].map(w=>[w,()=>act(w,async()=>{await api("run",{what:w});await load()})])),
+ pause:()=>act("pause",async()=>{await api("pause",{on:!st.paused});await load()}),
+ discard(){edits={};open={};checked=null;err={};said="";draw()},
+ check:()=>act("check",async()=>{checked=await api("check",{values:edits})}),
+ save:()=>act("save",async()=>{await api("save",{values:edits});edits={};open={};checked=null;await getSettings();await load();said="Saved. The next run uses the new settings."}),
+ // the setup
+ back(){if(step===1||(step===2&&open.unifi&&done().unifi))open.opn=open.unifi=false;else step--;for(const k in open)if(k.startsWith("alerts.")&&!V[k]&&!(k==="alerts.ntfy_token"&&V["alerts.ntfy_url"]))delete open[k];      // "Change" with nothing typed; a new address needs its token
+  err={};dry=null;draw()},
+ next(){const site=V.site=$("site")?.value;          // read before act() draws the page anew
+  return act("next",async()=>{if(step===2&&site&&site!==done().unifi.site){await api("setup/site",{site});await load();again()}step++})},
+ mode(){mode=mode==="key"?"admin":"key";err={};draw()},
+ "redo-opn"(){open.opn=true;err={};V["opnsense.url"]=done().opnsense.url;draw()},
+ "redo-unifi"(){open.unifi=true;err={};mode=done().unifi.key?"key":"admin";V["unifi.url"]=done().unifi.url;draw()},
+ "add-admin"(){step=2;open.unifi=true;mode="both";err={};draw()},
+ "try-opn":()=>act("try-opn",async()=>{await api("setup/opnsense",send("opnsense.url","opnsense.key","opnsense.secret"));V["opnsense.key"]=V["opnsense.secret"]="";open.opn=false;await load();choose()}),
+ "try-unifi":()=>act("try-unifi",async()=>{const url=V["unifi.url"]||"",user=V["unifi.username"]||"",password=V["unifi.password"]||"";
+  await api("setup/unifi",mode==="key"?{url,key:V["unifi.api_key"]||""}:mode==="both"?{keep:true,user,password}:{url,user,password});
+  V["unifi.api_key"]=V["unifi.password"]="";open.unifi=false;await load();again()}),
+ jobs:()=>act("jobs",async()=>{const parents=done().opnsense.cards.length?pick.parents:(V.cards||"").split(",").map(x=>x.trim()).filter(Boolean);
+  await api("setup/jobs",{vlans:pick.vlans,names:pick.names,aliases:pick.aliases,parents});await load();step=4}),
+ alerts:()=>act("alerts",async()=>{const body={joins:pick.joins},a=done().alerts||{};
+  for(const [n,k,set] of [["ntfy","alerts.ntfy_url",a.ntfy],["token","alerts.ntfy_token",a.token],["hc","alerts.healthchecks_url",a.hc]])if(!set||open[k])body[n]=V[k]||"";
+  await api("setup/alerts",body);for(const k in V)if(k.startsWith("alerts."))V[k]="";open={};await load();dry=null;step=5;setTimeout(DO["dry-first"])}),
+ "dry-first":()=>act("dry-first",async()=>{dry=null;dry=await api("setup/dry",{})}),
+ finish:()=>finish(true),"finish-off":()=>finish(false),
+ overview:()=>act("overview",async()=>{await load();ended=""}),
+};
+const finish=apply=>act(apply?"finish":"finish-off",async()=>{await api("setup/finish",{apply,force:apply&&dry.limit});ended=apply?"on":"off";V={};dry=null;step=0;await load()});
+const end=()=>`<section class="card pad gate"><h1 class="${ended==="on"?"ok":""}">${ended==="on"?st.problem?"Setup done, no runs yet":"Setup done, first run started":"Setup done, changes are off"}</h1><p>${st.problem?esc(st.problem):ended==="on"?"Overview shows its changes when it finishes.":"Overview shows what each run would change. Turn changes on in Advanced when you're ready."}</p>${rest()}<div class="foot"><span></span>${button("Open Overview","overview",{main:1})}</div></section>`;
+
+// ---- drawing: all of it each time, with the focus and the opened parts kept
+function draw(){
+ const a=document.activeElement, keep=a&&a.id, sel=keep&&"selectionStart" in a?[a.selectionStart,a.selectionEnd]:null;
+ const opened=[...document.querySelectorAll("details[open][id]")].map(d=>d.id);
+ let h;
+ if(!ended&&st?.screen==="setup"&&(!step||(step>1&&!done().opnsense)||(step>2&&!done().unifi)))begin();     // also after a restart of the panel
+ if(!ended&&st?.screen==="setup"&&!pick)choose();         // UniFi's answer got lost, or another tab connected it
+ if(ended)h=head()+end();
+ else if(!st)h=`<div class="card pad gate"><h1>No connection</h1><p>${esc(err.error||"")}</p></div>`;
+ else if(st.screen==="setup")h=head(`<span class="mute small">No settings are saved until the last step.</span>`)+wizard();
+ else if(st.screen!=="panel")h=head()+door();
+ else h=head(`<button class="link" id="b-signout" data-do="signout">Sign out</button>`)+(lost?`<p class="note bad gap" role="alert">The panel doesn't answer. Is the container running?</p>`:"")
+  +`<nav class="tabs" aria-label="Pages">${[["over","Overview"],["runs","Runs"],["adv","Advanced"]].map(([k,l])=>`<button id="t-${k}" data-tab="${k}" ${tab===k?'aria-current="page"':""}>${l}</button>`).join("")}</nav>`+(tab==="over"?over():tab==="runs"?runs():adv());
+ frame.innerHTML=h;drawn=seen();
+ if(err.error&&!document.querySelector(".why")&&$("rest"))$("rest").innerHTML=`<p class="note bad" role="alert">${esc(err.error)}</p>`;
+ for(const d of opened)if($(d))$(d).open=true;
+ const f=keep&&$(keep);if(f){f.focus({preventScroll:true});if(sel&&sel[0]!==null)try{f.setSelectionRange(...sel)}catch{}}}
+
+document.addEventListener("click",e=>{
+ const t=e.target.closest("[data-do],[data-tab],[data-ev],[data-group],[data-filter],[data-open],[data-drop]");if(!t)return;const d=t.dataset;
+ if(d.do){e.preventDefault();DO[d.do]();return}
+ hit=0;
+ if(d.ev){hit=+d.ev;tab="runs";filter="all";job=""}
+ else if(d.filter)filter=d.filter;
+ else if(d.open){open[d.open]=true;if(edits[d.open]===""){delete edits[d.open];checked=null}       // not removed after all
+  if(d.open==="alerts.ntfy_url"&&st.setup?.alerts?.token)open["alerts.ntfy_token"]=true;draw();$(id(d.open))?.focus();return}
+ else if(d.drop){edit(d.drop,"");draw();$(id(d.drop))?.focus();return}
+ else{if(t.id==="b-allruns"){filter="all";job=""}
+  if(d.group!==undefined){group=+d.group;tab="adv"}else tab=d.tab;err={};
+  if(tab==="adv"&&(!sets||!Object.keys(edits).length)){draw();getSettings().catch(x=>{if(x.status===401)return load().catch(()=>{});err=x}).then(draw);return}}
+ draw();if(hit)$("r"+hit)?.scrollIntoView({block:"center"})});
+document.addEventListener("submit",e=>e.preventDefault());         // Enter clicks the form's main button
+document.addEventListener("input",e=>{const t=e.target,d=t.dataset;
+ if(d.v)V[d.v]=t.value;
+ else if(d.key&&t.type!=="checkbox"&&t.tagName!=="SELECT"){edit(d.key,t.value);document.querySelector(".save").outerHTML=saveBar();$("g-"+group).innerHTML=groupName(sets[group])}});
+document.addEventListener("change",e=>{const t=e.target,d=t.dataset;
+ if(t.id==="job"){job=t.value;draw()}
+ else if(d.pick){const k=d.pick;if(k.startsWith("card:")){const c=k.slice(5);pick.parents=pick.parents.filter(x=>x!==c);if(t.checked)pick.parents.push(c)}else{pick[k]=t.checked;if(k==="joins")pick.asked=t.checked}err={};draw()}
+ else if(d.key&&(t.type==="checkbox"||t.tagName==="SELECT")){
+  const v=sets.flatMap(g=>g.fields).find(f=>f.key===d.key).value;       // the CA file it had
+  edit(d.key,t.type==="checkbox"?t.checked:t.value!=="file"?t.value:v==="true"||v==="false"?"":v);draw()}});
+addEventListener("beforeunload",e=>{if(Object.keys(edits).length)e.preventDefault()});
+
+// Overview and Runs follow the runs; the other screens change only by what is done on them.
+const seen=()=>JSON.stringify([{...st,now:0},lost,tab==="over"?Math.floor(now()/60):date(now())]);
+async function follow(){
+ if(!document.hidden&&!busy&&!ended&&(!st||st.screen==="panel")){
+  const first=!st, was=lost;
+  try{await load();if(first)err={}}catch(e){if(e.error===undefined)throw e;lost=true}
+  if(!busy&&st&&(st.screen!=="panel"||(tab!=="adv"?seen()!==drawn:lost!==was)))draw()}
+ setTimeout(follow,st?.running?1500:6000)}
+load().catch(e=>{if(e.error===undefined)throw e;err=e}).then(()=>{draw();setTimeout(follow,1500)});
+</script>
+</body>
+</html>

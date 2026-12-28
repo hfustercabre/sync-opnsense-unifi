@@ -37,7 +37,7 @@ delete_unused = false                # true: delete a UniFi network OPNsense no 
 
 [names]                              # device names
 enabled = true
-direction = "opnsense_to_unifi"      # OPNsense owns the names (Hosts entries -> UniFi client names)
+direction = "opnsense_to_unifi"      # "opnsense_to_unifi" = OPNsense owns the names (Hosts entries -> UniFi client names)
                                      # "unifi_to_opnsense" = the old direction; "both" is not built yet
 name_from = "host"                   # "host" (the Hosts entry's host name) or "description" (falls back to host)
 create_missing = true                # add devices UniFi hasn't seen yet, so they show up already named
