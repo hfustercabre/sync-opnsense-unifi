@@ -179,7 +179,7 @@ async function load(){
 async function act(name,run){
  if(busy)return;const was=document.activeElement?.id;busy=name;gone=false;err={};said="";draw();
  try{await run()}
- catch(e){if(e.error===undefined)throw e;err=gone?{}:e;if(e.status===401||st?.screen==="setup")await load().catch(()=>{});      // signed out, or the panel started again and forgot
+ catch(e){if(e.error===undefined)throw e;err=gone&&/^(panel|setup)$/.test(st?.screen)?{}:e;if(e.status===401||st?.screen==="setup")await load().catch(()=>{});      // signed out, or the panel started again and forgot
   if(e.status===401)err={};
   const i=sets?sets.findIndex(g=>g.fields.some(f=>f.key===err.field)):-1;if(tab==="adv"&&i>=0)group=i}
  finally{busy="";draw();const f=document.querySelector("[aria-invalid=true]")||(was&&document.activeElement===document.body&&$(was));if(f)f.focus()}}

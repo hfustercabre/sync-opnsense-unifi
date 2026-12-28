@@ -1500,7 +1500,7 @@ class SettingsPage(Folder):
         self.refused(tls | {"unifi.username": "admin"}, "unifi.password", "again")
         self.refused({"opnsense.verify_tls": "false", "opnsense.key": "new"}, "opnsense.secret", "again")
 
-    def test_checking_a_certificate_less_needs_everything_that_is_sent_there(self):
+    def test_a_certificate_check_changed_to_anything_but_yes_needs_the_keys_again(self):
         for server, first, its in (("opnsense", "opnsense.key", {"opnsense.key": "k", "opnsense.secret": "s"}),
                                    ("unifi", "unifi.api_key", {"unifi.api_key": "k"})):
             key = server + ".verify_tls"

@@ -983,8 +983,8 @@ class Settings:
 
     @staticmethod
     def servers(given: Any) -> dict[str, str]:
-        """The new server addresses among these changes. It asks the server, which can take as long as it likes to answer:
-        so before the files are looked at, never between two looks at them."""
+        """The new server addresses among these changes. An http one is asked whether it redirects to https, and can take as
+        long as it likes to answer: so before the files are looked at, never between two looks at them."""
         if not isinstance(given, dict) or not given or not all(k in FIELDS for k in given):
             raise Bad("Nothing to change.")
         return {key: sync.https_address(name, address(from_text(key, given[key]), key))

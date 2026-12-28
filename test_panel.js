@@ -171,7 +171,7 @@ const CASES = {
     await page.press("Sign out");
     assert.match(page.text, /No unsaved changes/);
   },
-  async "signing out once the sign-in has ended forgets what was typed too"() {
+  async "signing out once the sign-in has ended forgets what was typed too, and one that fails keeps it"() {
     const page = await panelWith(run());
     page.kept.panel = "abc";
     page.answers.settings = {groups: fields};
@@ -193,7 +193,7 @@ const CASES = {
     assert.match(page.text, /No space left on device/);
     assert.deepEqual(page.kept, {panel: "abc"});
   },
-  async "a check that ends after another tab signed out shows nothing"() {
+  async "a check or save that ends after another tab signed out shows nothing"() {
     const page = await panelWith(run());
     page.answers.settings = {groups: fields};
     await page.click({tab: "adv"});
@@ -215,6 +215,23 @@ const CASES = {
     page.answers.check = {status: 400, error: "Refused.", field: "unifi.site"};
     await page.press("Check changes");
     assert.match(page.text, /Refused/);             // the next one is shown again
+    page.answers.check = () => {
+      page.storage({key: "panel", newValue: null});
+      page.answers.state = {screen: "signin"};
+      return {status: 401, error: "Sign in first."};
+    };
+    await page.press("Check changes");
+    assert.match(page.text, /Forgot it/);           // at once, not at the next look
+    page.answers.signin = () => { page.storage({key: "panel", newValue: null}); return {status: 403, error: "Wrong password.", field: "password"}; };
+    await page.type({v: "password"}, "p");
+    await page.press("Sign in");
+    assert.match(page.text, /Wrong password/);      // nothing of who signed out
+    const steps = await open({state: setup(), "setup/site"() { steps.storage({key: "panel", newValue: null}); return {status: 400, error: "No Site Admin"}; }});
+    await steps.click({do: "back"});
+    steps.find("site").value = "halle";
+    await steps.click({do: "next"});
+    assert.equal(steps.sent("setup/site").length, 1);
+    assert.doesNotMatch(steps.text, /No Site Admin/);
   },
   async "a refusal after another tab signed out leaves the group that is open"() {
     const page = await panelWith(run());
@@ -229,7 +246,7 @@ const CASES = {
         return {status: 400, error: "Refused.", field: "unifi.site"};
       };
       await page.press("Check changes");
-      assert.match(page.text, out ? /Most changes/ : /Refused/);
+      assert.match(page.text, out ? /Most changes.*No unsaved changes/ : /Refused/);
       assert.doesNotMatch(page.text, out ? /Refused/ : /Most changes/);
     }
   },
@@ -674,7 +691,7 @@ const CASES = {
       assert.doesNotMatch(page.text, not);
     }
   },
-  async "a tab still loading when another signs out stays as it is"() {
+  async "a tab that couldn't load yet stays as it is when another signs out"() {
     const page = await open({state: "down"}), drawn = page.draws;
     page.storage({key: "panel", newValue: null});
     assert.equal(page.draws, drawn);
