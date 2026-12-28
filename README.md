@@ -343,8 +343,13 @@ would do before you save.
 - It makes its own certificate, so the browser warns. To use yours, put it in `/config` as `panel.crt` and
   `panel.key` (without a passphrase), readable by user 65534; a running panel takes it within an hour. Behind a proxy
   that has one: `PANEL_HTTP=on`, then the panel speaks plain http. The proxy has to pass the `Host` header on (nginx:
-  `proxy_set_header Host $host;`). Serve it at the root of its own name, not under a path. After five wrong passwords,
-  tries must be 30 seconds apart; behind a proxy they count for everyone together, and "Forgot it" still gets in.
+  `proxy_set_header Host $host;`). Serve it at the root of its own name, not under a path. With `PANEL_HTTP=on`
+  and no HTTPS proxy, open it by its IP address or a local name (`nas`, `nas.local`): over plain http it takes no sign-in
+  under a name a website could have, like `sync.example.com`.
+- After five wrong passwords from one address (IPv6: one network), or 50 from all together, tries must be 30 seconds
+  apart; the 50 don't hold up an address that has signed in with this password since the panel started. Behind a proxy,
+  and in some Docker setups, everyone has the same address. "Forgot it" still gets in.
+- A sign-in lasts 7 days, only in the browser where you signed in, at the same address (name or IP) and port.
 - A pause also holds while the panel is off or can't start: it is the file `/config/paused`.
 - "Dry run", "Check changes" and the setup's dry run send no alert and no ping; "Run now" does, like a scheduled run:
   with changes off it is a dry run, but with alerts.
@@ -360,7 +365,9 @@ would do before you save.
   After deleting `panel.json`, or if it was broken when a new password was set, also delete the `panel.crt` and
   `panel.key` the panel made (or they aren't renewed), and restart the container.
 - Keys, passwords, tokens and alert addresses are never shown again. The ones typed in the panel are kept in `sync.env`
-  in plain text, as the runs need them.
+  in plain text, as the runs need them. Changing a server's address, or its certificate check to anything but
+  Yes, needs its keys again (for UniFi the local admin too). With one of them set on
+  the container, the panel refuses the change and says what to do.
 - Saving keeps the old files as `config.toml.panel.bak` and `sync.env.panel.bak`, each until the panel changes that file
   again. Comments in `config.toml` stay, unless it can't be changed line by line (say the changed value was written over
   several lines): then all of them go.

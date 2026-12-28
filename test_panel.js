@@ -6,8 +6,9 @@ const src = fs.readFileSync(process.argv[2], "utf8").split("<script>")[1].split(
 const plain = html => html.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").replaceAll("&#39;", "'");
 const NOW = Math.floor(Date.now() / 60000) * 60 + 10;     // not at a minute's end, when the page is drawn anew
 
-function open(answers, protocol = "https:") {
-  const calls = [], handlers = {}, timers = [];
+function open(answers, protocol = "https:", kept = {}) {          // kept: what the browser has of an earlier visit; null: it can't be asked; false: it refuses to keep more
+  const calls = [], handlers = {}, timers = [], sessions = [];
+  const localStorage = {getItem: k => kept[k] ?? null, setItem(k, v) { kept[k] = String(v); }, removeItem(k) { delete kept[k]; }};
   let html = "", cache = {}, draws = 0, active = null, opened = [];
   const attr = (tag, name) => tag.match(new RegExp(`\\s${name}="([^"]*)"`))?.[1];
   function find(id) {                               // the part of the page with this id, its value as the page wrote it
@@ -35,7 +36,7 @@ function open(answers, protocol = "https:") {
     querySelectorAll: () => opened.map(id => ({id})), addEventListener: (name, f) => { handlers[name] = f; }};
   const fetch = async (url, options) => {
     const what = url.slice("/api/".length), body = options.body && JSON.parse(options.body);
-    calls.push([what, body]);
+    calls.push([what, body]); sessions.push(options.headers?.["X-Panel-Session"]);
     if (body) assert.deepEqual([options.method, options.headers?.["Content-Type"]], ["POST", "application/json"]);
     let answer = typeof answers[what] === "function" ? answers[what](body) : answers[what] ?? {};
     if (answer === "down") throw new TypeError("no connection");
@@ -43,11 +44,16 @@ function open(answers, protocol = "https:") {
     const status = answer.status || 200;
     return {ok: status < 400, status, json: async () => { if (answer === "no JSON" || answer.raw) throw new SyntaxError("no JSON"); return answer; }};
   };
-  new Function("document", "fetch", "location", "setTimeout", "addEventListener", src)(
-    document, fetch, {protocol}, (f, ms) => timers.push([f, ms]), (name, f) => { handlers[name] = f; });
+  const names = {document, fetch, location: {protocol}, setTimeout: (f, ms) => timers.push([f, ms]),
+    addEventListener: (name, f) => { handlers[name] = f; }, localStorage};
+  if (kept === null) {                              // a browser that blocks it: already its name throws
+    delete names.localStorage;
+    Object.defineProperty(globalThis, "localStorage", {configurable: true, get() { throw new Error("SecurityError"); }});
+  }
+  new Function(...Object.keys(names), src)(...Object.values(names));
   const settle = async () => { for (let i = 0; i < 30; i++) await new Promise(r => setImmediate(r)); };
   const page = {
-    answers, calls, find, settle, sent: what => calls.filter(c => c[0] === what).map(c => c[1]),
+    answers, calls, sessions, kept, find, settle, sent: what => calls.filter(c => c[0] === what).map(c => c[1]),
     get html() { return html; }, get text() { return plain(html); }, get draws() { return draws; },
     document, get focused() { return active?.id; }, unfold(id) { opened = [id]; },
     async click(dataset) {                          // only what is on the page and can be clicked
@@ -71,6 +77,7 @@ function open(answers, protocol = "https:") {
       handlers[how]({target: {dataset, value, type: "text", tagName: "INPUT", ...more}}); await settle();
     },
     leave() { let asks = false; handlers.beforeunload({preventDefault() { asks = true; }}); return asks; },
+    storage(change) { handlers.storage(change); },
     async timer() { const [f] = timers.shift(); f(); await settle(); },
     card(title) { return plain(html.split('<div class="job">').find(part => part.includes(`<b>${title}</b>`))); },
   };
@@ -102,6 +109,147 @@ const NO_NAMES = {unifi: {...unifi, reads_names: false}};
 const HOSTILE = '<img src=x onerror="alert(1)">';
 
 const CASES = {
+  async "a sign-in is kept by the browser, sent with every request, and gone after signing out"() {
+    for (const kept of [{}, null, false]) {
+      const answers = {state: {screen: "signin", new: false}, history: entries,
+        signin() { answers.state = state(run()); return {session: "a-b_C"}; }};
+      const page = await open(answers, "https:", kept);
+      assert.deepEqual(page.sessions, [undefined]);
+      await page.type({v: "password"}, "p".repeat(12));
+      await page.press("Sign in");
+      assert.deepEqual(page.sessions.slice(1), [undefined, "a-b_C", "a-b_C"]);       // the sign-in, then state and history
+      if (kept) assert.deepEqual(kept, {panel: "a-b_C"});
+      answers.state = {screen: "signin", new: false};
+      await page.press("Sign out");
+      assert.deepEqual(page.sessions.slice(-2), ["a-b_C", undefined]);
+      if (kept) assert.deepEqual(kept, {});
+    }
+    {
+      const answers = {state: {screen: "signin"}, history: entries, signin() { answers.state = state(run()); return {session: "abc"}; }};
+      const page = await open(answers, "https:", Object.freeze({panel: "old"}));       // keeps what it has, and no more
+      await page.type({v: "password"}, "p".repeat(12));
+      await page.press("Sign in");
+      assert.deepEqual(page.sessions.slice(1), ["old", "abc", "abc"]);
+    }
+    const back = await open({state: state(run()), history: entries}, "https:", {panel: "abc"});
+    assert.deepEqual(back.sessions, ["abc", "abc"]);
+    for (const other of ["schl\u00fcssel \u2713", "a\nb"]) {        // left there by something else: in a header it would stop every request
+      const page = await open({state: {screen: "signin"}}, "https:", {panel: other});
+      assert.deepEqual(page.sessions, [undefined]);
+    }
+  },
+  async "signing out in one tab signs the other out too"() {
+    const kept = {}, tabs = [];
+    for (const session of ["one", "two"]) {
+      const answers = {state: {screen: "signin"}, history: entries, signin() { answers.state = state(run()); return {session}; }};
+      tabs.push(await open(answers, "https:", kept));
+    }
+    for (const tab of tabs) { await tab.type({v: "password"}, "p"); await tab.press("Sign in"); }
+    tabs[0].answers.settings = {groups: fields};
+    await tabs[0].click({tab: "adv"});
+    await tabs[0].type({key: "unifi.site"}, "halle");
+    tabs[0].answers.check = {status: 400, error: "Refused.", field: ""};
+    await tabs[0].press("Check changes");
+    assert.match(tabs[0].text, /Refused/);
+    for (const other of [{key: "panel", newValue: "three"}, {key: "x", newValue: null}]) tabs[0].storage(other);
+    assert.match(tabs[0].text, /1 setting not saved yet/);
+    await tabs[1].press("Sign out");
+    tabs[0].storage({key: "panel", newValue: null});            // the browser tells the other tabs
+    assert.match(tabs[0].text, /No unsaved changes/);           // what was typed is for nobody else
+    assert.doesNotMatch(tabs[0].text, /Refused/);
+    tabs[0].answers.state = {screen: "signin"};
+    await tabs[0].timer();
+    assert.equal(tabs[0].sessions.at(-1), undefined);
+    assert.match(tabs[0].text, /Sign in/);
+  },
+  async "signing out forgets what was typed, also when the panel stops answering"() {
+    const page = await panelWith(run());
+    page.answers.settings = {groups: fields};
+    await page.click({tab: "adv"});
+    await page.type({key: "unifi.site"}, "halle");
+    page.answers.state = "down";
+    await page.press("Sign out");
+    assert.match(page.text, /No unsaved changes/);
+  },
+  async "signing out once the sign-in has ended forgets what was typed too, and one that fails keeps it"() {
+    const page = await panelWith(run());
+    page.kept.panel = "abc";
+    page.answers.settings = {groups: fields};
+    page.answers.signin = () => { page.answers.state = state(run()); return {session: "abc"}; };
+    await page.click({tab: "adv"});
+    await page.type({key: "unifi.site"}, "halle");
+    page.answers.signout = () => { page.answers.state = {screen: "signin"}; return {status: 401, error: "Sign in first."}; };
+    await page.press("Sign out");
+    assert.match(page.text, /Sign in/);
+    assert.deepEqual(page.kept, {});
+    await page.type({v: "password"}, "p");
+    await page.press("Sign in");
+    await page.click({tab: "adv"});
+    assert.match(page.text, /No unsaved changes/);
+    page.answers.signout = {status: 500, error: "No space left on device"};      // not signed out
+    await page.type({key: "unifi.site"}, "halle");
+    await page.press("Sign out");
+    assert.match(page.text, /1 setting not saved yet/);
+    assert.match(page.text, /No space left on device/);
+    assert.deepEqual(page.kept, {panel: "abc"});
+  },
+  async "a check or save that ends after another tab signed out shows nothing"() {
+    const page = await panelWith(run());
+    page.answers.settings = {groups: fields};
+    await page.click({tab: "adv"});
+    await page.type({key: "unifi.site"}, "halle");
+    page.answers.check = () => { page.storage({key: "panel", newValue: null}); return run(); };
+    await page.press("Check changes");
+    assert.match(page.text, /No unsaved changes/);
+    assert.doesNotMatch(page.text, /Save/);
+    for (const [does, button] of [["check", "Check changes"], ["save", "Save"]]) {
+      await page.type({key: "unifi.site"}, "halle");
+      page.answers.check = run();
+      if (does === "save") await page.press("Check changes");
+      page.answers[does] = () => { page.storage({key: "panel", newValue: null}); return {status: 400, error: "Refused.", field: "unifi.site"}; };
+      await page.press(button);
+      assert.match(page.text, /No unsaved changes/);
+      assert.doesNotMatch(page.text, /Refused/);
+    }
+    await page.type({key: "unifi.site"}, "halle");
+    page.answers.check = {status: 400, error: "Refused.", field: "unifi.site"};
+    await page.press("Check changes");
+    assert.match(page.text, /Refused/);             // the next one is shown again
+    page.answers.check = () => {
+      page.storage({key: "panel", newValue: null});
+      page.answers.state = {screen: "signin"};
+      return {status: 401, error: "Sign in first."};
+    };
+    await page.press("Check changes");
+    assert.match(page.text, /Forgot it/);           // at once, not at the next look
+    page.answers.signin = () => { page.storage({key: "panel", newValue: null}); return {status: 403, error: "Wrong password.", field: "password"}; };
+    await page.type({v: "password"}, "p");
+    await page.press("Sign in");
+    assert.match(page.text, /Wrong password/);      // nothing of who signed out
+    const steps = await open({state: setup(), "setup/site"() { steps.storage({key: "panel", newValue: null}); return {status: 400, error: "No Site Admin"}; }});
+    await steps.click({do: "back"});
+    steps.find("site").value = "halle";
+    await steps.click({do: "next"});
+    assert.equal(steps.sent("setup/site").length, 1);
+    assert.doesNotMatch(steps.text, /No Site Admin/);
+  },
+  async "a refusal after another tab signed out leaves the group that is open"() {
+    const page = await panelWith(run());
+    page.answers.settings = {groups: [...fields, {name: "Limits", fields: [{key: ".max_changes", label: "Most changes", help: "", kind: "number", choices: [], value: 5}]}]};
+    await page.click({tab: "adv"});
+    for (const out of [false, true]) {
+      await page.click({group: "0"});
+      await page.type({key: "unifi.site"}, "halle");
+      page.answers.check = () => {
+        page.click({group: "1"});
+        if (out) page.storage({key: "panel", newValue: null});
+        return {status: 400, error: "Refused.", field: "unifi.site"};
+      };
+      await page.press("Check changes");
+      assert.match(page.text, out ? /Most changes.*No unsaved changes/ : /Refused/);
+      assert.doesNotMatch(page.text, out ? /Refused/ : /Most changes/);
+    }
+  },
   async "the site picked in the setup is sent"() {
     const answers = {state: setup(), "setup/site"({site}) { answers.state.setup.unifi.site = site; return {}; }};
     const page = await open(answers);
@@ -510,7 +658,7 @@ const CASES = {
   },
 
   async "the password is typed twice, with the log's code"() {
-    const page = await open({state: {screen: "signin"}, password() { page.answers.state = state(run()); return {}; }, history: entries,
+    const page = await open({state: {screen: "signin"}, password() { page.answers.state = state(run()); return {session: "abc"}; }, history: entries,
       signout() { page.answers.state = {screen: "signin"}; return {}; }});
     await page.click({do: "forgot"});
     assert.equal(page.sent("code").length, 1);
@@ -519,7 +667,8 @@ const CASES = {
     await page.click({do: "forgot"});
     await page.click({do: "code"});
     assert.match(page.text, /Done, look at the log/);
-    await page.type({v: "code"}, "ABCD-EFGH");
+    assert.match(page.find("f-code").tag, / placeholder="XXXX-XXXX-XXXX"/);
+    await page.type({v: "code"}, "ABCD-EFGH-JKMN");
     await page.type({v: "password"}, "one");
     await page.type({v: "again"}, "two");
     await page.press("Save password");
@@ -527,15 +676,30 @@ const CASES = {
     assert.equal(page.sent("password").length, 0);
     await page.type({v: "again"}, "one");
     await page.press("Save password");
-    assert.deepEqual(page.sent("password"), [{code: "ABCD-EFGH", password: "one"}]);
+    assert.deepEqual(page.sent("password"), [{code: "ABCD-EFGH-JKMN", password: "one"}]);
     assert.match(page.text, /Everything is in sync/);
+    assert.deepEqual([page.kept, page.sessions.at(-1)], [{panel: "abc"}, "abc"]);       // it signs in too
     await page.click({do: "signout"});
     assert.doesNotMatch(page.text, /Choose a new password/);
+  },
+  async "a refused \"Forgot it\" goes back to the sign-in, unless there was a code in the last minute"() {
+    for (const [status, says, not] of [[403, /Sign in/, /The code is in/], [429, /The code is in/, /Forgot it/]]) {
+      const page = await open({state: {screen: "signin"}, code: {status, error: "Refused.", field: status === 429 ? "code" : ""}});
+      await page.click({do: "forgot"});
+      assert.match(page.text, says);
+      assert.match(page.text, /Refused\./);
+      assert.doesNotMatch(page.text, not);
+    }
+  },
+  async "a tab that couldn't load yet stays as it is when another signs out"() {
+    const page = await open({state: "down"}), drawn = page.draws;
+    page.storage({key: "panel", newValue: null});
+    assert.equal(page.draws, drawn);
   },
   async "keys and passwords are never readable, and a password is forgotten once sent"() {
     const hidden = (page, ...ids) => { for (const id of ids) assert.match(page.find("f-" + id).tag, /type="password"/, id); };
     const answers = {state: {screen: "password", new: true}, history: entries, settings: {groups: fields},
-      password() { answers.state = state(run()); return {}; }, signin() { answers.state = state(run()); return {}; },
+      password() { answers.state = state(run()); return {session: "abc"}; }, signin() { answers.state = state(run()); return {session: "abc"}; },
       signout() { answers.state = {screen: "signin"}; return {}; }};
     const page = await open(answers);
     hidden(page, "password", "again");
@@ -926,6 +1090,7 @@ const CASES = {
   async "Advanced reads the settings again after signing out"() {
     const page = await panelWith(run());
     page.answers.settings = {groups: fields};
+    page.answers.signin = {session: "abc"};
     await page.click({tab: "adv"});
     assert.ok(page.find("f-unifi_site"));
     page.answers.signout = () => { page.answers.state = {screen: "signin"}; return {}; };

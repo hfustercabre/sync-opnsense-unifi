@@ -153,11 +153,17 @@ let st=null, hist=[], histRev="", skew=0, lost=false;      // the server's state
 let tab="over", filter="all", job="", hit=0, said="";
 let sets=null, group=0, edits={}, checked=null;              // Advanced
 let step=0, ended="", V={}, open={}, mode="key", dry=null, pick=null;   // setup: V holds what is typed until it is sent
-let gate="", err={}, busy="", drawn="";
+let gate="", err={}, busy="", drawn="", gone=false;           // gone: another tab signed out meanwhile
+
+// The sign-in: kept for this address and port alone, where a cookie would go to every app on this host.
+let mine="";                                                 // in a browser that keeps nothing: until the page is closed
+const session=()=>{let s=mine;try{s=mine||localStorage.getItem("panel")||""}catch{}return /^[\w-]*$/.test(s)?s:""};      // else no request could be sent
+const signed=s=>{try{if(s)localStorage.setItem("panel",s);else localStorage.removeItem("panel");mine=""}catch{mine=s}};
+const forget=()=>{edits={};open={};checked=null};            // what was typed in Advanced
 
 async function api(what,body){
- let r;
- try{r=await fetch("/api/"+what,body===undefined?{cache:"no-store"}:{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)})}
+ let r;const s=session(),headers=s?{"X-Panel-Session":s}:{};
+ try{r=await fetch("/api/"+what,body===undefined?{cache:"no-store",headers}:{method:"POST",headers:{...headers,"Content-Type":"application/json"},body:JSON.stringify(body)})}
  catch{throw{error:"The panel doesn't answer. Is the container running?",field:""}}
  let d={};try{d=await r.json()}catch{if(r.ok)throw{error:"The panel doesn't answer. Is the container running?",field:""}}      // a proxy's own page
  if(!r.ok)throw{error:d.error||`HTTP ${r.status}`,field:d.field||"",status:r.status};
@@ -171,11 +177,11 @@ async function load(){
 
 // One thing asked for by a click: its button says so, an error shows at its field.
 async function act(name,run){
- if(busy)return;const was=document.activeElement?.id;busy=name;err={};said="";draw();
+ if(busy)return;const was=document.activeElement?.id;busy=name;gone=false;err={};said="";draw();
  try{await run()}
- catch(e){if(e.error===undefined)throw e;err=e;if(e.status===401||st?.screen==="setup")await load().catch(()=>{});      // signed out, or the panel started again and forgot
+ catch(e){if(e.error===undefined)throw e;err=gone&&/^(panel|setup)$/.test(st?.screen)?{}:e;if(e.status===401||st?.screen==="setup")await load().catch(()=>{});      // signed out, or the panel started again and forgot
   if(e.status===401)err={};
-  const i=sets?sets.findIndex(g=>g.fields.some(f=>f.key===e.field)):-1;if(tab==="adv"&&i>=0)group=i}
+  const i=sets?sets.findIndex(g=>g.fields.some(f=>f.key===err.field)):-1;if(tab==="adv"&&i>=0)group=i}
  finally{busy="";draw();const f=document.querySelector("[aria-invalid=true]")||(was&&document.activeElement===document.body&&$(was));if(f)f.focus()}}
 
 // ---- times
@@ -287,7 +293,7 @@ function door(){
  if(st.screen==="signin"&&gate!=="forgot")return `<form class="card pad gate"><h1>Sign in</h1>${field("password","Password","",{pw:1,auto:"current-password"})}${rest()}${HTTP()}<div class="foot"><button type="button" class="link" data-do="forgot">Forgot it</button>${button("Sign in","signin",{main:1})}</div></form>`;
  const forgot=st.screen==="signin";
  return `<form class="card pad gate"><h1>${forgot?"Choose a new password":st.new?"Set up the sync":"Choose the panel's password"}</h1><p>${forgot?"The code is in the container's log.":st.new?"First, a password for this panel. Then the addresses and keys.":"Your settings and keys stay as they are."}</p>
- ${field("code","Code from the container's log","",{cls:"code",ph:"XXXX-XXXX",auto:"one-time-code"})}
+ ${field("code","Code from the container's log","",{cls:"code",ph:"XXXX-XXXX-XXXX",auto:"one-time-code"})}
  <p class="small mute" style="margin-top:6px">It's valid for 30 minutes. <button type="button" class="link" id="b-code" data-do="code">Print a new one</button>${said?` <span role="status">${said}</span>`:""}</p>
  ${field("password","Password","At least 12 characters.",{pw:1,auto:"new-password"})}${field("again","Password again","",{pw:1,auto:"new-password"})}${rest()}${HTTP()}
  <div class="foot">${forgot?`<button type="button" class="btn" id="b-signinpage" data-do="signinpage">Back</button>`:"<span></span>"}${button(st.new?"Continue":"Save password","password",{main:1})}</div></form>`}
@@ -354,18 +360,18 @@ const send=(...ks)=>Object.fromEntries(ks.map(k=>[k.split(".")[1],V[k]||""]));
 // ---- what the buttons do
 const DO={
  code:()=>act("code",async()=>{await api("code",{});said="Done, look at the log."}),
- forgot:()=>act("forgot",async()=>{gate="forgot";V={};await api("code",{})}),
+ forgot:()=>act("forgot",async()=>{gate="forgot";V={};await api("code",{}).catch(e=>{if(e.status!==429)gate="";throw e})}),      // 429: a new one can be printed there
  signinpage(){gate="";err={};V={};draw()},
- signin:()=>act("signin",async()=>{await api("signin",{password:V.password||""});V={};await load()}),
+ signin:()=>act("signin",async()=>{signed((await api("signin",{password:V.password||""})).session);V={};await load()}),
  password:()=>act("password",async()=>{
   if((V.password||"")!==(V.again||""))throw{error:"The two passwords differ.",field:"again"};
-  await api("password",{code:V.code||"",password:V.password||""});V={};gate="";await load()}),
- signout:()=>act("signout",async()=>{await api("signout",{});edits={};open={};checked=null;await load()}),
+  signed((await api("password",{code:V.code||"",password:V.password||""})).session);V={};gate="";await load()}),
+ signout:()=>act("signout",async()=>{await api("signout",{}).catch(e=>{if(e.status!==401)throw e});signed("");forget();await load()}),
  ...Object.fromEntries(["run","dry","apply","force"].map(w=>[w,()=>act(w,async()=>{await api("run",{what:w});await load()})])),
  pause:()=>act("pause",async()=>{await api("pause",{on:!st.paused});await load()}),
- discard(){edits={};open={};checked=null;err={};said="";draw()},
- check:()=>act("check",async()=>{checked=await api("check",{values:edits})}),
- save:()=>act("save",async()=>{await api("save",{values:edits});edits={};open={};checked=null;await getSettings();await load();said="Saved. The next run uses the new settings."}),
+ discard(){forget();err={};said="";draw()},
+ check:()=>act("check",async()=>{const r=await api("check",{values:edits});if(!gone)checked=r}),
+ save:()=>act("save",async()=>{await api("save",{values:edits});forget();await getSettings();await load();said="Saved. The next run uses the new settings."}),
  // the setup
  back(){if(step===1||(step===2&&open.unifi&&done().unifi))open.opn=open.unifi=false;else step--;for(const k in open)if(k.startsWith("alerts.")&&!V[k]&&!(k==="alerts.ntfy_token"&&V["alerts.ntfy_url"]))delete open[k];      // "Change" with nothing typed; a new address needs its token
   err={};dry=null;draw()},
@@ -432,6 +438,7 @@ document.addEventListener("change",e=>{const t=e.target,d=t.dataset;
  else if(d.key&&(t.type==="checkbox"||t.tagName==="SELECT")){
   const v=sets.flatMap(g=>g.fields).find(f=>f.key===d.key).value;       // the CA file it had
   edit(d.key,t.type==="checkbox"?t.checked:t.value!=="file"?t.value:v==="true"||v==="false"?"":v);draw()}});
+addEventListener("storage",e=>{if(e.key==="panel"&&!e.newValue&&st){gone=true;DO.discard()}});      // another tab signed out: for nobody else
 addEventListener("beforeunload",e=>{if(Object.keys(edits).length)e.preventDefault()});
 
 // Overview and Runs follow the runs; the other screens change only by what is done on them.

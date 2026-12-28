@@ -22,10 +22,13 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
+import contextvars
 import hashlib
 import hmac
+import http.client
 import http.server
 import io
+import ipaddress
 import json
 import os
 import re
@@ -58,13 +61,17 @@ SCRIPT = Path(sync.__file__).resolve()
 
 PASSWORD_MIN = 12
 SIGNED_IN = 7 * 86400               # seconds a sign-in lasts
-CODE_LASTS, CODE_TRIES, CODE_WAIT = 30 * 60, 5, 60          # the log's code; seconds between two new ones
-CODE_LETTERS = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"            # none that look alike
+CODE_LASTS, CODE_WAIT = 30 * 60, 60                         # the log's code; seconds between two new ones
+CODE_LETTERS, CODE_LENGTH = "ABCDEFGHJKMNPQRSTUVWXYZ23456789", 12       # none that look alike; too many to guess
 SLOW_AFTER, SLOW = 5, 30            # wrong passwords from one address, then seconds between two tries
+SLOW_ALL = 50                       # the same for all addresses together: one device can have many
 KEEP_DAYS, KEEP_BYTES = 90, 4 * 1024 * 1024
 RUN_TIME, STOP_TIME = 300, 90       # as entrypoint.sh's timeout
 CERT_DAYS, CERT_RENEW = 825, 30
-MAX_BODY = 256 * 1024
+MAX_BODY, MAX_OPEN, MAX_HEAD = 256 * 1024, 16 * 1024, 64 * 1024     # bytes: the most read of a body, looked into before a sign-in, and of the headers
+OPEN = "code", "password", "signin"                         # what needs no sign-in
+SESSION = "X-Panel-Session"         # a header, not a cookie: browsers send those to every app on this host, whatever its port
+LOCAL_NAMES = ".local", ".lan", ".home", ".internal", ".home.arpa", ".localdomain", ".localhost"    # no website has one
 UNDONE = ".panel-new."              # files not in place yet
 MAX_AT_ONCE = 40                    # connections
 CHECK_WAIT = 60                     # seconds a check from the page waits for a run to end
@@ -101,7 +108,8 @@ GROUPS: tuple[tuple[str, tuple[Field, ...]], ...] = (
         ("opnsense.url", "OPNsense address", "A new address needs the key and secret again. With http they go unencrypted.", "text", ()),
         ("opnsense.key", "OPNsense API key", "", "secret", ()),
         ("opnsense.secret", "OPNsense API secret", "", "secret", ()),
-        ("opnsense.verify_tls", "Check OPNsense's certificate", "", "tls", ()),
+        ("opnsense.verify_tls", "Check OPNsense's certificate",
+         "Changing it to anything but Yes needs the key and secret again.", "tls", ()),
         ("unifi.url", "UniFi address",
          "A new address needs the key and local admin again, whichever are set. With http they go unencrypted.", "text", ()),
         ("unifi.site", "UniFi site", "Its short name, like default.", "text", ()),
@@ -109,7 +117,8 @@ GROUPS: tuple[tuple[str, tuple[Field, ...]], ...] = (
         ("unifi.username", "UniFi local admin", "Only without a key, or if UniFi refuses the key for names (reading or changing them).",
          "secret", ()),
         ("unifi.password", "UniFi local admin's password", "", "secret", ()),
-        ("unifi.verify_tls", "Check UniFi's certificate", "", "tls", ()),
+        ("unifi.verify_tls", "Check UniFi's certificate",
+         "Changing it to anything but Yes needs the key and local admin again, whichever are set.", "tls", ()),
         ("unifi.unifi_os", "UniFi's kind", "Only for a sign-in without a key.", "pick",
          (("auto", "Ask the server"), ("true", "UniFi OS"), ("false", "Self-hosted application"))))),
     ("Networks", (
@@ -167,10 +176,13 @@ FIELDS: dict[str, Field] = {f[0]: f for _, fields in GROUPS for f in fields}
 VARIABLES = {"opnsense.key": "OPN_KEY", "opnsense.secret": "OPN_SECRET", "unifi.api_key": "UNIFI_API_KEY",
              "unifi.username": "UNIFI_USER", "unifi.password": "UNIFI_PASS", "alerts.ntfy_url": "NTFY_URL",
              "alerts.ntfy_token": "NTFY_TOKEN", "alerts.healthchecks_url": "HC_URL"}
+SET_UP = "There is a config.toml now: change it in Advanced."
 RUN_VARIABLES = {"run.apply": "SYNC_ARGS", "run.minutes": "SYNC_INTERVAL"}
-# What is sent to an address: a new address needs it again, or it would go to whoever is there.
+# What is sent to an address: a new one, or a change of its certificate check to anything but Yes, needs it again, or it
+# could go to someone else.
 SENT_TO = {"opnsense.url": ("opnsense.key", "opnsense.secret"),
            "unifi.url": ("unifi.api_key", "unifi.username", "unifi.password"), "alerts.ntfy_url": ("alerts.ntfy_token",)}
+SENT_TO.update({"opnsense.verify_tls": SENT_TO["opnsense.url"], "unifi.verify_tls": SENT_TO["unifi.url"]})
 
 
 def split_key(key: str) -> tuple[str, str]:
@@ -361,9 +373,15 @@ def write_file(path: Path, text: str, mode: int = 0o600, keep: bool = False) -> 
 WRITING = threading.Lock()          # held while both files are written: main waits for it
 
 
+# Bad once the sign-in of who asks is over. Asked again before anything is kept or a check's result told:
+# a server can take its time before that.
+STILL_IN: contextvars.ContextVar[Callable[[], None]] = contextvars.ContextVar("still_in", default=lambda: None)
+
+
 def write_both(env: str, config: str, mode: int) -> None:
     """sync.env and config.toml, each if it changed: both or none, or a new key would go to the old address."""
     with WRITING:
+        STILL_IN.get()()
         old = ENV_FILE.read_text(encoding="utf-8") if ENV_FILE.exists() else None
         if env != (old or ""):
             write_file(ENV_FILE, env, keep=True)
@@ -460,15 +478,28 @@ def password_hash(password: str, salt: bytes) -> str:
     return hashlib.scrypt(password.encode(errors="surrogatepass"), salt=salt, n=2**14, r=8, p=5, dklen=32).hex()
 
 
+def whose(address: str) -> str:
+    """An address as wrong passwords are counted: one device can take any of an IPv6 network's, and any link-local one."""
+    ip = ipaddress.ip_address(address)
+    if isinstance(ip, ipaddress.IPv4Address):
+        return str(ip)
+    if ip.ipv4_mapped:
+        return str(ip.ipv4_mapped)
+    return "link-local" if ip.is_link_local else str(ipaddress.IPv6Address(int(ip) >> 64 << 64))
+
+
 class Door:
-    """The password, the log's one-time code, and who is signed in."""
+    """The password, the log's one-time codes, and who is signed in."""
 
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.hashing = threading.Lock()             # one at a time: a hash takes memory and time on purpose
         self.store = read_json(STORE)
-        self.code, self.code_ends, self.code_tries, self.code_made = "", 0.0, 0, float("-inf")
+        self.codes: dict[str, float] = {}           # and when each ends
+        self.code_made = float("-inf")
         self.wrong: dict[str, tuple[int, float]] = {}
+        self.wrong_all = 0, 0.0
+        self.known: set[str] = set()                # addresses someone signed in from: others' wrong passwords don't hold them up
 
     @property
     def has_password(self) -> bool:
@@ -478,18 +509,20 @@ class Door:
         write_file(STORE, json.dumps(self.store))
 
     def new_code(self) -> bool:
-        """Prints a new code, at most one a minute."""
+        """Prints a new code, at most one a minute. The ones before it stay good: anyone can ask for one."""
         with self.lock:
             now = time.monotonic()
             if now - self.code_made < CODE_WAIT:
                 return False
-            self.code = "".join(secrets.choice(CODE_LETTERS) for _ in range(8))
-            self.code_made, self.code_ends, self.code_tries = now, now + CODE_LASTS, CODE_TRIES
-        log(f"Code to set the panel's password: {self.code[:4]}-{self.code[4:]} (for {CODE_LASTS // 60} minutes)")
+            code = "".join(secrets.choice(CODE_LETTERS) for _ in range(CODE_LENGTH))
+            self.codes = {c: end for c, end in self.codes.items() if now <= end} | {code: now + CODE_LASTS}
+            self.code_made = now
+        log(f"Code to set the panel's password: {'-'.join(re.findall('.{4}', code))} (for {CODE_LASTS // 60} minutes)")
         return True
 
-    def set_password(self, code: str, password: str) -> str:
-        """With the log's code; the session of who set it. All others end."""
+    def set_password(self, code: str, password: str, address: str) -> str:
+        """With a code from the log; the session of who set it. All others end. Wrong codes have no limit: with one,
+        anyone could use a code up, and it is too long to be found by trying."""
         if len(password) < PASSWORD_MIN:
             raise Bad(f"At least {PASSWORD_MIN} characters.", "password")
         if len(password) > 1000:
@@ -498,42 +531,47 @@ class Door:
         if not plain:
             raise Bad("Fill this in.", "code")
         with self.lock:
-            if not self.code or time.monotonic() > self.code_ends:
+            now = time.monotonic()
+            good = [c for c, end in self.codes.items() if now <= end]
+            if not good:
                 raise Bad("This code is no longer valid. Print a new one.", "code")
-            if not hmac.compare_digest(plain.encode(), self.code.encode()):
-                self.code_tries -= 1
-                if left := self.code_tries:
-                    raise Bad(f"Wrong code. {left} {'try' if left == 1 else 'tries'} left.", "code")
-                self.code = ""
-                raise Bad("Wrong code, and no tries left. Print a new one.", "code")
-            self.code = ""
+            if not any([hmac.compare_digest(plain.encode(), c.encode()) for c in good]):       # noqa: C419 - each in the same time
+                raise Bad("Wrong code. Use the newest one in the log.", "code")
+            self.codes.clear()
         salt = secrets.token_bytes(16)
         with self.hashing:
             hashed = password_hash(password, salt)
         with self.lock:
-            old = dict(self.store)
+            old, wrong, wrong_all, known = dict(self.store), dict(self.wrong), self.wrong_all, set(self.known)
             self.store.update(salt=salt.hex(), hash=hashed, signed_in={})
+            self.codes.clear()                      # also one printed meanwhile
             self.wrong.clear()
+            self.wrong_all = 0, 0.0
+            self.known.clear()
         try:
-            token = self._session(hashed)
+            token = self._session(hashed, whose(address))
         except OSError:                             # not on disk: not set
             with self.lock:
-                self.store = old
+                self.store, self.wrong, self.wrong_all, self.known = old, wrong, wrong_all, known
             raise
         log("panel: password set")
         return token
 
     def sign_in(self, password: str, address: str) -> str:
+        address = whose(address)
         with self.lock:
-            count, last = self.wrong.get(address, (0, 0.0))
-            wait = last + SLOW - time.monotonic() if count >= SLOW_AFTER else 0
+            now = time.monotonic()
+            (count, last), (count_all, last_all) = self.wrong.get(address, (0, 0.0)), self.wrong_all
+            wait = max(last + SLOW - now if count >= SLOW_AFTER else 0,
+                       last_all + SLOW - now if count_all >= SLOW_ALL and address not in self.known else 0)
             if wait > 0:
                 left = int(wait) + 1
                 raise Bad(f"Too many wrong passwords. Try again in {left} second{'' if left == 1 else 's'}.", "password", 429)
             # Counted before the slow part, so that tries sent together count too.
             if len(self.wrong) > 1000:
                 self.wrong.clear()
-            self.wrong[address] = count + 1, time.monotonic()
+            self.wrong[address] = count + 1, now
+            self.wrong_all = count_all + 1, now
             salt, hashed = self.store.get("salt", ""), self.store.get("hash", "")
         with self.hashing:
             right = bool(hashed) and hmac.compare_digest(password_hash(password, bytes.fromhex(salt)), hashed)
@@ -541,9 +579,11 @@ class Door:
             raise Bad("Wrong password.", "password", 403)
         with self.lock:
             self.wrong.pop(address, None)
-        return self._session(hashed)
+            count_all, latest = self.wrong_all      # as if it hadn't been one of them
+            self.wrong_all = max(0, count_all - 1), last_all if latest == now else latest
+        return self._session(hashed, address)
 
-    def _session(self, hashed: str) -> str:
+    def _session(self, hashed: str, address: str) -> str:
         """A new sign-in, with the password of this hash: not if another one was set meanwhile."""
         token = secrets.token_urlsafe(32)
         with self.lock:
@@ -559,6 +599,7 @@ class Door:
             except OSError:                         # nobody gets this token: it takes no other's place
                 self.store["signed_in"] = old
                 raise
+            self.known.add(address)
         return token
 
     def knows(self, token: str) -> bool:
@@ -571,7 +612,7 @@ class Door:
             if self.store.get("signed_in", {}).pop(hashlib.sha256(token.encode()).hexdigest(), None):
                 try:
                     self._save()
-                except OSError as err:              # gone from memory; the answer takes the cookie back
+                except OSError as err:              # gone from memory: it has ended until the panel starts again
                     log(f"panel: panel.json can't be written: {err}")
 
 
@@ -868,13 +909,19 @@ class Settings:
         self.runner, self.lock = runner, threading.Lock()
 
     @staticmethod
-    def config() -> dict[str, Any]:
+    def read() -> tuple[str | None, dict[str, Any]]:
+        """config.toml's text (None: there is none) and its values, both from one look at it."""
         try:
-            return tomllib.loads(CONFIG.read_text(encoding="utf-8"))
+            text = CONFIG.read_text(encoding="utf-8")
+            return text, tomllib.loads(text)
         except FileNotFoundError:
-            return {}
+            return None, {}
         except (OSError, ValueError, RecursionError) as err:
             raise Bad(f"config.toml can't be read: {err}") from err
+
+    @staticmethod
+    def config() -> dict[str, Any]:
+        return Settings.read()[1]
 
     @staticmethod
     def _value(cfg: dict[str, Any], key: str) -> Any:
@@ -883,13 +930,13 @@ class Settings:
         return sync.setting(its, section, name) if isinstance(its, dict) else None
 
     @staticmethod
-    def _variable(cfg: dict[str, Any], key: str) -> tuple[str, str | None]:
-        """The variable a secret is or would be in, and its value now; None: none."""
+    def _variable(cfg: dict[str, Any], key: str, kept: dict[str, str]) -> tuple[str, str | None]:
+        """The variable a secret is or would be in, and its value (sync.env's from kept); None: none."""
         value = Settings._value(cfg, key)
         if isinstance(value, str) and value.startswith("env:"):
             if not sync.ENV_KEY_RE.fullmatch(name := value[4:]):       # sync.env can't hold it
                 return VARIABLES[key], None
-            return name, variable(name) or None
+            return name, os.environ.get(name, kept.get(name)) or None
         return VARIABLES[key], value or None
 
     @staticmethod
@@ -898,7 +945,7 @@ class Settings:
         if key in RUN_VARIABLES:
             name = RUN_VARIABLES[key]
         elif key in VARIABLES:
-            name = Settings._variable(cfg, key)[0]
+            name = Settings._variable(cfg, key, {})[0]
         else:
             return ""
         return name if name in os.environ else ""
@@ -912,7 +959,7 @@ class Settings:
     def show(self) -> dict[str, Any]:
         """Every setting, but of a secret only whether it is set."""
         cfg = self.config()
-        env_checked()                               # else all that it holds would show as not set
+        _, kept = env_checked()                     # Bad: else all that it holds would show as not set
         minutes = self.runner.minutes()
 
         def one(field: Field) -> dict[str, Any]:
@@ -925,7 +972,7 @@ class Settings:
             if key == "run.minutes":
                 return out | {"value": f"{round(minutes, 3):.10g}" if minutes else ""}
             if kind == "secret":
-                return out | {"set": self._variable(cfg, key)[1] is not None}
+                return out | {"set": self._variable(cfg, key, kept)[1] is not None}
             value = self._value(cfg, key)
             if key in ("opnsense.url", "unifi.url") and "@" in str(value):
                 value = ""                          # a password in it, which the runs refuse: never sent
@@ -934,14 +981,23 @@ class Settings:
             return out | {"value": as_text(kind, value)}
         return {"groups": [{"name": name, "fields": [one(f) for f in fields]} for name, fields in GROUPS]}
 
-    def changed(self, given: Any) -> tuple[str, dict[str, str], str]:
-        """config.toml's text with these changes, sync.env's values with them, and sync.env's text; Bad: they can't be."""
+    @staticmethod
+    def servers(given: Any) -> dict[str, str]:
+        """The new server addresses among these changes. An http one is asked whether it redirects to https, and can take as
+        long as it likes to answer: so before the files are looked at, never between two looks at them."""
         if not isinstance(given, dict) or not given or not all(k in FIELDS for k in given):
             raise Bad("Nothing to change.")
-        cfg = self.config()
-        if not CONFIG.exists():
+        return {key: sync.https_address(name, address(from_text(key, given[key]), key))
+                for key, name in (("opnsense.url", "OPNsense"), ("unifi.url", "UniFi")) if key in given}
+
+    def changed(self, given: Any, servers: dict[str, str] | None = None) -> tuple[str, dict[str, str], str]:
+        """config.toml's text with these changes, sync.env's values with them, and sync.env's text; Bad: they can't be.
+        Which keys may go to a new address is decided on the values read here, the very ones a check sends."""
+        if servers is None:
+            servers = self.servers(given)
+        text, cfg = self.read()
+        if text is None:
             raise Bad("There is no config.toml now: reload the page.", status=409)
-        text = CONFIG.read_text(encoding="utf-8")
         env_text, old = env_checked()
         config: dict[tuple[str, str], Any] = {}
         env: dict[str, str] = {}
@@ -949,23 +1005,20 @@ class Settings:
             if locked := self._locked(cfg, key):
                 raise Bad(self._where(cfg, key, locked), key)
             if key == "run.apply":
-                env["SYNC_ARGS"] = self._sync_args(from_text(key, value))
+                env["SYNC_ARGS"] = self._sync_args(from_text(key, value), old)
             elif key == "run.minutes":
                 if not isinstance(value, str) or not re.fullmatch(r"[0-9]{1,5}([.][0-9]{1,3})?", value.strip()) \
                         or round(float(value) * 60) < 60:
                     raise Bad("A number of minutes, 1 or more (up to 99999, at most 3 decimals).", key)
                 env["SYNC_INTERVAL"] = str(round(float(value) * 60))
             elif FIELDS[key][3] == "secret":
-                name = self._variable(cfg, key)[0]
+                name = self._variable(cfg, key, old)[0]
                 env[name] = secret(key, value, empty_ok=not key.startswith("opnsense."))
                 if self._value(cfg, key) != f"env:{name}":
                     config[split_key(key)] = f"env:{name}"
             else:
-                new = from_text(key, value)
-                if key in ("opnsense.url", "unifi.url"):
-                    new = sync.https_address("UniFi" if key == "unifi.url" else "OPNsense", address(new, key))
-                config[split_key(key)] = new
-        self._sent_elsewhere(cfg, given, config)
+                config[split_key(key)] = servers[key] if key in servers else from_text(key, value)
+        self._sent_elsewhere(cfg, given, config, old)
         try:
             new_text = edit_toml(text, config)
             new_cfg = tomllib.loads(new_text)
@@ -976,32 +1029,37 @@ class Settings:
         except (sync.ConfigError, tomllib.TOMLDecodeError) as err:
             raise Bad(str(err).removeprefix("config: ")) from err
         if given.get("alerts.ntfy_token", "").strip() and not given.get(
-                "alerts.ntfy_url", self._variable(cfg, "alerts.ntfy_url")[1] or "").strip():
+                "alerts.ntfy_url", self._variable(cfg, "alerts.ntfy_url", old)[1] or "").strip():
             raise Bad("The ntfy token needs the ntfy address.", "alerts.ntfy_token")
         return new_text, {**old, **env}, edit_env(env_text, env)
 
-    def _sent_elsewhere(self, cfg: dict[str, Any], given: dict[str, Any], config: dict[tuple[str, str], Any]) -> None:
-        """A new address gets no key that was typed for the old one: whoever has the panel's password could read it there."""
+    def _sent_elsewhere(self, cfg: dict[str, Any], given: dict[str, Any], config: dict[tuple[str, str], Any],
+                        kept: dict[str, str]) -> None:
+        """A new address gets no key that was typed for the old one: whoever has the panel's password could read it there.
+        Nor does the old one after its certificate check changes to anything but Yes: someone in between could."""
         for key, its in SENT_TO.items():
             if not given.get(key):
                 continue
-            old = self._variable(cfg, key)[1] if key in VARIABLES else self._value(cfg, key)
+            tls = FIELDS[key][3] == "tls"
+            old = self._variable(cfg, key, kept)[1] if key in VARIABLES else self._value(cfg, key)
             new = secret(key, given[key]) if key in VARIABLES else config[split_key(key)]
-            if new == (old.rstrip("/") if isinstance(old, str) else old):
-                continue                            # the same one
+            old = old.rstrip("/") if isinstance(old, str) else old
+            if new is True or type(new) is type(old) and new == old:        # 0 is no False
+                continue                            # the same one, or a certificate checked in full
             for secret_key in its:
-                if self._variable(cfg, secret_key)[1] is not None and secret_key not in given:
+                if self._variable(cfg, secret_key, kept)[1] is not None and secret_key not in given:
                     if locked := self._locked(cfg, secret_key):
                         if self._value(cfg, secret_key) != f"env:{locked}":
                             raise Bad(self._where(cfg, secret_key, locked), key)
                         where = "sync.env" if str(self._value(cfg, key)).startswith("env:") else "config.toml"
-                        raise Bad(f"{locked} is set on the container: change the address by hand in {where}.", key)
-                    raise Bad(f"A new address needs \u201c{FIELDS[secret_key][1]}\u201d again.", secret_key)
+                        raise Bad(f"{locked} is set on the container: change {'the certificate check' if tls else 'the address'} by hand in {where}.", key)
+                    raise Bad(f"{'Changing the certificate check' if tls else 'A new address'} needs "
+                              f"\u201c{FIELDS[secret_key][1]}\u201d again.", secret_key)
 
     @staticmethod
-    def _sync_args(apply: bool) -> str:
+    def _sync_args(apply: bool, kept: dict[str, str]) -> str:
         """sync.env's own line with --apply or without; one set on the container stays there."""
-        words = [w for w in sync.sync_args_words(env_file().get("SYNC_ARGS", "")) if w != "--apply"]
+        words = [w for w in sync.sync_args_words(kept.get("SYNC_ARGS", "")) if w != "--apply"]
         if applies(" ".join(words)):
             raise Bad("SYNC_ARGS in sync.env has a shortened --apply (like --app): write it out, or take it out there.", "run.apply")
         if apply and not applies(" ".join(["--apply", *words])):       # --check, say
@@ -1010,15 +1068,19 @@ class Settings:
 
     def check(self, given: Any) -> dict[str, Any]:
         """What the next run would do with these changes."""
-        config, values, _ = self.changed(given)
+        servers = self.servers(given)
+        with self.lock:
+            config, values, _ = self.changed(given, servers)
         result = self.runner.check(config, values, "")[-1]
+        STILL_IN.get()()                            # a server can take its time: nothing for a sign-in that is over
         out = shown(result)
         out["not_done"] = out["not_done"] + left_out(config, result)
         return out
 
     def save(self, given: Any) -> None:
+        servers = self.servers(given)
         with self.lock:
-            config, _, env = self.changed(given)
+            config, _, env = self.changed(given, servers)
             write_both(env, config, stat.S_IMODE(CONFIG.stat().st_mode))        # its mode: it can hold keys
         log(f"panel: settings changed: {', '.join(sorted(RUN_VARIABLES.get(k, k.strip('.')) for k in given))}")
         self.runner.wake.set()
@@ -1136,6 +1198,7 @@ class Setup:
             if status == 200 and not (isinstance(data, dict) and isinstance(data.get("rows"), list)):
                 raise Bad(f"{url}: not an OPNsense answer.", "opnsense.url")
             cards, vlans, on = sync.parent_choices(opn)
+            STILL_IN.get()()
             self.opn = {"url": url, "certificate": problem, "key": key, "secret": sec,
                         "cards": [{"id": card, "text": sync.printable(text), "on": i in on,
                                    "vlans": [sync.printable(v) for v in vlans[i]] if vlans else []}
@@ -1192,6 +1255,7 @@ class Setup:
 
     def _take(self, unifi: dict[str, Any]) -> None:
         """This sign-in and site; if it can't read device names, the answers that need them are dropped."""
+        STILL_IN.get()()
         self.unifi = unifi
         if not unifi["reads_names"]:
             if self.jobs.get("names") or self.jobs.get("aliases"):
@@ -1274,6 +1338,7 @@ class Setup:
                 raise Bad("Pick the card that carries the VLANs.", "parents")
             if (on["names"] or on["aliases"]) and not self.unifi["reads_names"]:
                 raise Bad("This UniFi key can't read device names. Names and Aliases also need a local admin.", "admin")
+            STILL_IN.get()()
             self.jobs = {**on, "parents": list(dict.fromkeys(p.strip() for p in parents)) if on["vlans"] else []}
 
     def tell(self, given: dict[str, Any]) -> None:
@@ -1297,6 +1362,7 @@ class Setup:
             new["joins"] = given.get("joins") is True and bool(new["ntfy"])
             if new["joins"] and not self.unifi["reads_names"]:
                 raise Bad("This UniFi key can't read device names: new devices need a local admin.", "admin")
+            STILL_IN.get()()
             self.alerts = new
 
     def _files(self) -> tuple[str, dict[str, str]]:
@@ -1316,6 +1382,7 @@ class Setup:
     def dry(self) -> dict[str, Any]:
         text, env = self._files()
         results = self.runner.check(text, {"SYNC_ARGS": variable("SYNC_ARGS"), **env}, "--check", "")
+        STILL_IN.get()()                            # as in Settings.check
         out = shown(results[-1])
         # What only --check says.
         out["notes"] = [line.removeprefix("note ").strip() for line in results[0]["lines"] if line.startswith("note ")] + out["notes"]
@@ -1325,16 +1392,16 @@ class Setup:
     def finish(self, given: dict[str, Any]) -> None:
         with self.lock:
             if CONFIG.exists():
-                raise Bad("There is a config.toml now: change it in Advanced.", status=409)
+                raise Bad(SET_UP, status=409)
             text, env = self._files()
             apply = given.get("apply") is True
             if "SYNC_ARGS" in os.environ and applies(os.environ["SYNC_ARGS"]) != apply:
                 raise Bad(f"SYNC_ARGS is set on the container and wins: changes stay {'off' if apply else 'on'}. "
                           "Change it there first.")
-            env["SYNC_ARGS"] = Settings._sync_args(apply)
-            old = env_checked()[0] or sync.env_text({})
+            old, kept = env_checked()
+            env["SYNC_ARGS"] = Settings._sync_args(apply, kept)
             self.runner.next = time.time() + 60     # the run asked for below comes first, not one by the clock
-            write_both(edit_env(old, env), text, 0o644)
+            write_both(edit_env(old or sync.env_text({}), env), text, 0o644)
             self.opn, self.unifi, self.jobs, self.alerts = {}, {}, {}, None
         log("panel: setup done, changes " + ("on" if apply else "off"))
         PAUSED.unlink(missing_ok=True)
@@ -1392,11 +1459,37 @@ class Panel:
                 "recent": runner.history.recent, "rev": runner.history.rev, "minutes": runner.minutes()}
 
 
+class Head:
+    """A request's header lines, MAX_HEAD bytes at most: anyone can send them, and many at once take the memory there is."""
+
+    def __init__(self, file: Any) -> None:
+        self.file, self.left = file, MAX_HEAD
+
+    def readline(self, size: int) -> bytes:
+        line: bytes = self.file.readline(size)
+        self.left -= len(line)
+        if self.left < 0:
+            raise http.client.LineTooLong("header")
+        return line
+
+
+def public_name(origin: str) -> bool:
+    """A page opened by http under a name a website could have: it can point that name here and pass for this page."""
+    try:
+        url = urllib.parse.urlsplit(origin)
+        host = (url.hostname or "").rstrip(".")
+    except ValueError:
+        return True
+    with contextlib.suppress(ValueError):
+        ipaddress.ip_address(host)
+        return False
+    return url.scheme == "http" and "." in host and not host.endswith(LOCAL_NAMES)
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     panel: ClassVar[Panel]
     page: ClassVar[bytes]
     policy: ClassVar[str]
-    tls: ClassVar[bool]
     timeout = 30                                    # seconds without a byte: the connection ends
     server_version, sys_version = "panel", ""
 
@@ -1405,14 +1498,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if isinstance(self.request, ssl.SSLSocket):
             self.request.do_handshake()             # here, in its own thread: a slow one holds up nobody
 
+    def parse_request(self) -> bool:
+        file, head = self.rfile, Head(self.rfile)
+        self.rfile = head       # type: ignore[assignment]
+        try:
+            return super().parse_request()
+        finally:
+            self.rfile = file
+
     def log_message(self, format: str, *args: Any) -> None:
         pass
 
-    def _send(self, status: int, body: bytes, kind: str, headers: tuple[tuple[str, str], ...] = ()) -> None:
+    def _send(self, status: int, body: bytes, kind: str) -> None:
         self.send_response(status)
         for name, value in (("Content-Type", kind), ("Content-Length", str(len(body))), ("Cache-Control", "no-store"),
                             ("Content-Security-Policy", self.policy), ("X-Content-Type-Options", "nosniff"),
-                            ("X-Frame-Options", "DENY"), ("Referrer-Policy", "no-referrer"), *headers):
+                            ("X-Frame-Options", "DENY"), ("Referrer-Policy", "no-referrer")):
             self.send_header(name, value)
         self.end_headers()
         if self.command != "HEAD":
@@ -1422,28 +1523,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
         """http.server's own answers (a method or request it doesn't know), as ours are."""
         self._json(code, {"error": "Not a request for this page."})
 
-    def _json(self, status: int, data: Any, *headers: tuple[str, str]) -> None:
-        self._send(status, json.dumps(data).encode(), "application/json", headers)
+    def _json(self, status: int, data: Any) -> None:
+        self._send(status, json.dumps(data).encode(), "application/json")
 
-    @property
-    def cookie(self) -> str:
-        return "__Host-panel" if self.tls else "panel"
-
-    def _token(self) -> str:
-        # By hand: http.cookies drops them all for one it can't read, and other apps at this address send theirs too.
-        found = re.search(rf"(?:^|;) *{self.cookie}=([\w-]+)", self.headers.get("Cookie") or "")
-        return found[1] if found else ""
-
-    def _set_cookie(self, token: str) -> tuple[str, str]:
-        return "Set-Cookie", (f"{self.cookie}={token}; Path=/; HttpOnly; SameSite=Strict; "
-                              f"Max-Age={SIGNED_IN if token else 0}{'; Secure' if self.tls else ''}")
+    def _signed_in(self) -> bool:
+        return self.panel.door.knows(self.headers.get(SESSION) or "")
 
     def do_GET(self) -> None:
         path = self.path.partition("?")[0]
         if path == "/":
             self._send(200, self.page, "text/html; charset=utf-8")
         elif path == "/api/state":
-            self._json(200, self.panel.state(self.panel.door.knows(self._token())))
+            self._json(200, self.panel.state(self._signed_in()))
         else:
             self._json(404, {"error": "Not here."})
 
@@ -1463,14 +1554,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
             with contextlib.suppress(ValueError):
                 return urllib.parse.urlsplit(value if "://" in value else f"//{value}").hostname
             return None
-        return host(origin) in [host(self.headers[h]) for h in ("Host", "X-Forwarded-Host") if self.headers.get(h)]
+        # "null": a page that hides where it is from; this one never does.
+        return origin != "null" and host(origin) in [host(self.headers[h]) for h in ("Host", "X-Forwarded-Host") if self.headers.get(h)]
 
-    def _body(self) -> dict[str, Any]:
+    def _body(self, most: int) -> dict[str, Any]:
         length = self.headers.get("Content-Length") or ""
         if not re.fullmatch(r"[0-9]{1,9}", length) or int(length) > MAX_BODY:
             raise Bad("No length given, or too long.", status=413)
+        body = self.rfile.read(int(length))         # also of a request that is refused: else its answer can get lost
+        if not most:
+            raise Bad("Sign in first.", status=401)
+        if len(body) > most:                        # not looked into: what JSON says can take many times its length
+            raise Bad("Too long.", status=413)
         try:
-            given = json.loads(self.rfile.read(int(length)) or b"{}")
+            given = json.loads(body or b"{}")
         except (ValueError, RecursionError) as err:
             raise Bad("Not JSON.") from err
         if not isinstance(given, dict):
@@ -1479,10 +1576,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         try:
-            if not self._from_here():
-                raise Bad("Not from this page.", status=403)
-            given = self._body()
-            self._act(self.path.removeprefix("/api/"), given)
+            refused = "Not from this page." if not self._from_here() else \
+                "Open this page by its IP address or a name like nas or nas.local, or through an HTTPS proxy." \
+                if public_name(self.headers.get("Origin") or "") else ""
+            if refused:
+                with contextlib.suppress(Bad):
+                    self._body(0)                   # read, or the answer can get lost
+                raise Bad(refused, status=403)
+            what = self.path.removeprefix("/api/")
+            self._act(what, self._body(MAX_BODY if self._signed_in() else MAX_OPEN if what in OPEN else 0))
         except Bad as err:
             self._json(err.status, {"error": str(err), "field": err.field})
         except (sync.ApiError, sync.ConfigError, OSError) as err:
@@ -1493,25 +1595,32 @@ class Handler(http.server.BaseHTTPRequestHandler):
             log(f"panel: unexpected {type(err).__name__} in {self.path[:60]!r}")
             self._json(500, {"error": f"Unexpected error ({type(err).__name__})."})
 
+    def _still_in(self) -> None:
+        if not self._signed_in():
+            raise Bad("Sign in first.", status=401)
+
     def _act(self, what: str, given: dict[str, Any]) -> None:
+        """Does what is asked for: without a sign-in only what is in OPEN. A sign-in can end while the body is on its way."""
         door = self.panel.door
         text = {k: v if isinstance(v := given.get(k), str) else "" for k in ("code", "password")}
         if what == "code":                          # forgotten, or the last one is over
             if not door.new_code():
-                raise Bad("There is a code from the last minute in the log. Use that one." if door.code else
+                raise Bad("There is a code from the last minute in the log. Use that one." if door.codes else
                           "Wait a minute, then print a new one.", "code", 429)
             return self._json(200, {})
         if what == "password":
-            return self._json(200, {}, self._set_cookie(door.set_password(text["code"], text["password"])))
+            return self._json(200, {"session": door.set_password(text["code"], text["password"], self.client_address[0])})
         if what == "signin":
-            return self._json(200, {}, self._set_cookie(door.sign_in(text["password"], self.client_address[0])))
-        if not door.knows(self._token()):
-            raise Bad("Sign in first.", status=401)
+            return self._json(200, {"session": door.sign_in(text["password"], self.client_address[0])})
+        self._still_in()
+        STILL_IN.set(self._still_in)
         if what == "signout":
-            door.sign_out(self._token())
-            return self._json(200, {}, self._set_cookie(""))
+            door.sign_out(self.headers[SESSION])
+            return self._json(200, {})
         if what not in self.panel.actions:
             raise Bad("Not here.", status=404)
+        if what.startswith("setup/") and CONFIG.exists():           # its answers tell what is set on the container
+            raise Bad(SET_UP, status=409)
         return self._json(200, self.panel.actions[what](given) or {})
 
 
@@ -1661,7 +1770,7 @@ def main(argv: list[str]) -> int:
                     raise
                 log(f"panel: certificate not changed: {err}")
             context = load_pair()
-        Handler.panel, Handler.tls = panel, context is not None
+        Handler.panel = panel
         Handler.page, Handler.policy = html_page()
         try:
             server = Server(int(port), context)
