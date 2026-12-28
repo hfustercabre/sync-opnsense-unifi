@@ -111,17 +111,17 @@ const HOSTILE = '<img src=x onerror="alert(1)">';
 const CASES = {
   async "a sign-in is kept by the browser, sent with every request, and gone after signing out"() {
     for (const kept of [{}, null, false]) {
-      const answers = {state: {screen: "signin", new: false}, history: entries, signout: {},
-        signin() { answers.state = state(run()); return {session: "abc"}; }};
+      const answers = {state: {screen: "signin", new: false}, history: entries,
+        signin() { answers.state = state(run()); return {session: "a-b_C"}; }};
       const page = await open(answers, "https:", kept);
       assert.deepEqual(page.sessions, [undefined]);
       await page.type({v: "password"}, "p".repeat(12));
       await page.press("Sign in");
-      assert.deepEqual(page.sessions.slice(1), [undefined, "abc", "abc"]);       // the sign-in, then state and history
-      if (kept) assert.deepEqual(kept, {panel: "abc"});
+      assert.deepEqual(page.sessions.slice(1), [undefined, "a-b_C", "a-b_C"]);       // the sign-in, then state and history
+      if (kept) assert.deepEqual(kept, {panel: "a-b_C"});
       answers.state = {screen: "signin", new: false};
       await page.press("Sign out");
-      assert.deepEqual(page.sessions.slice(-2), ["abc", undefined]);
+      assert.deepEqual(page.sessions.slice(-2), ["a-b_C", undefined]);
       if (kept) assert.deepEqual(kept, {});
     }
     {
@@ -148,11 +148,15 @@ const CASES = {
     tabs[0].answers.settings = {groups: fields};
     await tabs[0].click({tab: "adv"});
     await tabs[0].type({key: "unifi.site"}, "halle");
+    tabs[0].answers.check = {status: 400, error: "Refused.", field: ""};
+    await tabs[0].press("Check changes");
+    assert.match(tabs[0].text, /Refused/);
     for (const other of [{key: "panel", newValue: "three"}, {key: "x", newValue: null}]) tabs[0].storage(other);
     assert.match(tabs[0].text, /1 setting not saved yet/);
     await tabs[1].press("Sign out");
     tabs[0].storage({key: "panel", newValue: null});            // the browser tells the other tabs
     assert.match(tabs[0].text, /No unsaved changes/);           // what was typed is for nobody else
+    assert.doesNotMatch(tabs[0].text, /Refused/);
     tabs[0].answers.state = {screen: "signin"};
     await tabs[0].timer();
     assert.equal(tabs[0].sessions.at(-1), undefined);
@@ -166,14 +170,6 @@ const CASES = {
     page.answers.state = "down";
     await page.press("Sign out");
     assert.match(page.text, /No unsaved changes/);
-  },
-  async "a new password signs in too"() {
-    const answers = {state: {screen: "password", new: true}, password() { answers.state = setup(); return {session: "abc"}; }};
-    const page = await open(answers);
-    await page.type({v: "code"}, "AAAA-AAAA-AAAA");
-    for (const key of ["password", "again"]) await page.type({v: key}, "p".repeat(12));
-    await page.press("Continue");
-    assert.deepEqual([page.kept, page.sessions.at(-1)], [{panel: "abc"}, "abc"]);
   },
   async "signing out once the sign-in has ended forgets what was typed too"() {
     const page = await panelWith(run());
@@ -634,8 +630,23 @@ const CASES = {
     await page.press("Save password");
     assert.deepEqual(page.sent("password"), [{code: "ABCD-EFGH-JKMN", password: "one"}]);
     assert.match(page.text, /Everything is in sync/);
+    assert.deepEqual([page.kept, page.sessions.at(-1)], [{panel: "abc"}, "abc"]);       // it signs in too
     await page.click({do: "signout"});
     assert.doesNotMatch(page.text, /Choose a new password/);
+  },
+  async "a refused \"Forgot it\" doesn't say that a code is in the log"() {
+    for (const [status, says, not] of [[403, /Sign in/, /The code is in/], [429, /The code is in/, /Forgot it/]]) {
+      const page = await open({state: {screen: "signin"}, code: {status, error: "Refused.", field: status === 429 ? "code" : ""}});
+      await page.click({do: "forgot"});
+      assert.match(page.text, says);
+      assert.match(page.text, /Refused\./);
+      assert.doesNotMatch(page.text, not);
+    }
+  },
+  async "a tab still loading when another signs out stays as it is"() {
+    const page = await open({state: "down"}), drawn = page.draws;
+    page.storage({key: "panel", newValue: null});
+    assert.equal(page.draws, drawn);
   },
   async "keys and passwords are never readable, and a password is forgotten once sent"() {
     const hidden = (page, ...ids) => { for (const id of ids) assert.match(page.find("f-" + id).tag, /type="password"/, id); };

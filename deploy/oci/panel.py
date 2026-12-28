@@ -177,8 +177,8 @@ VARIABLES = {"opnsense.key": "OPN_KEY", "opnsense.secret": "OPN_SECRET", "unifi.
              "unifi.username": "UNIFI_USER", "unifi.password": "UNIFI_PASS", "alerts.ntfy_url": "NTFY_URL",
              "alerts.ntfy_token": "NTFY_TOKEN", "alerts.healthchecks_url": "HC_URL"}
 RUN_VARIABLES = {"run.apply": "SYNC_ARGS", "run.minutes": "SYNC_INTERVAL"}
-# What is sent to an address: a new one, or less than a full check of its certificate, needs it again, or it could go to
-# someone else.
+# What is sent to an address: a new one, or a change of its certificate check to anything but Yes, needs it again, or it
+# could go to someone else.
 SENT_TO = {"opnsense.url": ("opnsense.key", "opnsense.secret"),
            "unifi.url": ("unifi.api_key", "unifi.username", "unifi.password"), "alerts.ntfy_url": ("alerts.ntfy_token",)}
 SENT_TO.update({"opnsense.verify_tls": SENT_TO["opnsense.url"], "unifi.verify_tls": SENT_TO["unifi.url"]})
@@ -540,7 +540,7 @@ class Door:
         with self.hashing:
             hashed = password_hash(password, salt)
         with self.lock:
-            old = dict(self.store)
+            old, wrong_all, known = dict(self.store), self.wrong_all, set(self.known)
             self.store.update(salt=salt.hex(), hash=hashed, signed_in={})
             self.wrong.clear()
             self.wrong_all = 0, 0.0
@@ -549,7 +549,7 @@ class Door:
             token = self._session(hashed, whose(address))
         except OSError:                             # not on disk: not set
             with self.lock:
-                self.store = old
+                self.store, self.wrong_all, self.known = old, wrong_all, known
             raise
         log("panel: password set")
         return token
@@ -609,7 +609,7 @@ class Door:
             if self.store.get("signed_in", {}).pop(hashlib.sha256(token.encode()).hexdigest(), None):
                 try:
                     self._save()
-                except OSError as err:              # gone from memory, so it ends all the same
+                except OSError as err:              # gone from memory: it has ended until the panel starts again
                     log(f"panel: panel.json can't be written: {err}")
 
 
@@ -1002,7 +1002,7 @@ class Settings:
             if locked := self._locked(cfg, key):
                 raise Bad(self._where(cfg, key, locked), key)
             if key == "run.apply":
-                env["SYNC_ARGS"] = self._sync_args(from_text(key, value))
+                env["SYNC_ARGS"] = self._sync_args(from_text(key, value), old)
             elif key == "run.minutes":
                 if not isinstance(value, str) or not re.fullmatch(r"[0-9]{1,5}([.][0-9]{1,3})?", value.strip()) \
                         or round(float(value) * 60) < 60:
@@ -1033,7 +1033,7 @@ class Settings:
     def _sent_elsewhere(self, cfg: dict[str, Any], given: dict[str, Any], config: dict[tuple[str, str], Any],
                         kept: dict[str, str]) -> None:
         """A new address gets no key that was typed for the old one: whoever has the panel's password could read it there.
-        Nor does the old one once its certificate counts for less: then someone in between could."""
+        Nor does the old one after its certificate check changes to anything but Yes: someone in between could."""
         for key, its in SENT_TO.items():
             if not given.get(key):
                 continue
@@ -1054,9 +1054,9 @@ class Settings:
                               f"\u201c{FIELDS[secret_key][1]}\u201d again.", secret_key)
 
     @staticmethod
-    def _sync_args(apply: bool) -> str:
+    def _sync_args(apply: bool, kept: dict[str, str]) -> str:
         """sync.env's own line with --apply or without; one set on the container stays there."""
-        words = [w for w in sync.sync_args_words(env_file().get("SYNC_ARGS", "")) if w != "--apply"]
+        words = [w for w in sync.sync_args_words(kept.get("SYNC_ARGS", "")) if w != "--apply"]
         if applies(" ".join(words)):
             raise Bad("SYNC_ARGS in sync.env has a shortened --apply (like --app): write it out, or take it out there.", "run.apply")
         if apply and not applies(" ".join(["--apply", *words])):       # --check, say
@@ -1393,10 +1393,10 @@ class Setup:
             if "SYNC_ARGS" in os.environ and applies(os.environ["SYNC_ARGS"]) != apply:
                 raise Bad(f"SYNC_ARGS is set on the container and wins: changes stay {'off' if apply else 'on'}. "
                           "Change it there first.")
-            env["SYNC_ARGS"] = Settings._sync_args(apply)
-            old = env_checked()[0] or sync.env_text({})
+            old, kept = env_checked()
+            env["SYNC_ARGS"] = Settings._sync_args(apply, kept)
             self.runner.next = time.time() + 60     # the run asked for below comes first, not one by the clock
-            write_both(edit_env(old, env), text, 0o644)
+            write_both(edit_env(old or sync.env_text({}), env), text, 0o644)
             self.opn, self.unifi, self.jobs, self.alerts = {}, {}, {}, None
         log("panel: setup done, changes " + ("on" if apply else "off"))
         PAUSED.unlink(missing_ok=True)
@@ -1572,7 +1572,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         try:
             refused = "Not from this page." if not self._from_here() else \
-                "Open this page by its IP address or a local name, or through an HTTPS proxy." \
+                "Open this page by its IP address or a name like nas or nas.local, or through an HTTPS proxy." \
                 if public_name(self.headers.get("Origin") or "") else ""
             if refused:
                 with contextlib.suppress(Bad):

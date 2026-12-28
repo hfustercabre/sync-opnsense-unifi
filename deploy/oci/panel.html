@@ -360,7 +360,7 @@ const send=(...ks)=>Object.fromEntries(ks.map(k=>[k.split(".")[1],V[k]||""]));
 // ---- what the buttons do
 const DO={
  code:()=>act("code",async()=>{await api("code",{});said="Done, look at the log."}),
- forgot:()=>act("forgot",async()=>{gate="forgot";V={};await api("code",{})}),
+ forgot:()=>act("forgot",async()=>{gate="forgot";V={};await api("code",{}).catch(e=>{if(e.status!==429)gate="";throw e})}),      // 429: there is one already
  signinpage(){gate="";err={};V={};draw()},
  signin:()=>act("signin",async()=>{signed((await api("signin",{password:V.password||""})).session);V={};await load()}),
  password:()=>act("password",async()=>{
@@ -438,7 +438,7 @@ document.addEventListener("change",e=>{const t=e.target,d=t.dataset;
  else if(d.key&&(t.type==="checkbox"||t.tagName==="SELECT")){
   const v=sets.flatMap(g=>g.fields).find(f=>f.key===d.key).value;       // the CA file it had
   edit(d.key,t.type==="checkbox"?t.checked:t.value!=="file"?t.value:v==="true"||v==="false"?"":v);draw()}});
-addEventListener("storage",e=>{if(e.key==="panel"&&!e.newValue){forget();draw()}});      // another tab signed out: for nobody else
+addEventListener("storage",e=>{if(e.key==="panel"&&!e.newValue&&st)DO.discard()});      // another tab signed out: for nobody else
 addEventListener("beforeunload",e=>{if(Object.keys(edits).length)e.preventDefault()});
 
 // Overview and Runs follow the runs; the other screens change only by what is done on them.

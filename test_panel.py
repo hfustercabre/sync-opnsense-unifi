@@ -432,8 +432,12 @@ class Door(Folder):
         token = self.door.set_password(self.code(), "k" * 12, "172.16.0.9")
         self.now += 60
         code = self.code()
+        self.wrong()
+        slowed = self.door.wrong_all
         with mock.patch.object(panel, "write_file", side_effect=OSError("full")), self.assertRaisesRegex(OSError, "full"):
             self.door.set_password(code, "s" * 12, "172.16.0.9")
+        self.assertEqual((self.door.known, self.door.wrong_all), ({"172.16.0.9"}, slowed))
+        self.assertEqual(slowed[0], 1)
         self.assertNotIn("panel: password set", self.said[-1:])
         self.assertTrue(self.door.knows(token))
         self.assertTrue(self.door.sign_in("k" * 12, "172.16.0.1"))
@@ -1474,6 +1478,7 @@ class SettingsPage(Folder):
         self.refused(uni | key, "unifi.username", "A new address needs")
         self.refused(uni | key | {"unifi.username": "admin"}, "unifi.password", "again")
         self.refused({"opnsense.url": "other.example.com", "opnsense.key": "new"}, "opnsense.secret", "again")
+        # A changed certificate check: only here is each secret asked for (the next test: the first).
         tls = {"unifi.verify_tls": "false"} | key
         self.refused(tls, "unifi.username", "Changing the certificate check needs")
         self.refused(tls | {"unifi.username": "admin"}, "unifi.password", "again")
@@ -1545,7 +1550,7 @@ class SettingsPage(Folder):
             self.assertEqual(reads.count("config.toml"), 1)
             with mock.patch.object(panel.sync, "read_env_file", wraps=panel.sync.read_env_file) as values, \
                     mock.patch.object(self.settings.runner, "check", return_value=[QUIET]) as check:
-                self.settings.check({"unifi.url": "other.example.com", "unifi.api_key": "new"})
+                self.settings.check({"unifi.url": "other.example.com", "unifi.api_key": "new", "run.apply": True})
             self.assertEqual(reads.count("config.toml"), 2)         # one for each call
         self.assertEqual((values.call_count, check.call_args[0][1]["UNIFI_API_KEY"]), (1, "new"))
 
@@ -2622,7 +2627,7 @@ class Web(Folder):
                 self.assertEqual(panel.public_name(origin), public)
         self.serve()
         with mock.patch.object(panel.Handler, "_body", autospec=True, side_effect=panel.Handler._body) as read:
-            for host, text in (("sync.example.com", "Open this page by its IP address or a local name, or through an HTTPS proxy."),
+            for host, text in (("sync.example.com", "Open this page by its IP address or a name like nas or nas.local, or through an HTTPS proxy."),
                                ("nas.local", "Not from this page.")):
                 status, _, body = self.ask("POST", "/api/signin", b"{}", Origin="http://sync.example.com", Host=host)
                 self.assertEqual((status, json.loads(body)["error"]), (403, text))
