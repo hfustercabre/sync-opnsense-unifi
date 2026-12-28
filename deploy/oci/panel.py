@@ -540,7 +540,7 @@ class Door:
         with self.hashing:
             hashed = password_hash(password, salt)
         with self.lock:
-            old, wrong_all, known = dict(self.store), self.wrong_all, set(self.known)
+            old, wrong, wrong_all, known = dict(self.store), dict(self.wrong), self.wrong_all, set(self.known)
             self.store.update(salt=salt.hex(), hash=hashed, signed_in={})
             self.wrong.clear()
             self.wrong_all = 0, 0.0
@@ -549,7 +549,7 @@ class Door:
             token = self._session(hashed, whose(address))
         except OSError:                             # not on disk: not set
             with self.lock:
-                self.store, self.wrong_all, self.known = old, wrong_all, known
+                self.store, self.wrong, self.wrong_all, self.known = old, wrong, wrong_all, known
             raise
         log("panel: password set")
         return token

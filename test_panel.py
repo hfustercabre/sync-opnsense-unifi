@@ -433,11 +433,11 @@ class Door(Folder):
         self.now += 60
         code = self.code()
         self.wrong()
-        slowed = self.door.wrong_all
+        slowed = self.door.wrong_all, dict(self.door.wrong)
         with mock.patch.object(panel, "write_file", side_effect=OSError("full")), self.assertRaisesRegex(OSError, "full"):
             self.door.set_password(code, "s" * 12, "172.16.0.9")
-        self.assertEqual((self.door.known, self.door.wrong_all), ({"172.16.0.9"}, slowed))
-        self.assertEqual(slowed[0], 1)
+        self.assertEqual((self.door.known, (self.door.wrong_all, self.door.wrong)), ({"172.16.0.9"}, slowed))
+        self.assertEqual((slowed[0][0], list(slowed[1])), (1, ["172.16.0.1"]))
         self.assertNotIn("panel: password set", self.said[-1:])
         self.assertTrue(self.door.knows(token))
         self.assertTrue(self.door.sign_in("k" * 12, "172.16.0.1"))
