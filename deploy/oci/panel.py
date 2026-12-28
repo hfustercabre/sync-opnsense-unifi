@@ -542,6 +542,7 @@ class Door:
         with self.lock:
             old, wrong, wrong_all, known = dict(self.store), dict(self.wrong), self.wrong_all, set(self.known)
             self.store.update(salt=salt.hex(), hash=hashed, signed_in={})
+            self.codes.clear()                      # also one printed meanwhile
             self.wrong.clear()
             self.wrong_all = 0, 0.0
             self.known.clear()
@@ -1069,6 +1070,7 @@ class Settings:
         with self.lock:
             config, values, _ = self.changed(given, servers)
         result = self.runner.check(config, values, "")[-1]
+        STILL_IN.get()()                            # a server can take its time: nothing for a sign-in that is over
         out = shown(result)
         out["not_done"] = out["not_done"] + left_out(config, result)
         return out
@@ -1378,6 +1380,7 @@ class Setup:
     def dry(self) -> dict[str, Any]:
         text, env = self._files()
         results = self.runner.check(text, {"SYNC_ARGS": variable("SYNC_ARGS"), **env}, "--check", "")
+        STILL_IN.get()()                            # as in Settings.check
         out = shown(results[-1])
         # What only --check says.
         out["notes"] = [line.removeprefix("note ").strip() for line in results[0]["lines"] if line.startswith("note ")] + out["notes"]

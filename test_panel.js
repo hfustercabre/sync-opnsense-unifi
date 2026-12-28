@@ -201,6 +201,19 @@ const CASES = {
     await page.press("Check changes");
     assert.match(page.text, /No unsaved changes/);
     assert.doesNotMatch(page.text, /Save/);
+    for (const [does, button] of [["check", "Check changes"], ["save", "Save"]]) {
+      await page.type({key: "unifi.site"}, "halle");
+      page.answers.check = run();
+      if (does === "save") await page.press("Check changes");
+      page.answers[does] = () => { page.storage({key: "panel", newValue: null}); return {status: 400, error: "Refused.", field: "unifi.site"}; };
+      await page.press(button);
+      assert.match(page.text, /No unsaved changes/);
+      assert.doesNotMatch(page.text, /Refused/);
+    }
+    await page.type({key: "unifi.site"}, "halle");
+    page.answers.check = {status: 400, error: "Refused.", field: "unifi.site"};
+    await page.press("Check changes");
+    assert.match(page.text, /Refused/);             // the next one is shown again
   },
   async "the site picked in the setup is sent"() {
     const answers = {state: setup(), "setup/site"({site}) { answers.state.setup.unifi.site = site; return {}; }};

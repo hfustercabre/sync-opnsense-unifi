@@ -371,6 +371,17 @@ class Door(Folder):
         for _ in range(times):
             self.refused("Wrong password.", self.door.sign_in, "no", address, status=403)
 
+    def test_a_code_printed_while_the_new_password_is_hashed_ends_too(self):
+        code, hashed = self.code(), panel.password_hash
+        self.now += 60
+
+        def meanwhile(password, salt):
+            self.assertTrue(self.door.new_code())
+            return hashed(password, salt)
+        with mock.patch.object(panel, "password_hash", meanwhile):
+            self.door.set_password(code, "k" * 12, "172.16.0.9")
+        self.assertEqual(self.door.codes, {})
+
     def test_a_new_code_once_a_minute_each_good_once_for_30_minutes(self):
         over = "This code is no longer valid. Print a new one."
         self.code()
@@ -1507,15 +1518,20 @@ class SettingsPage(Folder):
             self.refused({"unifi.verify_tls": "false"}, "unifi.verify_tls", "UNIFI_API_KEY is set on the container: change the certificate check by hand in config.toml.")
 
     def test_the_files_are_read_and_judged_under_the_lock(self):
-        read, held = panel.env_checked, []
+        read, config, held = panel.env_checked, panel.Settings.read, []
 
         def seen():
             held.append(self.settings.lock.locked())
             return read()
-        with mock.patch.object(panel, "env_checked", seen), mock.patch.object(self.settings.runner, "check", return_value=[QUIET]):
+
+        def looked():
+            held.append(self.settings.lock.locked())
+            return config()
+        with mock.patch.object(panel, "env_checked", seen), mock.patch.object(panel.Settings, "read", staticmethod(looked)), \
+                mock.patch.object(self.settings.runner, "check", return_value=[QUIET]):
             self.settings.check({".max_changes": "33"})
             self.settings.save({".max_changes": "33"})
-        self.assertEqual(held, [True, True])
+        self.assertEqual(held, [True] * 4)          # config.toml and sync.env, for each
 
     def test_a_save_while_a_new_address_is_tried_frees_no_key(self):
         # The new server decides how long that takes: with the key taken out meanwhile, the old one must not go there.
@@ -2189,7 +2205,8 @@ class Finish(Steps):
         for name, step in (("opnsense", self.opn), ("unifi", lambda: self.uni(key="", **ADMIN)),
                            ("site", lambda: self.setup.site({"site": self.setup.unifi["site"]})),
                            ("jobs", lambda: self.setup.what({"names": True, "parents": []})),
-                           ("alerts", lambda: self.setup.tell({"hc": "https://hc.example.com/x"})), ("finish", lambda: self.setup.finish({}))):
+                           ("alerts", lambda: self.setup.tell({"hc": "https://hc.example.com/x"})), ("dry", self.setup.dry),
+                           ("finish", lambda: self.setup.finish({}))):
             with self.subTest(step=name):
                 self.refused(lambda _, step=step: step(), None, "", "Sign in first.", 401)
                 self.assertEqual([self.setup.opn, self.setup.unifi, self.setup.jobs, self.setup.alerts], its)
@@ -2563,6 +2580,22 @@ class Web(Folder):
         self.signed_in()
         status, _, body = self.ask("POST", "/api/pause", b'{"on": false}')
         self.assertEqual((status, body), (200, b"{}"))
+
+    def test_a_check_whose_sign_in_ends_while_it_is_made_tells_nothing(self):
+        self.serve()
+        panel.CONFIG.write_text(CONFIG)
+        panel.ENV_FILE.write_text(ENV)
+        store = self.panel.door.store
+        for ends in False, True:
+            store.update(hash="h", signed_in={hashlib.sha256(b"t").hexdigest(): time.time() + 60})
+
+            def check(*_, ends=ends):
+                if ends:
+                    store["signed_in"] = {}
+                return [QUIET]
+            with self.subTest(ends=ends), mock.patch.object(self.panel.runner, "check", check):
+                status, _, body = self.ask("POST", "/api/check", b'{"values": {".max_changes": "5"}}', X_Panel_Session="t")
+                self.assertEqual((status, "changes" in json.loads(body)), (401, False) if ends else (200, True))
 
     def test_before_a_sign_in_little_is_looked_into(self):
         self.serve()
@@ -3358,7 +3391,7 @@ class PanelTest(test_sync.FakeServers):
                                 ({"Origin": f"http://evil.example:{self.port}", "Host": f"evil.example:{self.port}"}, 403),
                                 # One that can't be read:
                                 ({"Origin": "http://[", "Host": "["}, 403),
-                                ({**ok, "Origin": "http://evil.example"}, 403), ({"Origin": "null"}, 403),
+                                ({**ok, "Origin": "https://evil.example"}, 403), ({"Origin": "null"}, 403),
                                 ({"Origin": "null", "X_Forwarded_Host": "null"}, 403),
                                 ({"Sec_Fetch_Site": "cross-site"}, 403), ({"Sec_Fetch_Site": "same-site"}, 403),
                                 ({**ok, "Content_Type": "text/plain"}, 403),
