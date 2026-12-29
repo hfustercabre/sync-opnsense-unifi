@@ -55,7 +55,7 @@ details>.in{padding:0 20px 18px}
 .plain>summary{padding:10px 0 8px;font-size:14px} .logbox{margin-top:10px;border-top:1px solid var(--line)}
 .note{font-size:14px;padding:10px 13px;border-radius:6px;margin-top:16px;background:var(--warn-bg)}
 .note.bad{background:var(--bad-bg);color:var(--ink)}
-.ask{margin-top:0;display:flex;justify-content:space-between;align-items:center;gap:10px 16px;flex-wrap:wrap}
+.ask{margin-top:0;display:flex;justify-content:space-between;align-items:center;gap:10px 16px;flex-wrap:wrap} #frame:has(.ask){-webkit-tap-highlight-color:transparent}
 .tabs{display:flex;gap:20px;border-bottom:1px solid var(--line);margin-bottom:18px}
 .tabs button{background:none;border:0;border-bottom:3px solid transparent;padding:8px 0;cursor:pointer;color:var(--mute);min-height:42px}
 .tabs button[aria-current]{color:var(--ink);font-weight:650;border-color:var(--act)}
@@ -159,7 +159,7 @@ let sets=null, group=0, edits={}, checked=null;              // Advanced
 let step=0, ended="", V={}, open={}, mode="key", dry=null, pick=null;   // setup: V holds what is typed until it is sent
 let gate="", err={}, busy="", drawn="", gone=false;           // gone: another tab signed out meanwhile
 let shown={};                                                // the passwords and keys shown as they are typed, until the next button
-let asking=false;                                            // whether to pause, until a click beside the question
+let asking=false;                                            // whether the question before a pause is shown
 
 // The sign-in: kept for this address and port alone, where a cookie would go to every app on this host.
 let mine="";                                                 // in a browser that keeps nothing: until the page is closed
@@ -423,13 +423,14 @@ function draw(){
  else h=head(`<button class="link" id="b-signout" data-do="signout">Sign out</button>`)+(lost?`<p class="note bad gap" role="alert">The panel doesn't answer. Is the container running?</p>`:"")
   +`<nav class="tabs" aria-label="Pages">${[["over","Overview"],["runs","Runs"],["adv","Advanced"]].map(([k,l])=>`<button id="t-${k}" data-tab="${k}" ${tab===k?'aria-current="page"':""}>${l}</button>`).join("")}</nav>`+(tab==="over"?over():tab==="runs"?runs():adv());
  frame.innerHTML=h;drawn=seen();
+ frame.onclick=asking?()=>{}:null;                      // without it a tap beside the question is no click on some phones
  if(err.error&&!document.querySelector(".why")&&$("rest"))$("rest").innerHTML=`<p class="note bad" role="alert">${esc(err.error)}</p>`;
  for(const d of opened)if($(d))$(d).open=true;
- const f=keep&&$(keep);if(f){f.focus({preventScroll:true});if(sel&&sel[0]!==null)try{f.setSelectionRange(...sel)}catch{}}}
+ const f=keep&&($(keep)||(/^b-pause-/.test(keep)&&$("b-pause")));if(f){f.focus({preventScroll:true});if(sel&&sel[0]!==null)try{f.setSelectionRange(...sel)}catch{}}}
 
 document.addEventListener("click",e=>{
  const t=e.target.closest("[data-show],[data-do],[data-tab],[data-ev],[data-group],[data-filter],[data-open],[data-drop]");
- if(!t){if(asking&&!e.target.closest(".ask")){asking=false;document.querySelector(".ask")?.remove()}return}      // not drawn anew: it may open a <details>
+ if(!t){if(asking&&!e.target.closest(".ask")){asking=false;frame.onclick=null;document.querySelector(".ask")?.remove()}return}      // not drawn anew: it may open a <details>
  const d=t.dataset;
  if(d.show){shown[d.show]=!shown[d.show];draw();return}
  shown={};asking=false;
