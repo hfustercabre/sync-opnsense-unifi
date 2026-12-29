@@ -30,6 +30,7 @@ function open(answers, protocol = "https:", kept = {}) {          // kept: what 
     querySelector(what) {
       if (what === "[aria-invalid=true]") return find(attr(html.match(/<[^>]* aria-invalid="true"[^>]*>/)?.[0] ?? "", "id") ?? "-");
       if (what === ".why") return html.includes('class="why"') ? {} : null;
+      if (what === ".ask" && html.includes(' ask"')) return {remove() { html = html.replace(/<div class="[^"]* ask".*?<\/div><\/div>/s, ""); cache = {}; }};
       if (what === ".save") return {set outerHTML(v) { html = html.slice(0, html.indexOf('<div class="save">')) + v + "</section></div>"; }};
       return null;
     },
@@ -64,6 +65,9 @@ function open(answers, protocol = "https:", kept = {}) {          // kept: what 
     async byId(id) {                              // one of several buttons for the same page
       const tag = html.match(new RegExp(`<button[^>]* id="${id}"[^>]*>`))?.[0], [, key, value] = tag.match(/ data-(\w+)="([^"]*)"/);
       handlers.click({target: {closest: () => ({dataset: {[key]: value}, id})}, preventDefault() {}}); await settle();
+    },
+    async beside(inside = "-") {                   // a click on no button: in the part with this class, or on the empty page
+      handlers.click({target: {closest: sel => sel === inside ? {} : null}, preventDefault() {}}); await settle();
     },
     async press(label) {
       const found = html.match(new RegExp(`<button[^>]* data-do="([^"]*)"[^>]*>${label}</button>`));
@@ -795,6 +799,7 @@ const CASES = {
     const page = await panelWith(run());
     page.answers.pause = () => { page.answers.state = {screen: "signin"}; return {status: 401, error: "Sign in first."}; };
     await page.press("Pause");
+    await page.press("Yes, pause");
     assert.match(page.text, /Sign in/);
     assert.doesNotMatch(page.text, /Sign in first/);
     const other = await panelWith(run());
@@ -882,7 +887,8 @@ const CASES = {
   },
   async "a second click while one is being done does nothing"() {
     const page = await panelWith(run());
-    await Promise.all([page.click({do: "pause"}), page.click({do: "signout"})]);
+    await page.press("Pause");
+    await Promise.all([page.click({do: "pause-yes"}), page.click({do: "signout"})]);
     assert.equal(page.sent("pause").length, 1);
     assert.equal(page.sent("signout").length, 0);
   },
@@ -1068,10 +1074,83 @@ const CASES = {
     assert.deepEqual([marks.html.match(/data-ev=/g).length, marks.html.match(/<rect/g).length], [1, 2]);
   },
   async "Pause and Resume send what they say"() {
-    for (const [paused, label] of [[false, "Pause"], [true, "Resume"]]) {
+    for (const [paused, labels] of [[false, ["Pause", "Yes, pause"]], [true, ["Resume"]]]) {
       const page = await panelWith(run(), {paused});
-      await page.press(label);
+      for (const label of labels) await page.press(label);
       assert.deepEqual(page.sent("pause"), [{on: !paused}]);
+    }
+  },
+  async "Pause asks first, and only Yes pauses"() {
+    const asks = /Pause the runs\? If you use healthchecks\.io, it will send an alert\./;
+    const page = await panelWith(run());
+    assert.doesNotMatch(page.text, asks);
+    for (let i = 0; i < 2; i++) {                    // pressed twice: still only asked
+      await page.press("Pause");
+      assert.match(page.text, asks);
+      assert.equal(page.focused, "b-pause-no");      // the one that changes nothing
+    }
+    page.answers.state.last = run({t: NOW - 5});
+    await page.timer();                              // a run ended meanwhile
+    assert.match(page.text, asks);
+    assert.equal(page.focused, "b-pause-no");
+    await page.press("Cancel");
+    assert.doesNotMatch(page.text, asks);
+    assert.equal(page.focused, "b-pause");
+    await page.press("Pause");
+    await page.click({tab: "runs"});                 // whatever else is clicked takes the question back
+    await page.click({tab: "over"});
+    assert.doesNotMatch(page.text, asks);
+    assert.deepEqual(page.sent("pause"), []);
+    page.answers.pause = () => { page.answers.state.paused = true; return {}; };
+    await page.press("Pause");
+    await page.press("Yes, pause");
+    assert.deepEqual(page.sent("pause"), [{on: true}]);
+    assert.doesNotMatch(page.text, asks);
+    assert.match(page.html, />Resume<\/button>/);
+    assert.equal(page.focused, "b-pause");
+  },
+  async "a click beside the question takes it back, one in it doesn't"() {
+    const page = await panelWith(run());
+    await page.press("Pause");
+    await page.beside(".ask");
+    assert.match(page.text, /Pause the runs\?/);
+    const draws = page.draws;
+    await page.beside();
+    assert.doesNotMatch(page.text, /Pause the runs\?|Yes, pause/);
+    assert.match(page.text, /Run now Dry run Pause Last 24 hours/);         // the rest is still there
+    assert.equal(page.draws, draws);                 // not drawn anew: the click may be opening a part of the page
+    page.answers.state.last = run({t: NOW - 5});
+    await page.timer();
+    assert.ok(page.draws > draws);
+    assert.doesNotMatch(page.text, /Pause the runs\?/);
+    assert.deepEqual(page.sent("pause"), []);
+  },
+  async "pausing leaves the focus where it was moved meanwhile"() {
+    const page = await panelWith(run());
+    await page.press("Pause");
+    page.answers.pause = () => { page.find("b-allruns").focus(); return {}; };
+    await page.press("Yes, pause");
+    assert.equal(page.focused, "b-allruns");
+  },
+  async "a pause that fails says so, and can be asked for again"() {
+    const page = await panelWith(run());
+    await page.press("Pause");
+    page.answers.pause = "down";
+    await page.press("Yes, pause");
+    assert.match(page.html, /<div id="rest"><p class="note bad" role="alert">The panel doesn&#39;t answer/);
+    assert.doesNotMatch(page.text, /Pause the runs\?/);
+    assert.equal(page.focused, "b-pause");
+    await page.press("Pause");
+    assert.match(page.text, /Pause the runs\?/);
+    assert.doesNotMatch(page.text, /doesn't answer/);         // the last try's error is gone
+  },
+  async "paused in another tab: the question is gone, also once resumed there"() {
+    const page = await panelWith(run());
+    await page.press("Pause");
+    for (const paused of [true, false]) {
+      page.answers.state.paused = paused;
+      await page.timer();
+      assert.doesNotMatch(page.text, /Pause the runs\?/);
     }
   },
   async "names from the servers are only text"() {
@@ -1385,7 +1464,9 @@ const CASES = {
     await other.timer();
     assert.equal(other.focused, "b-pause");
     assert.equal(other.find("d-notes").open, true);
-    await other.click({do: "pause"});               // disabled meanwhile: found again after it
+    other.answers.state.paused = true;
+    await other.timer();
+    await other.click({do: "pause"});               // Resume, disabled meanwhile: found again after it
     assert.equal(other.focused, "b-pause");
     const typed = await open({state: setup({unifi: undefined})});
     typed.find("f-unifi_url").focus();

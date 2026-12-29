@@ -350,7 +350,8 @@ would do before you save.
   apart; the 50 don't hold up an address that has signed in with this password since the panel started. Behind a proxy,
   and in some Docker setups, everyone has the same address. "Forgot it" still gets in.
 - A sign-in lasts 7 days, only in the browser where you signed in, at the same address (name or IP) and port.
-- A pause also holds while the panel is off or can't start: it is the file `/config/paused`.
+- A pause also holds while the panel is off or can't start: it is the file `/config/paused`. It stops the pings too, so
+  healthchecks.io, if you use it, sends an alert.
 - "Dry run", "Check changes" and the setup's dry run send no alert and no ping; "Run now" does, like a scheduled run:
   with changes off it is a dry run, but with alerts.
 - "Check changes" doesn't test whether the keys may write: after switching a job on, run `--check` in the container.

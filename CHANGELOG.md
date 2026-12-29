@@ -5,6 +5,10 @@ versions: [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- Panel: Pause asks first, and warns of the healthchecks.io alert, if you use it.
+
 ## [0.6.0] - 2026-12-28
 
 ### Added
