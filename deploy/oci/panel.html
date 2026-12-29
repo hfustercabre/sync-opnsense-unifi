@@ -55,6 +55,7 @@ details>.in{padding:0 20px 18px}
 .plain>summary{padding:10px 0 8px;font-size:14px} .logbox{margin-top:10px;border-top:1px solid var(--line)}
 .note{font-size:14px;padding:10px 13px;border-radius:6px;margin-top:16px;background:var(--warn-bg)}
 .note.bad{background:var(--bad-bg);color:var(--ink)}
+.ask{margin-top:0;display:flex;justify-content:space-between;align-items:center;gap:10px 16px;flex-wrap:wrap}
 .tabs{display:flex;gap:20px;border-bottom:1px solid var(--line);margin-bottom:18px}
 .tabs button{background:none;border:0;border-bottom:3px solid transparent;padding:8px 0;cursor:pointer;color:var(--mute);min-height:42px}
 .tabs button[aria-current]{color:var(--ink);font-weight:650;border-color:var(--act)}
@@ -158,6 +159,7 @@ let sets=null, group=0, edits={}, checked=null;              // Advanced
 let step=0, ended="", V={}, open={}, mode="key", dry=null, pick=null;   // setup: V holds what is typed until it is sent
 let gate="", err={}, busy="", drawn="", gone=false;           // gone: another tab signed out meanwhile
 let shown={};                                                // the passwords and keys shown as they are typed, until the next button
+let asking=false;                                            // whether to pause, until a click beside the question
 
 // The sign-in: kept for this address and port alone, where a cookie would go to every app on this host.
 let mine="";                                                 // in a browser that keeps nothing: until the page is closed
@@ -174,7 +176,7 @@ async function api(what,body){
  return d}
 
 async function load(){
- st=await api("state");lost=false;
+ st=await api("state");lost=false;if(st.paused)asking=false;
  if(st.screen!=="panel"){hist=[];sets=null;histRev="";tab="over"}
  else{skew=st.now-Date.now()/1000;const rev=`${st.rev} ${st.last?.t}`;      // the count starts again with the panel
   if(rev!==histRev){hist=(await api("history",{})).entries;histRev=rev}}}
@@ -238,6 +240,7 @@ function over(){
  const rows=hist.filter(wrote).flatMap(e=>(e.changes||[]).filter(c=>!c.left).map(c=>[c,e])).slice(0,4);
  return `<div class="state"><div role="status"><h1 class="${title[0]}">${title[1]}</h1><p>${sub}</p>${st.apply!==false||st.problem?"":`<p class="mute">Changes are off: each run only shows what it would change. <button class="link" id="b-turnon" data-group="0">Turn them on</button></p>`}</div>
  <div class="btns">${main}${wait||r?.limit?button("Run now","run",{off}):""}${st.apply||r?.limit?button("Dry run","dry",{off}):""}${button(st.paused?"Resume":"Pause","pause")}</div></div>
+ ${asking?`<div class="note gap ask" role="group" aria-labelledby="ask"><p id="ask"><b>Pause the runs?</b> If you use healthchecks.io, it will send an alert.</p><div class="btns">${button("Yes, pause","pause-yes")}${button("Cancel","pause-no")}</div></div>`:""}
  ${rest()}${k==="failed"&&!st.running?`<div class="card pad gap">${reason(r)}${r.limit?`<div style="margin-top:8px">${changes(r)}</div>`:""}</div>`:""}
  ${bar()}
  <section class="card pad gap"><h2>Latest changes</h2>${rows.length?`<ul class="changes">${rows.map(([c,e])=>`<li><span>${esc(c.text)}</span><span class="mute num">${esc(when(e.t))}</span></li>`).join("")}</ul>`:`<p class="mute">None yet.</p>`}<button class="link" id="b-allruns" data-tab="runs">All runs</button></section>
@@ -375,7 +378,9 @@ const DO={
   signed((await api("password",{code:V.code||"",password:V.password||""})).session);V={};gate="";await load()}),
  signout:()=>act("signout",async()=>{await api("signout",{}).catch(e=>{if(e.status!==401)throw e});signed("");forget();await load()}),
  ...Object.fromEntries(["run","dry","apply","force"].map(w=>[w,()=>act(w,async()=>{await api("run",{what:w});await load()})])),
- pause:()=>act("pause",async()=>{await api("pause",{on:!st.paused});await load()}),
+ pause(){if(st.paused)return act("pause",async()=>{await api("pause",{on:false});await load()});err={};asking=true;draw();$("b-pause-no")?.focus()},
+ "pause-yes":()=>act("pause-yes",async()=>{await api("pause",{on:true});await load()}).then(()=>{if(document.activeElement===document.body)$("b-pause")?.focus()}),
+ "pause-no"(){draw();$("b-pause")?.focus()},
  discard(){forget();err={};said="";draw()},
  check:()=>act("check",async()=>{const r=await api("check",{values:edits});if(!gone)checked=r}),
  save:()=>act("save",async()=>{await api("save",{values:edits});forget();await getSettings();await load();said="Saved. The next run uses the new settings."}),
@@ -423,9 +428,11 @@ function draw(){
  const f=keep&&$(keep);if(f){f.focus({preventScroll:true});if(sel&&sel[0]!==null)try{f.setSelectionRange(...sel)}catch{}}}
 
 document.addEventListener("click",e=>{
- const t=e.target.closest("[data-show],[data-do],[data-tab],[data-ev],[data-group],[data-filter],[data-open],[data-drop]");if(!t)return;const d=t.dataset;
+ const t=e.target.closest("[data-show],[data-do],[data-tab],[data-ev],[data-group],[data-filter],[data-open],[data-drop]");
+ if(!t){if(asking&&!e.target.closest(".ask")){asking=false;document.querySelector(".ask")?.remove()}return}      // not drawn anew: it may open a <details>
+ const d=t.dataset;
  if(d.show){shown[d.show]=!shown[d.show];draw();return}
- shown={};
+ shown={};asking=false;
  if(d.do){e.preventDefault();DO[d.do]();return}
  hit=0;
  if(d.ev){hit=+d.ev;tab="runs";filter="all";job=""}
