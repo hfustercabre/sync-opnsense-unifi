@@ -5,6 +5,12 @@ versions: [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-29
+
+### Changed
+
+- Nothing for users: one more test of the panel's page. No need to update from 0.6.1.
+
 ## [0.6.1] - 2026-12-29
 
 ### Changed
