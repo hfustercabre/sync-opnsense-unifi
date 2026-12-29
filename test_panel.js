@@ -1133,8 +1133,10 @@ const CASES = {
     await page.tap();
     assert.doesNotMatch(page.text, /Pause the runs\?/);
     assert.equal(page.takesTaps, false);
-    const rule = fs.readFileSync(process.argv[2], "utf8").match(/#frame:has\(\.ask\)\{([^}]*)\}/)[1].split(";");
+    const css = fs.readFileSync(process.argv[2], "utf8"), rule = css.match(/#frame:has\(\.ask\)\{([^}]*)\}/)[1].split(";");
     for (const part of ["max-width:none", "margin:0", "min-height:100dvh"]) assert.ok(rule.includes(part), part);       // it takes them on the whole window
+    const [, width, below, above, side] = css.match(/#frame\{[^}]*max-width:(\d+)px;margin:0 auto (\d+)px;padding:(\d+)px (\d+)px 0\}/);
+    assert.ok(rule.includes(`padding:${above}px max(${side}px,50% - ${width / 2 - side}px) ${below}px`), "the page moves when the question opens");
   },
   async "pausing leaves the focus where it was moved meanwhile"() {
     const page = await panelWith(run());
