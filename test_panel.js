@@ -1133,6 +1133,8 @@ const CASES = {
     await page.tap();
     assert.doesNotMatch(page.text, /Pause the runs\?/);
     assert.equal(page.takesTaps, false);
+    const rule = fs.readFileSync(process.argv[2], "utf8").match(/#frame:has\(\.ask\)\{([^}]*)\}/)[1].split(";");
+    for (const part of ["max-width:none", "margin:0", "min-height:100dvh"]) assert.ok(rule.includes(part), part);       // it takes them on the whole window
   },
   async "pausing leaves the focus where it was moved meanwhile"() {
     const page = await panelWith(run());
