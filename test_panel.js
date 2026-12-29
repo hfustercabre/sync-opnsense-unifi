@@ -56,7 +56,7 @@ function open(answers, protocol = "https:", kept = {}) {          // kept: what 
   const page = {
     answers, calls, sessions, kept, find, settle, sent: what => calls.filter(c => c[0] === what).map(c => c[1]),
     get html() { return html; }, get text() { return plain(html); }, get draws() { return draws; },
-    document, get focused() { return active?.id; }, unfold(id) { opened = [id]; },
+    document, get focused() { return active?.id; }, get takesTaps() { return !!frame.onclick; }, unfold(id) { opened = [id]; },
     async click(dataset) {                          // only what is on the page and can be clicked
       const [[key, value]] = Object.entries(dataset), tag = html.match(new RegExp(`<button[^>]* data-${key}="${value}"[^>]*>`))?.[0];
       assert.ok(tag && !/ disabled[ >]/.test(tag), `no button to click: ${key}=${value}`);
@@ -69,6 +69,7 @@ function open(answers, protocol = "https:", kept = {}) {          // kept: what 
     async beside(inside = "-") {                   // a click on no button: in the part with this class, or on the empty page
       handlers.click({target: {closest: sel => sel === inside ? {} : null}, preventDefault() {}}); await settle();
     },
+    async tap() { if (frame.onclick) await page.beside(); },     // on some phones: a click only where a part of the page takes clicks
     async press(label) {
       const found = html.match(new RegExp(`<button[^>]* data-do="([^"]*)"[^>]*>${label}</button>`));
       assert.ok(found, `no button: ${label}`);
@@ -1125,6 +1126,16 @@ const CASES = {
     assert.doesNotMatch(page.text, /Pause the runs\?/);
     assert.deepEqual(page.sent("pause"), []);
   },
+  async "on a phone too a tap beside the question takes it back"() {
+    const page = await panelWith(run());
+    assert.equal(page.takesTaps, false);             // else each tap on the empty page flashes
+    await page.press("Pause");
+    await page.tap();
+    assert.doesNotMatch(page.text, /Pause the runs\?/);
+    assert.equal(page.takesTaps, false);
+    const rule = fs.readFileSync(process.argv[2], "utf8").match(/#frame:has\(\.ask\)\{([^}]*)\}/)[1].split(";");
+    for (const part of ["max-width:none", "margin:0", "min-height:100dvh"]) assert.ok(rule.includes(part), part);       // it takes them on the whole window
+  },
   async "pausing leaves the focus where it was moved meanwhile"() {
     const page = await panelWith(run());
     await page.press("Pause");
@@ -1151,6 +1162,7 @@ const CASES = {
       page.answers.state.paused = paused;
       await page.timer();
       assert.doesNotMatch(page.text, /Pause the runs\?/);
+      assert.equal(page.focused, "b-pause");         // the button that asked: Cancel, which had the focus, is gone
     }
   },
   async "names from the servers are only text"() {
