@@ -5,6 +5,8 @@ versions: [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-29
+
 ### Changed
 
 - Panel: Pause asks first, and warns of the healthchecks.io alert, if you use it.
@@ -604,7 +606,8 @@ First release. Tested against fake servers only, not yet against a real OPNsense
 - `install.sh`: installs a release, checked against `SHA256SUMS`, as an LXC systemd timer, a
   Docker Compose service, or an OPNsense cron job.
 
-[Unreleased]: https://github.com/hfustercabre/sync-opnsense-unifi/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/hfustercabre/sync-opnsense-unifi/compare/v0.6.1...HEAD
+[0.6.1]: https://github.com/hfustercabre/sync-opnsense-unifi/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/hfustercabre/sync-opnsense-unifi/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/hfustercabre/sync-opnsense-unifi/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/hfustercabre/sync-opnsense-unifi/compare/v0.4.0...v0.4.1
