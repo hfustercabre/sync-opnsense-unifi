@@ -1,13 +1,17 @@
 name: CI
 
-# Into dev only the container image is built and tested: does it work at all? The
-# rest runs before a commit reaches stg, on a pull request from dev into stg, which
-# is then fast-forwarded. GitHub's branch rules ask for the same checks.
+# Every change goes into dev, from there into stg, from there into main:
+#   into dev    a quick check: the container image is built and tested
+#   into stg    everything, once, on the pull request from dev
+#   into main   only that it comes from stg: the commit is the one checked on its way there
+#   a version   nothing again: tags.sh wants its tag on main, or on stg for a candidate
+# stg and main are fast-forwarded. GitHub's branch rules refuse a commit without these checks.
 on:
   push:
-    branches: [dev, stg, main]
+    branches: [dev, stg]                  # and publish the image; main's is published by its tag
     tags: ["v*"]
   pull_request:
+    branches: [dev, stg, main]
 
 # The token reads the code only; a job that needs more asks for it itself.
 permissions:
@@ -15,8 +19,8 @@ permissions:
 
 # A newer push to the same pull request cancels its older run; a push to a branch
 # or tag gets a group of its own, so no commit's run is cancelled, even a pending
-# one (a release waits on that run). By ref too: dev, stg, main and a tag can be
-# at the same commit.
+# one (a release waits on that run). By ref too: dev, stg and a tag can be at the
+# same commit.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'pull_request' && 'pr' || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -30,9 +34,30 @@ env:
   BUILDKIT: moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
 
 jobs:
+  order:
+    # main's rule asks for "From stg into main". Named by its branches, so that one from elsewhere is another check,
+    # not a failed one of this name: dev, stg and main can be at the same commit.
+    name: From ${{ github.head_ref }} into ${{ github.base_ref }}
+    if: github.base_ref == 'stg' || github.base_ref == 'main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: The branch before it, of this repository
+        env:
+          FROM: ${{ github.event.pull_request.head.repo.full_name }}:${{ github.head_ref }}
+          INTO: ${{ github.base_ref }}
+        run: |
+          if [ "$INTO" = main ]; then before=stg; else before=dev; fi
+          if [ "$FROM" != "$GITHUB_REPOSITORY:$before" ]; then
+            echo "::error::Only $before goes into $INTO. Open the pull request into dev."
+            exit 1
+          fi
+
   check:
     name: Test, lint (Python ${{ matrix.python }})
-    if: github.ref != 'refs/heads/dev' && github.base_ref != 'dev'
+    needs: order
+    if: github.base_ref == 'stg'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     strategy:
@@ -85,9 +110,10 @@ jobs:
 
   image:
     name: Container image
-    needs: check
-    # After check, or without it (into dev); not when it failed.
-    if: ${{ !cancelled() && (needs.check.result == 'success' || needs.check.result == 'skipped') }}
+    needs: [order, check]
+    # Into dev without check, which is skipped there; into stg after it. Also where the order is wrong: GitHub counts a
+    # skipped job as passed, and the pull request can still be switched to dev.
+    if: ${{ !cancelled() && (needs.check.result == 'success' || needs.order.result == 'failure' || github.base_ref == 'dev' || github.ref == 'refs/heads/dev') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -110,9 +136,8 @@ jobs:
 
   publish:
     name: Publish the image
-    # dev, stg and version tags; main's commits are released by their tag.
-    # Its own look at image: a skipped check would skip this job too.
-    if: ${{ !cancelled() && needs.image.result == 'success' && github.event_name == 'push' && github.ref != 'refs/heads/main' }}
+    # dev's after its check; stg's and a version's at once: their commit has been checked.
+    if: ${{ !cancelled() && github.event_name == 'push' && (needs.image.result == 'success' || github.ref != 'refs/heads/dev') }}
     needs: image
     runs-on: ubuntu-24.04
     timeout-minutes: 15
