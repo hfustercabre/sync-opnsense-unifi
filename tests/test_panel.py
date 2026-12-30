@@ -1,4 +1,4 @@
-"""Tests for the container image's web page: deploy/oci/panel.py, panel.html and panel.svg.
+"""Tests for the container image's web page: src/panel/.
 
 Most classes run its code in this process, in a temp folder. PanelTest starts the panel as entrypoint.sh does, in a
 temp folder (UNIFISYNC_ROOT), against test_sync.py's fake servers, and talks to it as the page would. The page's own
@@ -35,10 +35,11 @@ from typing import ClassVar
 from unittest import mock
 
 import test_sync
+
 import unifi_opnsense_sync as s
 
-HERE = Path(__file__).resolve().parent
-PANEL = HERE / "deploy" / "oci" / "panel.py"
+ROOT = Path(__file__).resolve().parent.parent
+PANEL = ROOT / "src" / "panel" / "panel.py"
 sys.path.insert(0, str(PANEL.parent))
 import panel
 
@@ -103,7 +104,7 @@ class Keys(unittest.TestCase):
 
     @mock.patch.object(panel, "log", lambda text: None)
     def test_config_keeps_its_comments(self):
-        text = (HERE / "config.example.toml").read_text()
+        text = (ROOT / "config.example.toml").read_text()
         changes = {("vlans", "parents"): ["igb7"], ("", "max_changes"): 7, ("names", "domain"): 'a"b\\c', ("aliases", "enabled"): True,
                    ("unifi", "unifi_os"): True}
         edited = panel.edit_toml(text, changes)
@@ -153,6 +154,11 @@ class Page(unittest.TestCase):
         self.assertTrue(script)
         self.assertIn(f"script-src 'sha256-{base64.b64encode(hashlib.sha256(script).digest()).decode()}';", panel.html_page()[1])
 
+    def test_its_name(self):
+        self.assertIn("<title>Sync OPNsense &amp; UniFi</title>", self.text)
+        self.assertIn('<span class="name">Sync OPNsense &amp; UniFi<small>', self.text)
+        self.assertNotIn("unifi-opnsense-sync", self.text)
+
     def test_its_icon(self):
         self.assertIn('<link rel="icon" type="image/svg+xml" href="/icon.svg">', self.text)
         icon = ET.fromstring(PANEL.with_name("panel.svg").read_bytes())
@@ -165,7 +171,7 @@ class Page(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("node"), "needs node")
     def test_what_its_script_does(self):
-        ran = subprocess.run(["node", HERE / "test_panel.js", PANEL.with_name("panel.html")], check=False, timeout=60,
+        ran = subprocess.run(["node", ROOT / "tests" / "test_panel.js", PANEL.with_name("panel.html")], check=False, timeout=60,
                              capture_output=True, text=True)
         self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
         self.assertRegex(ran.stdout, r"\d+ cases, 0 failed")
@@ -295,7 +301,7 @@ class Values(unittest.TestCase):
                          {panel.split_key(key)[1]: name for key, name in panel.VARIABLES.items()})
 
     def test_a_run_gets_as_long_as_the_containers_loop_gives_it(self):
-        loop = (HERE / "deploy" / "oci" / "entrypoint.sh").read_text(encoding="utf-8")
+        loop = (ROOT / "deploy" / "oci" / "entrypoint.sh").read_text(encoding="utf-8")
         self.assertEqual(re.findall(r"timeout -k (\d+) (\d+) ", loop), [(str(panel.STOP_TIME), str(panel.RUN_TIME))])
 
 

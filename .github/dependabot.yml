@@ -1,6 +1,6 @@
 # Pull requests into dev that update the pinned actions in the workflows (weekly),
 # the container image's Python image (weekly: the same version, rebuilt with fixes)
-# and the hashed packages in requirements-ci.txt (monthly: the checkers, Hypothesis
+# and the hashed packages in tests/requirements-ci.txt (monthly: the checkers, Hypothesis
 # and what they need). ruff and mypy are bumped by hand (ignored below).
 # Technologies: github, python, docker.
 version: 2
@@ -21,7 +21,7 @@ updates:
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
 
   - package-ecosystem: pip
-    directory: /
+    directory: /tests
     target-branch: dev
     schedule:
       interval: monthly                 # Hypothesis releases most weeks

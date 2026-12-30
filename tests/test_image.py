@@ -1,4 +1,4 @@
-"""Tests for the container image: deploy/oci/ (its panel: test_panel.py) and tools/oci-image/.
+"""Tests for the container image: deploy/oci/ (its panel, src/panel/: test_panel.py) and tools/oci-image/.
 
 The start script runs under sh and dash with a stub python and timeout, in a
 temp folder (UNIFISYNC_ROOT). ImageTest runs a built image against
@@ -6,7 +6,7 @@ test_sync.py's fake servers; it needs Docker, and is skipped unless
 UNIFISYNC_TEST_IMAGE names the image:
 
     docker build -f deploy/oci/Dockerfile -t unifi-opnsense-sync:test .
-    UNIFISYNC_TEST_IMAGE=unifi-opnsense-sync:test python3 -m unittest -v test_image.py
+    UNIFISYNC_TEST_IMAGE=unifi-opnsense-sync:test python3 -m unittest discover -v -s tests -p test_image.py
 """
 
 import contextlib
@@ -24,14 +24,14 @@ from pathlib import Path
 
 import test_sync
 
-HERE = Path(__file__).resolve().parent
-ENTRYPOINT = HERE / "deploy" / "oci" / "entrypoint.sh"
-PANEL = [ENTRYPOINT.with_name(name) for name in ("panel.py", "panel.html", "panel.svg")]
-DOCKERFILE = HERE / "deploy" / "oci" / "Dockerfile"
-TAGS = HERE / "tools" / "oci-image" / "tags.sh"
+ROOT = Path(__file__).resolve().parent.parent
+ENTRYPOINT = ROOT / "deploy" / "oci" / "entrypoint.sh"
+PANEL = [ROOT / "src" / "panel" / name for name in ("panel.py", "panel.html", "panel.svg")]
+DOCKERFILE = ROOT / "deploy" / "oci" / "Dockerfile"
+TAGS = ROOT / "tools" / "oci-image" / "tags.sh"
 CHECKED = TAGS.with_name("checked.sh")
-CI = HERE / ".github" / "workflows" / "ci.yml"
-SCRIPT = HERE / "unifi_opnsense_sync.py"
+CI = ROOT / ".github" / "workflows" / "ci.yml"
+SCRIPT = ROOT / "src" / "unifi_opnsense_sync.py"
 SHELLS = ["sh"] + (["/bin/dash"] if os.path.exists("/bin/dash") else [])
 SYS_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 IMAGE = os.environ.get("UNIFISYNC_TEST_IMAGE", "")
@@ -326,17 +326,28 @@ class FilesTest(unittest.TestCase):
     def test_the_same_python_as_the_docker_setup(self) -> None:
         image = re.search(r"^FROM (\S+)@sha256:[0-9a-f]{64}$", DOCKERFILE.read_text(), re.MULTILINE)
         assert image
-        self.assertIn(f"    image: {image[1]}\n", (HERE / "deploy/docker/compose.yaml").read_text())
+        self.assertIn(f"    image: {image[1]}\n", (ROOT / "deploy/docker/compose.yaml").read_text())
 
     def test_the_image_holds_only_its_files(self) -> None:
         # Settings and keys can lie in the folder: the build doesn't get to see them.
         ignore = DOCKERFILE.with_name("Dockerfile.dockerignore").read_text().splitlines()
         rules = [line for line in ignore if not line.startswith("#")]
         copies = re.findall(r"^COPY (.*)$", DOCKERFILE.read_text(), re.MULTILINE)
-        self.assertEqual(copies, ["--chmod=0755 unifi_opnsense_sync.py deploy/oci/entrypoint.sh "
-                                  + "deploy/oci/panel.py deploy/oci/panel.html deploy/oci/panel.svg /app/"])
+        self.assertEqual(copies, ["--chmod=0755 src/unifi_opnsense_sync.py deploy/oci/entrypoint.sh "
+                                  + "src/panel/panel.py src/panel/panel.html src/panel/panel.svg /app/"])
         self.assertEqual(rules, ["*", *(f"!{path}" for path in copies[0].split()[1:-1])])
         self.assertNotRegex(DOCKERFILE.read_text(), r"(?m)^(RUN|ADD) ")     # RUN: emulation for the other processor
+
+
+    def test_ci_fails_without_hypothesis(self) -> None:
+        # Elsewhere the property tests are skipped without it; in CI that would go unnoticed.
+        run = "import sys, unittest; sys.modules['hypothesis'] = None; unittest.main(None, argv=['t', 'discover', '-s', 'tests', '-p', 'test_properties.py'])"
+        for ci, code, said in ("true", 1, "ModuleNotFoundError"), ("", 0, "OK (skipped=1)"):
+            with self.subTest(ci=ci):
+                r = subprocess.run([sys.executable, "-B", "-c", run], cwd=ROOT, env={**os.environ, "CI": ci}, capture_output=True,
+                                   text=True, check=False, timeout=60)
+                self.assertEqual(r.returncode, code, r.stderr)
+                self.assertIn(said, r.stderr)
 
 
 class TagsTest(unittest.TestCase):
@@ -345,6 +356,7 @@ class TagsTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp)
         self.repo = self.tmp / "repo"
         (self.repo / "tools" / "oci-image").mkdir(parents=True)
+        (self.repo / "src").mkdir()
         shutil.copy(TAGS, self.repo / "tools" / "oci-image")
         self.git("init", "-q", "-b", "dev")
 
@@ -356,7 +368,7 @@ class TagsTest(unittest.TestCase):
 
     def commit(self, version: str, *branches: str, tag: str | None = None) -> str:
         """A commit with this __version__, where origin's branches now are, and its tag (default: the version's)."""
-        (self.repo / SCRIPT.name).write_text(f'__version__ = "{version}"                 # set by each release commit\n')
+        (self.repo / SCRIPT.relative_to(ROOT)).write_text(f'__version__ = "{version}"                 # set by each release commit\n')
         self.git("add", "-A")
         self.git("commit", "-q", "--allow-empty", "-m", version)
         for branch in branches:

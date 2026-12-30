@@ -1,7 +1,7 @@
 # Only what the Dockerfile copies: no settings or keys lying in the folder.
 *
-!unifi_opnsense_sync.py
+!src/unifi_opnsense_sync.py
 !deploy/oci/entrypoint.sh
-!deploy/oci/panel.py
-!deploy/oci/panel.html
-!deploy/oci/panel.svg
+!src/panel/panel.py
+!src/panel/panel.html
+!src/panel/panel.svg

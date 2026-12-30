@@ -2,18 +2,27 @@
 
 They need Hypothesis, which uv fetches for the run, at the version CI pins:
 
-    uv run --no-project --with "$(grep -o '^hypothesis==[0-9.]*' requirements-ci.txt)" \
-        python3 -m unittest -v test_properties.py
+    uv run --no-project --with "$(grep -o '^hypothesis==[0-9.]*' tests/requirements-ci.txt)" \
+        python3 -m unittest discover -v -s tests -p test_properties.py
 """
+import os
 import re
 import string
+import sys
 import tempfile
 import unittest
+from pathlib import Path
 
-from hypothesis import given, settings
-from hypothesis import strategies as st
-from hypothesis.configuration import set_hypothesis_home_dir
+try:
+    from hypothesis import given, settings
+    from hypothesis import strategies as st
+    from hypothesis.configuration import set_hypothesis_home_dir
+except ModuleNotFoundError:
+    if os.environ.get("CI") == "true":
+        raise
+    raise unittest.SkipTest("needs Hypothesis") from None
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 import unifi_opnsense_sync as s
 
 # Hypothesis keeps its files in a temporary folder, not in a .hypothesis

@@ -51,7 +51,7 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 HERE = Path(__file__).resolve().parent
-sys.path += [str(HERE), str(HERE.parent.parent)]            # in the image next to the script; in the repository two up
+sys.path += [str(HERE), str(HERE.parent)]                   # in the image next to the script; in the repository one up
 import unifi_opnsense_sync as sync
 
 DIR = Path(os.environ.get("UNIFISYNC_ROOT", "") + "/config")
