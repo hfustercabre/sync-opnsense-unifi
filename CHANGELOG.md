@@ -5,6 +5,11 @@ versions: [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- Panel: the icon has no outline any more, and its drawing is bigger, with thinner lines, simpler links
+  between the boxes and slightly darker colours.
+
 ## [0.7.1] - 2026-12-30
 
 ### Changed
