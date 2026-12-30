@@ -393,7 +393,8 @@ python3 -m unittest -v test_sync.py test_install.py test_image.py test_panel.py
 The tests check the planning logic and do full runs against fake OPNsense, UniFi (UniFi OS with
 API key, UniFi OS with password, legacy self-hosted) and alert servers. `test_install.py` runs the installer
 under `sh` and `dash` against a fake GitHub, into a temporary folder. `test_image.py` tests the container image's
-start script the same way, and the image itself when `UNIFISYNC_TEST_IMAGE` names one (its first lines say how).
+start script the same way, and the image itself when `UNIFISYNC_TEST_IMAGE` names one (its first lines say how); it
+needs `jq`.
 `test_panel.py` tests the panel against the fake servers; it needs the `openssl` command, and `node` for the page's own
 script (`test_panel.js`).
 

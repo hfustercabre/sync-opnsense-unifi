@@ -1,4 +1,4 @@
-"""Tests for the container image: deploy/oci/ (its panel: test_panel.py) and tools/oci-image/tags.sh.
+"""Tests for the container image: deploy/oci/ (its panel: test_panel.py) and tools/oci-image/.
 
 The start script runs under sh and dash with a stub python and timeout, in a
 temp folder (UNIFISYNC_ROOT). ImageTest runs a built image against
@@ -10,6 +10,7 @@ UNIFISYNC_TEST_IMAGE names the image:
 """
 
 import contextlib
+import json
 import os
 import re
 import shutil
@@ -28,6 +29,8 @@ ENTRYPOINT = HERE / "deploy" / "oci" / "entrypoint.sh"
 PANEL = [ENTRYPOINT.with_name(name) for name in ("panel.py", "panel.html", "panel.svg")]
 DOCKERFILE = HERE / "deploy" / "oci" / "Dockerfile"
 TAGS = HERE / "tools" / "oci-image" / "tags.sh"
+CHECKED = TAGS.with_name("checked.sh")
+CI = HERE / ".github" / "workflows" / "ci.yml"
 SCRIPT = HERE / "unifi_opnsense_sync.py"
 SHELLS = ["sh"] + (["/bin/dash"] if os.path.exists("/bin/dash") else [])
 SYS_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
@@ -412,6 +415,96 @@ class TagsTest(unittest.TestCase):
                 self.git("tag", tag)
                 self.assertEqual(self.tags(f"refs/tags/{tag}"),
                                  (1, [], f"tags.sh: {tag} is not vX.Y.Z, vX.Y.Z-beta.N or vX.Y.Z-rc.N."))
+
+
+class CheckedTest(unittest.TestCase):
+    """checked.sh: a version is published only if its commit passed the full check. A stub gh runs its filter with the real jq."""
+
+    FULL = ("Test, lint (Python 3.11)", "Test, lint (Python 3.15)", "Container image")
+    COMMIT = "a" * 40
+    USAGE = "checked.sh: Usage: sh tools/oci-image/checked.sh COMMIT"
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        write_exe(self.tmp / "gh", """#!/bin/sh
+echo "$*" > asked
+[ -e runs.json ] || { echo "HTTP 502" >&2; exit 1; }
+while [ $# -gt 1 ] && [ "$1" != --jq ]; do shift; done
+exec jq -r "$2" runs.json
+""")
+
+    def checked(self, *args: str, shell: str = "sh") -> tuple[int, str]:
+        r = subprocess.run([shell, str(CHECKED), *args], cwd=self.tmp, capture_output=True, text=True, check=False,
+                           env={"PATH": f"{self.tmp}:{SYS_PATH}", "GITHUB_REPOSITORY": "owner/repo"})
+        return r.returncode, (r.stdout + r.stderr).strip()
+
+    def runs(self, *runs: tuple[str, str | None, str]) -> None:
+        """What GitHub has for the commit: each check run's name, how it ended and whose it is."""
+        self.write([{"name": name, "conclusion": end, "app": {"slug": app}} for name, end, app in runs])
+
+    def write(self, runs: list[dict[str, object]]) -> None:
+        (self.tmp / "runs.json").write_text(json.dumps({"total_count": len(runs), "check_runs": runs}))
+
+    def test_passed(self) -> None:
+        # As a release's commit has them: later runs skip what the pull request from dev into stg ran.
+        self.runs(*((name, "skipped", "github-actions") for name in self.FULL),
+                  *((name, "success", "github-actions") for name in (*self.FULL, "From dev into stg")))
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                self.assertEqual(self.checked(self.COMMIT, shell=shell), (0, ""))
+        asked = (self.tmp / "asked").read_text()
+        self.assertIn(f"repos/owner/repo/commits/{self.COMMIT}/check-runs", asked)
+        self.assertIn("--paginate", asked)
+        self.assertNotIn("filter=all", asked)                               # a pass that a re-run overturned doesn't count
+
+    def test_refused(self) -> None:
+        def said(name: str) -> str:
+            return (f'checked.sh: {self.COMMIT} has not passed "{name}", or longer ago than GitHub keeps checks: no image for it. '
+                    "Tag the commit that went from dev into stg.")
+
+        for name in self.FULL:
+            others = [(n, "success", "github-actions") for n in self.FULL if n != name]
+            for what, instead in {
+                "missing": [], "skipped": [(name, "skipped", "github-actions")], "failed": [(name, "failure", "github-actions")],
+                "running": [(name, None, "github-actions")], "another app's": [(name, "success", "other")],
+                "a longer name": [(f"{name} x", "success", "github-actions")],
+            }.items():
+                with self.subTest(name=name, what=what):
+                    self.runs(*others, *instead)
+                    self.assertEqual(self.checked(self.COMMIT), (1, said(name)))
+        self.runs()
+        self.assertEqual(self.checked(self.COMMIT), (1, said(self.FULL[0])))
+
+    def test_usage(self) -> None:
+        self.runs(*((name, "success", "github-actions") for name in self.FULL))
+        for args in (), ("a", "b"), ("",), ("main",), ("../x",):
+            with self.subTest(args=args):
+                self.assertEqual(self.checked(*args), (1, self.USAGE))
+
+    def test_github_fails(self) -> None:
+        self.assertEqual(self.checked(self.COMMIT), (1, f"HTTP 502\nchecked.sh: GitHub didn't say which checks {self.COMMIT} passed."))
+
+    def test_the_workflow(self) -> None:
+        """The names are ci.yml's jobs; its publish job asks for a tag, before it builds, and stops at a refusal."""
+        ci = CI.read_text()
+        python = re.search(r"python: \[(.*)\]", ci)
+        assert python
+        self.assertIn("    name: Test, lint (Python ${{ matrix.python }})\n", ci)
+        self.assertIn("    name: Container image\n", ci)
+        names = [f"Test, lint (Python {v})" for v in re.findall(r'"([\d.]+)"', python[1])]
+        self.assertEqual((*names, "Container image"), self.FULL)
+        publish = ci[ci.index("\n  publish:\n"):]
+        self.assertRegex(publish, r"\n      checks: read\b")
+        self.assertNotIn("continue-on-error", publish)
+        steps = publish.split("\n      - ")[1:]
+        asks = [n for n, step in enumerate(steps) if "checked.sh" in step]
+        builds = [n for n, step in enumerate(steps) if "--push" in step]
+        self.assertEqual((len(asks), len(builds)), (1, 1))
+        self.assertLess(asks[0], builds[0])
+        self.assertRegex(steps[asks[0]], r"\n        if: startsWith\(github\.ref, 'refs/tags/'\)\n")
+        self.assertRegex(steps[asks[0]], r'\n        run: sh tools/oci-image/checked\.sh "\$GITHUB_SHA"\n')
+        self.assertNotRegex(steps[builds[0]], r"(^|\n        )if:")          # always() would build after a refusal
 
 
 @unittest.skipUnless(IMAGE, "UNIFISYNC_TEST_IMAGE names no image")
