@@ -4,3 +4,4 @@
 !deploy/oci/entrypoint.sh
 !deploy/oci/panel.py
 !deploy/oci/panel.html
+!deploy/oci/panel.svg

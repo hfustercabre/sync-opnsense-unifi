@@ -1,4 +1,4 @@
-"""Tests for the container image's web page: deploy/oci/panel.py and panel.html.
+"""Tests for the container image's web page: deploy/oci/panel.py, panel.html and panel.svg.
 
 Most classes run its code in this process, in a temp folder. PanelTest starts the panel as entrypoint.sh does, in a
 temp folder (UNIFISYNC_ROOT), against test_sync.py's fake servers, and talks to it as the page would. The page's own
@@ -29,6 +29,7 @@ import time
 import tomllib
 import types
 import unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import ClassVar
 from unittest import mock
@@ -139,18 +140,28 @@ class Page(unittest.TestCase):
 
     def test_nothing_from_elsewhere(self):
         self.assertEqual(self.text.count("<script"), 1)         # the policy's hash is of this one
-        self.assertNotRegex(self.text, r"<(link|script|img|iframe)[^>]*(src|href)=(?![\"']?data:)")
+        self.assertNotRegex(self.text, r"<(link|script|img|iframe)[^>]*(src|href)=(?!\"/icon\.svg\")")
         self.assertNotRegex(self.text, r"\son\w+=")              # the policy would refuse it
         page, policy = panel.html_page()
         self.assertEqual(page, self.text.encode())
         self.assertEqual(re.sub(r"'sha256-[^']+'", "'sha256'", policy),
-                         "default-src 'none'; script-src 'sha256'; style-src 'unsafe-inline'; connect-src 'self'; img-src data:; "
+                         "default-src 'none'; script-src 'sha256'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self'; "
                          "form-action 'none'; base-uri 'none'; frame-ancestors 'none'")
 
     def test_the_policy_lets_the_pages_own_script_run(self):
         script = self.text.partition("<script>")[2].partition("</script>")[0].encode()
         self.assertTrue(script)
         self.assertIn(f"script-src 'sha256-{base64.b64encode(hashlib.sha256(script).digest()).decode()}';", panel.html_page()[1])
+
+    def test_its_icon(self):
+        self.assertIn('<link rel="icon" type="image/svg+xml" href="/icon.svg">', self.text)
+        icon = ET.fromstring(PANEL.with_name("panel.svg").read_bytes())
+        shapes = [node for node in icon.iter() if node.tag.rpartition("}")[2] in ("path", "rect")]
+        self.assertEqual({node.tag.rpartition("}")[2] for node in icon.iter()}, {"svg", "style", "g", "path", "rect"})
+        # What fetches it for a list of links can leave the style out: each shape has its colours without it too.
+        for shape in shapes:
+            self.assertRegex(shape.get("stroke", ""), r"^#[0-9a-f]{6}$")
+            self.assertRegex(shape.get("fill", ""), r"^(none|#[0-9a-f]{6})$")
 
     @unittest.skipUnless(shutil.which("node"), "needs node")
     def test_what_its_script_does(self):
@@ -2454,7 +2465,7 @@ class Web(Folder):
     def setUp(self):
         super().setUp()
         self.panel = panel.Panel()
-        self.enterContext(mock.patch.multiple(panel.Handler, create=True, panel=self.panel, page=b"<p>page</p>",
+        self.enterContext(mock.patch.multiple(panel.Handler, create=True, panel=self.panel, page=b"<p>page</p>", icon=b"<svg/>",
                                        policy="default-src 'none'"))
 
     def serve(self, dualstack=True):
@@ -2499,7 +2510,7 @@ class Web(Folder):
     def test_every_answer_carries_the_browsers_rules_and_names_no_software(self):
         self.serve()
         for method, path, status in (("GET", "/", 200), ("GET", "/?from=a", 200), ("GET", "/api/state?t=1", 200),
-                                     ("GET", "/nothing", 404), ("POST", "/api/nothing", 401), ("PUT", "/", 501)):
+                                     ("GET", "/icon.svg", 200), ("GET", "/nothing", 404), ("POST", "/api/nothing", 401), ("PUT", "/", 501)):
             with self.subTest(path=path):
                 got, headers, body = self.ask(method, path)
                 self.assertEqual(got, status)
@@ -3436,6 +3447,8 @@ class PanelTest(test_sync.FakeServers):
         self.assertEqual(self.ask("/api/nothing", {})[0], 404)
         self.assertEqual(self.ask("/config/sync.env")[0], 404)
         self.assertEqual(self.ask("/api/pause")[0], 404)         # never by GET
+        self.assertEqual(self.ask("/icon.svg"), (200, PANEL.with_name("panel.svg").read_text()))
+        self.assertEqual(self.headers["Content-Type"], "image/svg+xml")     # nosniff: under another name it isn't drawn
         status, page = self.ask("/")
         self.assertEqual((status, page), (200, Page.text))
         self.assertEqual((self.headers["X-Frame-Options"], self.headers["Cache-Control"]), ("DENY", "no-store"))

@@ -1489,6 +1489,7 @@ def public_name(origin: str) -> bool:
 class Handler(http.server.BaseHTTPRequestHandler):
     panel: ClassVar[Panel]
     page: ClassVar[bytes]
+    icon: ClassVar[bytes]
     policy: ClassVar[str]
     timeout = 30                                    # seconds without a byte: the connection ends
     server_version, sys_version = "panel", ""
@@ -1533,6 +1534,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         path = self.path.partition("?")[0]
         if path == "/":
             self._send(200, self.page, "text/html; charset=utf-8")
+        elif path == "/icon.svg":                   # without signing in, as the page: it says nothing
+            self._send(200, self.icon, "image/svg+xml")
         elif path == "/api/state":
             self._json(200, self.panel.state(self._signed_in()))
         else:
@@ -1730,7 +1733,7 @@ def html_page() -> tuple[bytes, str]:
     script = page.partition(b"<script>")[2].partition(b"</script>")[0]
     digest = base64.b64encode(hashlib.sha256(script).digest()).decode()
     return page, (f"default-src 'none'; script-src 'sha256-{digest}'; style-src 'unsafe-inline'; connect-src 'self'; "
-                  "img-src data:; form-action 'none'; base-uri 'none'; frame-ancestors 'none'")
+                  "img-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'")
 
 
 def main(argv: list[str]) -> int:
@@ -1772,6 +1775,7 @@ def main(argv: list[str]) -> int:
             context = load_pair()
         Handler.panel = panel
         Handler.page, Handler.policy = html_page()
+        Handler.icon = (HERE / "panel.svg").read_bytes()
         try:
             server = Server(int(port), context)
         except OSError as err:

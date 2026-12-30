@@ -25,7 +25,7 @@ import test_sync
 
 HERE = Path(__file__).resolve().parent
 ENTRYPOINT = HERE / "deploy" / "oci" / "entrypoint.sh"
-PANEL = [ENTRYPOINT.with_name(name) for name in ("panel.py", "panel.html")]
+PANEL = [ENTRYPOINT.with_name(name) for name in ("panel.py", "panel.html", "panel.svg")]
 DOCKERFILE = HERE / "deploy" / "oci" / "Dockerfile"
 TAGS = HERE / "tools" / "oci-image" / "tags.sh"
 SCRIPT = HERE / "unifi_opnsense_sync.py"
@@ -331,7 +331,7 @@ class FilesTest(unittest.TestCase):
         rules = [line for line in ignore if not line.startswith("#")]
         copies = re.findall(r"^COPY (.*)$", DOCKERFILE.read_text(), re.MULTILINE)
         self.assertEqual(copies, ["--chmod=0755 unifi_opnsense_sync.py deploy/oci/entrypoint.sh "
-                                  + "deploy/oci/panel.py deploy/oci/panel.html /app/"])
+                                  + "deploy/oci/panel.py deploy/oci/panel.html deploy/oci/panel.svg /app/"])
         self.assertEqual(rules, ["*", *(f"!{path}" for path in copies[0].split()[1:-1])])
         self.assertNotRegex(DOCKERFILE.read_text(), r"(?m)^(RUN|ADD) ")     # RUN: emulation for the other processor
 
@@ -449,7 +449,7 @@ class ImageTest(test_sync.FakeServers):
 
     def test_what_is_in_it(self) -> None:
         self.assertEqual(self.once("-c", "id -u; ls -A /app; ls -A /config", options=("--entrypoint", "sh")).split(),
-                         ["65534", "entrypoint.sh", "panel.html", "panel.py", SCRIPT.name])
+                         ["65534", "entrypoint.sh", "panel.html", "panel.py", "panel.svg", SCRIPT.name])
         for path in SCRIPT, ENTRYPOINT, *PANEL:
             self.assertEqual(self.once(f"/app/{path.name}", options=("--entrypoint", "cat")), path.read_text().strip())
         self.assertRegex(self.once("--version"), r"^unifi-opnsense-sync \d")
