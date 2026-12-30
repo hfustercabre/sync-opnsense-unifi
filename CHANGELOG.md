@@ -5,6 +5,8 @@ versions: [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-30
+
 ### Changed
 
 - Panel: the icon has no outline any more, and its drawing is bigger, with thinner lines, simpler links
@@ -637,7 +639,8 @@ First release. Tested against fake servers only, not yet against a real OPNsense
 - `install.sh`: installs a release, checked against `SHA256SUMS`, as an LXC systemd timer, a
   Docker Compose service, or an OPNsense cron job.
 
-[Unreleased]: https://github.com/hfustercabre/sync-opnsense-unifi/compare/v0.7.1...HEAD
+[Unreleased]: https://github.com/hfustercabre/sync-opnsense-unifi/compare/v0.7.2...HEAD
+[0.7.2]: https://github.com/hfustercabre/sync-opnsense-unifi/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/hfustercabre/sync-opnsense-unifi/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/hfustercabre/sync-opnsense-unifi/compare/v0.6.2...v0.7.0
 [0.6.2]: https://github.com/hfustercabre/sync-opnsense-unifi/compare/v0.6.1...v0.6.2
