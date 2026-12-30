@@ -57,5 +57,5 @@ that never connected. Both count toward `max_deletes`.
 
 ## The old direction
 
-The first version copied names from UniFi to OPNsense and reserved each device's current address. That is still in the code
-as `names.direction = "unifi_to_opnsense"`, kept for a future two-way mode.
+An older direction copies names from UniFi to OPNsense and reserves each device's current address. It is still in the code as
+`names.direction = "unifi_to_opnsense"`, kept for a future two-way mode.

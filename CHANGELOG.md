@@ -5,13 +5,19 @@ versions: [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-30
+
 ### Changed
 
 - The name shown is now Sync OPNsense & UniFi, in the README and the panel. Commands, folders, services and the image keep
   theirs.
 - A shorter README; the details are in `docs/`.
-- In the repository, the script is now `src/unifi_opnsense_sync.py`. If you run it from a git clone, change your command.
-  Installed copies and the container image need nothing.
+- In the repository, the script is now in `src/`, the tests in `tests/`.
+
+### Updating
+
+- If you run it from a git clone, change your command: the script is now `src/unifi_opnsense_sync.py`. Installed copies and
+  the container image need nothing.
 
 ## [0.7.0] - 2026-12-30
 
@@ -626,7 +632,8 @@ First release. Tested against fake servers only, not yet against a real OPNsense
 - `install.sh`: installs a release, checked against `SHA256SUMS`, as an LXC systemd timer, a
   Docker Compose service, or an OPNsense cron job.
 
-[Unreleased]: https://github.com/hfustercabre/sync-opnsense-unifi/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/hfustercabre/sync-opnsense-unifi/compare/v0.7.1...HEAD
+[0.7.1]: https://github.com/hfustercabre/sync-opnsense-unifi/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/hfustercabre/sync-opnsense-unifi/compare/v0.6.2...v0.7.0
 [0.6.2]: https://github.com/hfustercabre/sync-opnsense-unifi/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/hfustercabre/sync-opnsense-unifi/compare/v0.6.0...v0.6.1
