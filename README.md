@@ -30,7 +30,8 @@ aliases has only been tested against a fake one. Take a backup before you let it
 - **OPNsense** with **Dnsmasq** as its DHCP server (the default since 25.7), and an API key for it.
 - **UniFi Network** on UniFi OS Server or a UniFi console, with an API key. A self-hosted Network Application works too,
   with a username and password and [a few features less](docs/requirements.md#self-hosted-network-application).
-- Something that is always on to run it: a Docker or Linux machine, an LXC container, or OPNsense itself.
+- Something that is always on to run it: a Docker or Linux machine, an LXC container, or OPNsense itself. Without Docker or
+  the container image, it needs Python 3.11 or later.
 
 [Requirements and keys](docs/requirements.md) says how to make both keys and which rights they need. Look there too if a
 run ends with "the answer was cut off".
@@ -66,6 +67,8 @@ On the machine that will run it, as root for `lxc` and `opnsense`:
 curl -fsSLO https://github.com/hfustercabre/sync-opnsense-unifi/releases/latest/download/install.sh
 sh install.sh lxc          # or: docker, opnsense
 ```
+
+No curl? [Installer](docs/install.md) has the same with `wget` and `fetch`.
 
 It asks for the addresses and keys, tests each sign-in as you go, and finishes with a dry run. If its check passes, it
 starts the 10-minute runs, still as dry runs. Its last lines say how to run one now, where the logs are and how to switch

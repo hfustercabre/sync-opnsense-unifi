@@ -51,7 +51,8 @@ Runs stay dry runs, which only log what they would do, until `sync.env` has `SYN
 | `docker` | the `--dir` folder | Compose, the official `python:3.15-slim` image as user `nobody` | `docker compose logs -f` |
 | `opnsense` | `/usr/local/etc/unifi-opnsense-sync/`, a configd action, a cron hook in `/usr/local/etc/inc/plugins.inc.d/unifisync.inc` | cron, as user `nobody` (after reading `sync.env` as root) | System → Log Files → General, filter `unifi-opnsense-sync` |
 
-The files the installer uses are in [`deploy/`](../deploy/), if you'd rather install by hand.
+To install by hand, take the script from [`src/`](../src/), `config.example.toml` from the repository's top folder and the
+rest from [`deploy/`](../deploy/).
 
 ## Notes for Docker
 
