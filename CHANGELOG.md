@@ -5,6 +5,10 @@ versions: [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Panel: an icon, for the browser's tab and for pages that list your services (`/icon.svg`, readable without signing in).
+
 ## [0.6.2] - 2026-12-29
 
 ### Changed

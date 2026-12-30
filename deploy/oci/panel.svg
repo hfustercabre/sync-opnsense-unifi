@@ -1,0 +1,17 @@
+<!-- The panel's icon: two devices kept in step, in OPNsense's orange and UniFi's blue. The outline follows the browser's
+     theme; without the style (a page that fetches the icon can drop it) the colours on the shapes count.
+     Technologies: svg. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <style>.outline{stroke:#8593a0} @media (prefers-color-scheme:dark){.outline{stroke:#b4c0ca}}</style>
+  <rect class="outline" x=".5" y=".5" width="31" height="31" rx="6.5" fill="none" stroke="#b4c0ca"/>
+  <rect x="5.3" y="5.3" width="9" height="9" rx="1.8" fill="none" stroke="#e44a20" stroke-width="3"/>
+  <rect x="17.7" y="17.7" width="9" height="9" rx="1.8" fill="none" stroke="#006fff" stroke-width="3"/>
+  <g stroke-width="3" stroke-linecap="round">
+    <path fill="none" stroke="#8593a0" d="M19.1 5.3h2.8a2 2 0 0 1 2 2v2.4"/>
+    <path fill="none" stroke="#8593a0" d="M12.9 26.7h-2.8a2 2 0 0 1-2-2v-2.4"/>
+  </g>
+  <g stroke-width="1.6" stroke-linejoin="round">
+    <path fill="#8593a0" stroke="#8593a0" d="M20.4 9.7h7l-3.5 3.9z"/>
+    <path fill="#8593a0" stroke="#8593a0" d="M11.6 22.3h-7l3.5-3.9z"/>
+  </g>
+</svg>
