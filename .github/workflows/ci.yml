@@ -79,10 +79,10 @@ jobs:
         # Every package pinned and hashed, wheels only.
         run: >-
           python -m pip install --disable-pip-version-check --require-hashes
-          --only-binary=:all: -r requirements-ci.txt
+          --only-binary=:all: -r tests/requirements-ci.txt
 
       - name: Test
-        run: python -m unittest -v test_sync.py test_install.py test_image.py test_panel.py test_properties.py
+        run: python -m unittest discover -v -s tests
 
       - name: Shell scripts
         # Both preinstalled on ubuntu-24.04.
@@ -107,7 +107,7 @@ jobs:
         run: ruff check --no-cache .
 
       - name: Types
-        run: mypy --no-incremental --cache-dir=/dev/null unifi_opnsense_sync.py deploy/oci/panel.py
+        run: mypy --no-incremental --cache-dir=/dev/null src/unifi_opnsense_sync.py src/panel/panel.py
 
   image:
     name: Container image
@@ -133,7 +133,7 @@ jobs:
         # The runner's own Python: the tests need no package.
         env:
           UNIFISYNC_TEST_IMAGE: unifi-opnsense-sync:test
-        run: python3 -m unittest -v test_image.ImageTest
+        run: python3 -m unittest discover -v -s tests -p test_image.py -k ImageTest
 
   publish:
     name: Publish the image

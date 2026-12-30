@@ -1,6 +1,6 @@
 """Tests: pure planning logic, plus end-to-end runs against fake OPNsense, UniFi and alert servers.
 
-Run with:  python3 -m unittest -v test_sync.py
+Run with:  python3 -m unittest discover -v -s tests -p test_sync.py
 """
 import ast
 import base64
@@ -32,6 +32,9 @@ from typing import ClassVar
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SRC = os.path.join(ROOT, "src")
+sys.path.insert(0, SRC)
 import unifi_opnsense_sync as s
 
 WAITS = s.BUSY_RETRY, s.SETTLE
@@ -3262,7 +3265,7 @@ class EndToEnd(FakeServers):
     def test_main_output_keeps_its_order_through_a_pipe(self):
         # Under systemd and run.sh stdout is a pipe: the plan lines must not come after the error.
         cfg = dict(self.cfg, unifi=dict(self.cfg["unifi"], url="http://127.0.0.1:9"))
-        script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "unifi_opnsense_sync.py")
+        script = os.path.join(SRC, "unifi_opnsense_sync.py")
         env = {k: v for k, v in os.environ.items() if k != "PYTHONUNBUFFERED"}
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "config.toml")
@@ -3279,7 +3282,7 @@ class EndToEnd(FakeServers):
 
     def test_exit_status_kept_when_the_output_is_gone(self):
         # run.sh's logger gone: Python's flush at exit must not turn main's status into 120.
-        script = os.path.dirname(os.path.abspath(__file__))
+        script = SRC
         said = ("import sys; sys.path.insert(0, sys.argv[1]); import unifi_opnsense_sync as s; "
                 "sys.stdout.reconfigure(line_buffering=True); s.say('applying: x'); sys.exit(int(sys.argv[2]))")
         cfg = dict(self.cfg, unifi=dict(self.cfg["unifi"], url="http://127.0.0.1:9"))
@@ -4697,7 +4700,7 @@ class Check(FakeServers):
                     rc, out, err = self.run_main(dict(self.cfg, **change), *args)
                     self.assertEqual(rc, 1, out + err)
                     self.assertEqual(err, f"error: config: {text}\n")
-        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.example.toml"), "rb") as f:
+        with open(os.path.join(ROOT, "config.example.toml"), "rb") as f:
             example = tomllib.load(f)
         example["unifi"].update(username="u", password="p", unifi_os="auto")
         example["alerts"].update(ntfy_url="https://ntfy.sh/t", ntfy_token="t", healthchecks_url="https://hc/x")
@@ -5254,7 +5257,7 @@ class Robustness(FakeServers):
                 self.assertIn(f"error: {text}", err)
         for value in (True, False, "auto"):
             s.check_config(dict(self.cfg, unifi=dict(self.cfg["unifi"], unifi_os=value)))
-        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.example.toml"), "rb") as f:
+        with open(os.path.join(ROOT, "config.example.toml"), "rb") as f:
             example = tomllib.load(f)
         s.check_config(example)                                    # the documented config passes
         s.check_settings(example, list(s.JOBS))
@@ -7383,7 +7386,7 @@ class ConfigText(FakeServers):
         return s.config_text(dict(self.answers, opn_url=self.cfg["opnsense"]["url"], unifi_url=self.u_url))
 
     def test_has_every_key_and_value_of_the_example(self):
-        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.example.toml"), "rb") as f:
+        with open(os.path.join(ROOT, "config.example.toml"), "rb") as f:
             example = tomllib.load(f)
         text = tomllib.loads(self.text())
         self.assertEqual(example.keys() - text.keys(), set())
@@ -7458,7 +7461,7 @@ class ConfigKeys(FakeServers):
         return sorted(keys)
 
     def test_example_and_setup_write_exactly_the_table_keys(self):
-        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.example.toml")) as f:
+        with open(os.path.join(ROOT, "config.example.toml")) as f:
             text = f.read()
         self.assertEqual(self.file_keys(text), sorted(s.CONFIG_KEYS))
         self.assertIs(tomllib.loads(text)["names"]["clear_names"], False)
@@ -12433,7 +12436,7 @@ class Version(unittest.TestCase):
 
     def test_version_without_docstrings(self):
         # python -OO (PYTHONOPTIMIZE=2 in sync.env reaches the runs) drops __doc__.
-        script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "unifi_opnsense_sync.py")
+        script = os.path.join(SRC, "unifi_opnsense_sync.py")
         r = subprocess.run([sys.executable, "-B", "-OO", script, "--version"], capture_output=True, text=True,
                            timeout=60, check=False)
         self.assertEqual((r.returncode, r.stdout.strip()), (0, f"unifi-opnsense-sync {s.__version__}"), r.stderr)

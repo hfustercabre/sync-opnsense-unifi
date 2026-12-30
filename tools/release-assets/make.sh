@@ -20,7 +20,7 @@ main() {
 
     set -- \
         deploy/install.sh \
-        unifi_opnsense_sync.py \
+        src/unifi_opnsense_sync.py \
         config.example.toml \
         deploy/sync.env.example \
         deploy/lxc/unifi-opnsense-sync.service \
@@ -37,7 +37,7 @@ main() {
         [ -z "$dirty" ] || die "Uncommitted changes (git status)."
         at=$(git -C "$repo" rev-parse -q --verify "refs/tags/$tag^{commit}") || die "No tag $tag."
         [ "$(git -C "$repo" rev-parse HEAD)" = "$at" ] || die "HEAD is not at $tag."
-        version=$(sed -n 's/^__version__ = "\([^"]*\)".*/\1/p' "$repo/unifi_opnsense_sync.py")
+        version=$(sed -n 's/^__version__ = "\([^"]*\)".*/\1/p' "$repo/src/unifi_opnsense_sync.py")
         [ "v$version" = "$tag" ] || die "__version__ is $version, not ${tag#v}."
     fi
 

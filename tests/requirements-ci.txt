@@ -1,5 +1,5 @@
 # The checkers CI installs (ruff, mypy), Hypothesis for test_properties.py
-# and everything they need, pinned and hashed: pip install --require-hashes -r requirements-ci.txt.
+# and everything they need, pinned and hashed: pip install --require-hashes -r tests/requirements-ci.txt.
 # Hashes: at least the Linux x86_64 wheels for Python 3.11 and 3.15 (CI's
 # matrix); Dependabot's monthly updates list every file of a release. ruff
 # and mypy are bumped by hand.

@@ -1,5 +1,5 @@
-// Runs the script of deploy/oci/panel.html in node, on a small stand-in for the browser's page and with canned answers
-// of the panel. test_panel.py starts it: node test_panel.js deploy/oci/panel.html
+// Runs the script of src/panel/panel.html in node, on a small stand-in for the browser's page and with canned answers
+// of the panel. test_panel.py starts it: node tests/test_panel.js src/panel/panel.html
 "use strict";
 const assert = require("node:assert"), fs = require("node:fs");
 const src = fs.readFileSync(process.argv[2], "utf8").split("<script>")[1].split("</script>")[0];

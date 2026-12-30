@@ -14,4 +14,4 @@ sh tools/oci-image/tags.sh refs/tags/vX.Y.Z
 GITHUB_REPOSITORY=OWNER/REPO sh tools/oci-image/checked.sh COMMIT
 ```
 
-The image itself: `deploy/oci/`. Technologies: sh, github.
+The image itself: `deploy/oci/`; its panel: `src/panel/`. Technologies: sh, github.

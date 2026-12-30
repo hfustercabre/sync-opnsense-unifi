@@ -21,9 +21,9 @@ import time
 import unittest
 from pathlib import Path
 
-HERE = Path(__file__).resolve().parent
-INSTALL = HERE / "deploy" / "install.sh"
-MAKE = HERE / "tools" / "release-assets" / "make.sh"
+ROOT = Path(__file__).resolve().parent.parent
+INSTALL = ROOT / "deploy" / "install.sh"
+MAKE = ROOT / "tools" / "release-assets" / "make.sh"
 SHELLS = ["sh"] + (["/bin/dash"] if os.path.exists("/bin/dash") else [])
 SYS_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 TAG, OLD_TAG, BAD_TAG, NOSUM_TAG = "v9.9.9", "v1.2.3", "v6.6.6", "v5.5.5"
@@ -197,7 +197,7 @@ def copy_release(src: Path, dst: Path, line: str) -> None:
 
 def compose_command() -> str:
     """compose.yaml's loop, as the container's shell gets it."""
-    lines = (HERE / "deploy/docker/compose.yaml").read_text().splitlines()
+    lines = (ROOT / "deploy/docker/compose.yaml").read_text().splitlines()
     return lines[lines.index("      - -c") + 1].removeprefix("      - ").replace("$$", "$")
 
 
@@ -395,7 +395,7 @@ class InstallTest(unittest.TestCase):
                                   ("etc/unifi-opnsense-sync", 0o755)]:
                     self.assertEqual(self.mode(rel), mode, rel)
                 self.assertEqual((self.root / app).read_bytes(),
-                                 (HERE / "unifi_opnsense_sync.py").read_bytes())
+                                 (ROOT / "src/unifi_opnsense_sync.py").read_bytes())
                 self.assertFalse((self.root / "etc/unifi-opnsense-sync/config.toml").exists())
                 calls = self.calls()
                 self.assertEqual(calls[0], "useradd --system --no-create-home "
@@ -803,7 +803,7 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(victim.read_text(), "mine\n")
         script = d / "unifi_opnsense_sync.py"
         self.assertFalse(script.is_symlink())
-        self.assertEqual(script.read_bytes(), (HERE / "unifi_opnsense_sync.py").read_bytes())
+        self.assertEqual(script.read_bytes(), (ROOT / "src/unifi_opnsense_sync.py").read_bytes())
 
     def test_a_folder_where_a_file_goes_stops(self) -> None:
         # Docker makes a folder for a missing bind-mount source: mv would put the file inside it.
@@ -908,7 +908,7 @@ class InstallTest(unittest.TestCase):
                 r = self.run_install("docker", "--dir", str(d), shell=shell)
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertEqual((d / "compose.yaml.bak").read_text(), "my edits\n")
-                self.assertEqual((d / "compose.yaml").read_bytes(), (HERE / "deploy/docker/compose.yaml").read_bytes())
+                self.assertEqual((d / "compose.yaml").read_bytes(), (ROOT / "deploy/docker/compose.yaml").read_bytes())
                 self.assertIn(f"+ mv -f {d}/compose.yaml {d}/compose.yaml.bak\n", r.stdout)
                 (d / "compose.yaml.bak").write_text("older\n")              # unchanged: no new backup
                 (d / "compose.override.yaml").write_text("services: {}\n")
@@ -1164,7 +1164,7 @@ class InstallTest(unittest.TestCase):
             self.skipTest(f"no en_US.ISO8859-1 locale here (stdout: {enc})")
         envf = self.tmp / "sync.env"
         envf.write_text("SYNC_ARGS=\u2014apply\n", encoding="utf-8")
-        r = subprocess.run([*py, code[1], str(HERE), str(envf)],
+        r = subprocess.run([*py, code[1], str(ROOT / "src"), str(envf)],
                            env=env, capture_output=True, check=False)
         self.assertEqual(r.returncode, 3, r.stderr)
         self.assertEqual(r.stdout, b"unrecognized arguments: \\u2014apply\n")
@@ -1233,7 +1233,7 @@ class InstallTest(unittest.TestCase):
                 r = self.run_install("opnsense", shell=shell)
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertEqual(self.mode("usr/local/etc/inc/plugins.inc.d/unifisync.inc"), 0o644)
-                self.assertEqual(inc.read_bytes(), (HERE / "deploy/opnsense/unifisync.inc").read_bytes())
+                self.assertEqual(inc.read_bytes(), (ROOT / "deploy/opnsense/unifisync.inc").read_bytes())
                 calls = self.calls()
                 self.assertIn("--check -c", calls[-4])
                 self.assertIn(str(inc), calls[-3])
@@ -1389,7 +1389,7 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn(f"Release {TAG}", r.stdout)
         self.assertEqual((self.root / "opt/unifi-opnsense-sync/unifi_opnsense_sync.py").read_bytes(),
-                         (HERE / "unifi_opnsense_sync.py").read_bytes())
+                         (ROOT / "src/unifi_opnsense_sync.py").read_bytes())
 
     def test_busybox_wget_finds_the_latest_release(self) -> None:
         # No --max-redirect: it follows the redirect; the tag comes from the first Location line.
@@ -1400,7 +1400,7 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn(f"Release {TAG}", r.stdout)
         self.assertEqual((self.root / "opt/unifi-opnsense-sync/unifi_opnsense_sync.py").read_bytes(),
-                         (HERE / "unifi_opnsense_sync.py").read_bytes())
+                         (ROOT / "src/unifi_opnsense_sync.py").read_bytes())
         # One that doesn't check certificates: refused before anything is installed, with or without --release.
         for args in ((), ("--release", TAG)):
             with self.subTest(args=args):
@@ -1516,7 +1516,7 @@ class InstallTest(unittest.TestCase):
         timeout that runs it, or ends it as timeout(1) does at the time limit (timed_out)."""
         app = self.tmp / "app"
         app.mkdir(exist_ok=True)
-        shutil.copy(HERE / "unifi_opnsense_sync.py", app)
+        shutil.copy(ROOT / "src/unifi_opnsense_sync.py", app)
         (app / "sync.env").write_text(env_file)
         py, logger = self.tmp / "py", self.tmp / "logger"
         write_exe(py, f'#!/bin/sh\ncase $1 in -I) exec "{sys.executable}" "$@";; esac\n'
@@ -1528,7 +1528,7 @@ class InstallTest(unittest.TestCase):
                          'shift 4\nexec "$@"\n')
         timeout = self.tmp / "timeout"
         write_exe(timeout, '#!/bin/sh\n[ -z "$STUB_TIMED_OUT" ] || exit 124\nshift 3\nexec "$@"\n')
-        text = (HERE / "deploy/opnsense/run.sh").read_text()
+        text = (ROOT / "deploy/opnsense/run.sh").read_text()
         for real, fake in (("/usr/local/etc/unifi-opnsense-sync", app), ("/usr/local/bin/python3", py),
                            ("/usr/bin/logger", logger), ("/usr/bin/lockf", lockf),
                            ("/usr/bin/timeout", timeout)):
@@ -1678,7 +1678,7 @@ class InstallTest(unittest.TestCase):
                 proc.wait(timeout=10)
                 self.assertLess(time.monotonic() - started, 3)
         # Time for a run's reloads, after the TERM.
-        self.assertIn("    stop_grace_period: 90s\n", (HERE / "deploy/docker/compose.yaml").read_text())
+        self.assertIn("    stop_grace_period: 90s\n", (ROOT / "deploy/docker/compose.yaml").read_text())
 
     def test_docker_run_is_stopped_after_5_minutes(self) -> None:
         # A hung run would hold the loop for good: no later run, no alert. Stopped as on LXC and OPNsense.
@@ -1729,15 +1729,15 @@ class InstallTest(unittest.TestCase):
 
     def test_compose_shows_how_to_mount_a_ca_file(self) -> None:
         # Only the script and config.toml are in the container: a verify_tls CA file needs its own mount.
-        compose = (HERE / "deploy/docker/compose.yaml").read_text()
+        compose = (ROOT / "deploy/docker/compose.yaml").read_text()
         self.assertIn("      # - ./ca.pem:/app/ca.pem:ro          # uncomment when ca.pem is here (install.sh does it)\n",
                       compose)
-        self.assertIn("Docker: a `verify_tls` CA file goes next to `compose.yaml` as `ca.pem`",
-                      (HERE / "README.md").read_text())
+        self.assertIn("A CA file for `verify_tls` goes next to `compose.yaml` as `ca.pem`",
+                      (ROOT / "docs/install.md").read_text())
 
-    def test_readme_says_to_restart_after_a_config_change(self) -> None:
-        self.assertIn("- Docker: after changing `config.toml`, run `docker compose restart`",
-                      (HERE / "README.md").read_text())
+    def test_docs_say_to_restart_after_a_config_change(self) -> None:
+        self.assertIn("- After changing `config.toml`, run `docker compose restart`",
+                      (ROOT / "docs/install.md").read_text())
 
     def test_docker_mounts_a_ca_file_on_every_install(self) -> None:
         # The installer replaces compose.yaml on each update: it turns the mount on itself.
@@ -1815,7 +1815,7 @@ class InstallTest(unittest.TestCase):
                 self.assertNotIn("ca.pem", (d / "compose.yaml").read_text())
 
     def test_unit_is_sandboxed(self) -> None:
-        unit = (HERE / "deploy/lxc/unifi-opnsense-sync.service").read_text().splitlines()
+        unit = (ROOT / "deploy/lxc/unifi-opnsense-sync.service").read_text().splitlines()
         for line in ("NoNewPrivileges=yes", "ProtectSystem=strict", "ProtectHome=yes", "PrivateTmp=yes",
                      "PrivateDevices=yes", "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX",
                      "CapabilityBoundingSet="):
@@ -1845,10 +1845,11 @@ class InstallTest(unittest.TestCase):
     def test_make_ignores_cdpath(self) -> None:
         # An exported CDPATH would send make.sh's cd commands to its folders (and print their names).
         repo, decoy = self.tmp / "repo", self.tmp / "decoy"
-        shutil.copytree(HERE / "deploy", repo / "deploy")
-        shutil.copytree(HERE / "tools", repo / "tools")
-        for name in ("unifi_opnsense_sync.py", "config.example.toml"):
-            shutil.copy(HERE / name, repo / name)
+        shutil.copytree(ROOT / "deploy", repo / "deploy")
+        shutil.copytree(ROOT / "tools", repo / "tools")
+        (repo / "src").mkdir()
+        for name in ("src/unifi_opnsense_sync.py", "config.example.toml"):
+            shutil.copy(ROOT / name, repo / name)
         (decoy / "tools/release-assets").mkdir(parents=True)
         (decoy / "out").mkdir()
         r = subprocess.run(["sh", "tools/release-assets/make.sh", "out"], check=False, capture_output=True,
@@ -1862,14 +1863,14 @@ class InstallTest(unittest.TestCase):
     def test_make_packs_only_the_tag(self) -> None:
         # A copy of the shipped files in a git repo, tagged v<__version__>.
         repo = self.tmp / "repo"
-        for src in ("tools/release-assets/make.sh", "deploy/install.sh", "unifi_opnsense_sync.py",
+        for src in ("tools/release-assets/make.sh", "deploy/install.sh", "src/unifi_opnsense_sync.py",
                     "config.example.toml", "deploy/sync.env.example",
                     "deploy/lxc/unifi-opnsense-sync.service",
                     "deploy/lxc/unifi-opnsense-sync.timer", "deploy/docker/compose.yaml",
                     "deploy/opnsense/actions_unifisync.conf", "deploy/opnsense/run.sh",
                     "deploy/opnsense/unifisync.inc"):
             (repo / src).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy(HERE / src, repo / src)
+            shutil.copy(ROOT / src, repo / src)
         # No inherited GIT_DIR and the like (a hook's): git must act on this repo only.
         env = {**{k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
                "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
@@ -1889,7 +1890,7 @@ class InstallTest(unittest.TestCase):
             self.assertEqual(out.exists(), r.returncode == 0, r.stderr)
             return r
 
-        script = (repo / "unifi_opnsense_sync.py").read_text()
+        script = (repo / "src/unifi_opnsense_sync.py").read_text()
         version = script.split('__version__ = "', 1)[1].split('"', 1)[0]
         tag = f"v{version}"
         git("init", "-q")
@@ -1930,7 +1931,7 @@ class InstallTest(unittest.TestCase):
             self.assertIn(f"HEAD is not at {tag}.", r.stderr)
 
     def test_unifisync_inc(self) -> None:
-        inc = HERE / "deploy/opnsense/unifisync.inc"
+        inc = ROOT / "deploy/opnsense/unifisync.inc"
         text = inc.read_text()
         self.assertTrue(text.startswith("<?php\n"))
         self.assertIn("function unifisync_cron()", text)
@@ -1944,7 +1945,7 @@ class InstallTest(unittest.TestCase):
             if os.environ.get("CI") == "true":
                 self.fail("no php in CI")
             self.skipTest("no php")
-        inc = HERE / "deploy/opnsense/unifisync.inc"
+        inc = ROOT / "deploy/opnsense/unifisync.inc"
         r = subprocess.run([php, "-l", str(inc)], check=False, capture_output=True, text=True, timeout=30)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 

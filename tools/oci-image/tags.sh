@@ -40,7 +40,7 @@ main() {
     at=$(git rev-parse -q --verify "refs/tags/$tag^{commit}") || die "No tag $tag."
     [ "$(git rev-parse HEAD)" = "$at" ] || die "HEAD is not at $tag."
     git merge-base --is-ancestor "$at" "refs/remotes/origin/$branch" || die "$tag is not on $branch."
-    version=$(sed -n 's/^__version__ = "\([^"]*\)".*/\1/p' unifi_opnsense_sync.py)
+    version=$(sed -n 's/^__version__ = "\([^"]*\)".*/\1/p' src/unifi_opnsense_sync.py)
     [ "v$version" = "$tag" ] || die "__version__ is $version, not ${tag#v}."
 
     echo "$version"

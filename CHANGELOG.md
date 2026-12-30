@@ -5,6 +5,14 @@ versions: [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- The name shown is now Sync OPNsense & UniFi, in the README and the panel. Commands, folders, services and the image keep
+  theirs.
+- A shorter README; the details are in `docs/`.
+- In the repository, the script is now `src/unifi_opnsense_sync.py`. If you run it from a git clone, change your command.
+  Installed copies and the container image need nothing.
+
 ## [0.7.0] - 2026-12-30
 
 ### Added
