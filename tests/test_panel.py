@@ -163,7 +163,7 @@ class Page(unittest.TestCase):
         self.assertIn('<link rel="icon" type="image/svg+xml" href="/icon.svg">', self.text)
         icon = ET.fromstring(PANEL.with_name("panel.svg").read_bytes())
         shapes = [node for node in icon.iter() if node.tag.rpartition("}")[2] in ("path", "rect")]
-        self.assertEqual({node.tag.rpartition("}")[2] for node in icon.iter()}, {"svg", "style", "g", "path", "rect"})
+        self.assertEqual({node.tag.rpartition("}")[2] for node in icon.iter()}, {"svg", "g", "path", "rect"})
         # What fetches it for a list of links can leave the style out: each shape has its colours without it too.
         for shape in shapes:
             self.assertRegex(shape.get("stroke", ""), r"^#[0-9a-f]{6}$")
