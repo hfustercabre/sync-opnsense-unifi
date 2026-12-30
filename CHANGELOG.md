@@ -5,6 +5,8 @@ versions: [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-30
+
 ### Added
 
 - Panel: an icon, for the browser's tab and for pages that list your services (`/icon.svg`, readable without signing in).
@@ -616,7 +618,9 @@ First release. Tested against fake servers only, not yet against a real OPNsense
 - `install.sh`: installs a release, checked against `SHA256SUMS`, as an LXC systemd timer, a
   Docker Compose service, or an OPNsense cron job.
 
-[Unreleased]: https://github.com/hfustercabre/sync-opnsense-unifi/compare/v0.6.1...HEAD
+[Unreleased]: https://github.com/hfustercabre/sync-opnsense-unifi/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/hfustercabre/sync-opnsense-unifi/compare/v0.6.2...v0.7.0
+[0.6.2]: https://github.com/hfustercabre/sync-opnsense-unifi/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/hfustercabre/sync-opnsense-unifi/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/hfustercabre/sync-opnsense-unifi/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/hfustercabre/sync-opnsense-unifi/compare/v0.4.1...v0.5.0
