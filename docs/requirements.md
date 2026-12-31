@@ -16,12 +16,12 @@ You need OPNsense, a UniFi Network server and an account on each for the sync to
    - **Services: Dnsmasq DNS/DHCP: Settings**
    - **Interfaces: VLAN**
    - **Firewall: Alias: Edit**, only if you switch on the `aliases` job
-   - **System: Deny config write**, only if you don't
+   - **System: Deny config write**, only if you don't, and don't use two-way names either
 3. Under **API keys**, press **+**.
 
-With `aliases` off, the sync only reads OPNsense, and *Deny config write* makes sure of it. Take that privilege away
-before you switch on `aliases` or the [old names direction](names.md#the-old-direction): `--check` can't see it, and each
-change would fail with HTTP 500.
+By default the sync only reads OPNsense, and *Deny config write* makes sure of it. Take that privilege away before you
+switch on `aliases`, [two-way names](names.md#both-ways) or the [old names direction](names.md#the-old-direction): `--check`
+can't see it, and each change would fail with HTTP 500.
 
 If the privileges come from a group with **Source Networks**, they count only from those networks.
 

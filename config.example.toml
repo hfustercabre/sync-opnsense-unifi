@@ -38,12 +38,15 @@ delete_unused = false                # true: delete a UniFi network OPNsense no 
 [names]                              # device names
 enabled = true
 direction = "opnsense_to_unifi"      # "opnsense_to_unifi" = OPNsense owns the names (Hosts entries -> UniFi client names)
-                                     # "unifi_to_opnsense" = the old direction; "both" is not built yet
+                                     # "both" = a new name in UniFi goes to OPNsense too (docs/names.md)
+                                     # "unifi_to_opnsense" = the old direction
 name_from = "host"                   # "host" (the Hosts entry's host name) or "description" (falls back to host)
 create_missing = true                # add devices UniFi hasn't seen yet, so they show up already named
 clear_names = false                  # true: a name this script gave goes once its Hosts entry is gone (README, Day to day)
 list_unreserved = false              # true: each run lists the UniFi clients that have no Hosts entry
 networks = []                        # networks that are not /24, e.g. ["172.16.0.0/16"] (README, Day to day)
+new_addresses = {}                   # only with "both": free addresses for devices with #reserve in their UniFi note,
+                                     # e.g. { "198.51.100.0/24" = "198.51.100.100-198.51.100.149" }
 # In a Hosts entry's description: #nounifi keeps it out of UniFi; #name=Meeting room TV gives that name
 # (up to the next # or the end).
 # Settings used only by direction = "unifi_to_opnsense":

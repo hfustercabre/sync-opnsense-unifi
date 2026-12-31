@@ -13,7 +13,7 @@ It is one Python file with no dependencies, or a small container image with a we
 | Job | What it does | Direction |
 |---|---|---|
 | `vlans` | Creates a UniFi network for each VLAN on the OPNsense cards you choose, with the same number and name. | OPNsense → UniFi |
-| `names` | Gives each device in UniFi the name it has in OPNsense's **Hosts** list. | OPNsense → UniFi |
+| `names` | Gives each device in UniFi the name it has in OPNsense's **Hosts** list. | OPNsense → UniFi, or [both ways](docs/names.md#both-ways) |
 | `aliases` | Turns a `#tv` in a UniFi client's note into the firewall alias `unifi_tv`. Off until you switch it on. | UniFi → OPNsense |
 | `joins` | Sends you an [ntfy](https://ntfy.sh) message when a device you haven't named shows up. Off until you switch it on. | UniFi → you |
 | `wifi` | Adds a note to the run when a Wi-Fi name is on another network than you expect. Changes nothing. Off until you switch it on. | – |
@@ -23,7 +23,7 @@ to change or delete a lot at once stops and asks you to look first.
 
 This is a homelab project. The tests run against fake servers, and what it writes to UniFi was also tried on a throwaway
 UniFi server. On a live OPNsense and UniFi it has so far only added clients and told of new devices; changing OPNsense's
-aliases has only been tested against a fake one. Take a backup before you let it write.
+aliases and names has only been tested against a fake one. Take a backup before you let it write.
 
 ## Requirements
 

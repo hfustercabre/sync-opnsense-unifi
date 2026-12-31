@@ -97,7 +97,7 @@ def log(text: str) -> None:
 # value, label), tls, commas and lines (lists), map. run.*: not in config.toml but in sync.env.
 # .name: a top-level key of config.toml, in no [section].
 Field = tuple[str, str, str, str, tuple[tuple[str, str], ...]]
-UNIFI_OWNS, OPNSENSE_OWNS = "Only when UniFi owns the names.", "Only when OPNsense owns the names."
+UNIFI_OWNS, OPNSENSE_OWNS = "Only when UniFi owns the names.", "Not used when UniFi owns the names."
 GROUPS: tuple[tuple[str, tuple[Field, ...]], ...] = (
     ("Runs", (
         ("run.apply", "Make changes", "Off: each run only shows what it would change.", "bool", ()),
@@ -141,14 +141,18 @@ GROUPS: tuple[tuple[str, tuple[Field, ...]], ...] = (
     ("Names", (
         ("names.enabled", "Keep names in step", "", "bool", ()),
         ("names.direction", "Who owns the names",
-         "UniFi (the old direction): runs write into OPNsense's Dnsmasq Hosts, so its API user must be allowed to write.", "pick",
-         (("opnsense_to_unifi", "OPNsense"), ("unifi_to_opnsense", "UniFi"))),
+         ("Both: a device you rename in UniFi is renamed in OPNsense too. UniFi is the old direction. Both and UniFi write into "
+          "OPNsense's Dnsmasq Hosts: its API user must not have System: Deny config write."), "pick",
+         (("opnsense_to_unifi", "OPNsense"), ("both", "Both"), ("unifi_to_opnsense", "UniFi"))),
         ("names.name_from", "Name comes from", OPNSENSE_OWNS, "pick", (("host", "Host name"), ("description", "Description"))),
         ("names.create_missing", "Add devices UniFi hasn't seen", OPNSENSE_OWNS, "bool", ()),
         ("names.clear_names", "Clear names of removed Hosts entries",
          "Also removes devices the sync added that never connected. " + OPNSENSE_OWNS, "bool", ()),
         ("names.list_unreserved", "List devices without a Hosts entry", OPNSENSE_OWNS, "bool", ()),
         ("names.networks", "Networks that aren't /24", "Like 172.16.0.0/16, with commas. " + OPNSENSE_OWNS, "commas", ()),
+        ("names.new_addresses", "Addresses for new devices",
+         ("Only with Both: a named device with #reserve in its UniFi note gets a Hosts entry with a free one of these. One range per "
+          "line: network = first-last, like 198.51.100.0/24 = 198.51.100.100-198.51.100.149."), "map", ()),
         ("names.domain", "Domain", UNIFI_OWNS, "text", ()),
         ("names.reserve_ip", "Reserve the current address", UNIFI_OWNS, "bool", ()),
         ("names.require_tag", "Only devices with this tag", UNIFI_OWNS, "text", ()),
@@ -244,7 +248,8 @@ def from_text(key: str, given: Any) -> Any:
         for row in rows:
             name, sep, net = (part.strip() for part in row.rpartition(" = "))
             if not sep:
-                raise Bad(f"\u201c{row[:60]}\u201d isn't \u201cWi-Fi name = network\u201d.", key)
+                form = "Wi-Fi name = network" if key == "wifi.networks" else "network = first-last address"
+                raise Bad(f"\u201c{row[:60]}\u201d isn't \u201c{form}\u201d.", key)
             nets.setdefault(name, []).append(net)
         return {name: its[0] if len(its) == 1 else its for name, its in nets.items()}
     if key == "unifi.site" and not text:

@@ -1,4 +1,4 @@
-"""Property tests: the name and MAC address helpers hold their rules for any input.
+"""Property tests: the name and MAC address helpers, and the two-way names, hold their rules for any input.
 
 They need Hypothesis, which uv fetches for the run, at the version CI pins:
 
@@ -100,6 +100,97 @@ class NormMac(unittest.TestCase):
     @given(st.text(alphabet="0123456789abcdefABCDEF", max_size=20).filter(lambda digits: len(digits) != 12))
     def test_the_wrong_number_of_digits_is_no_mac(self, digits):
         self.assertEqual(s.norm_mac(digits), "")
+
+
+class TwoWay(unittest.TestCase):
+    """names.direction = "both" on a made-up network: random names, edits on both sides, refused writes."""
+    NAMES = ("tv", "TV", "Kitchen TV", "kitchen-tv", "Printer 2", "printer-2", "Büro", "電視", "10m", "a#b", "lamp", "nas_1", "tv.lan.test")
+
+    def start(self, r):
+        self.cfg = {"direction": "both", "name_from": r.choice(["host", "description"])}
+        self.hosts, self.clients = [], []
+        for i, name in enumerate(r.sample(["tv", "lamp", "nas_1", "dev0", "dev1", "dev2"], r.randint(2, 4))):
+            mac = f"02:00:00:00:00:0{i}"
+            self.clients.append({"_id": f"c{i}", "mac": mac, "name": "", "note": "", "last_ip": f"192.0.2.{i + 1}"})
+            self.host(name, f"192.0.2.{i + 1}", mac, r.choice(["", "text", "#name=My Dev", f"x #name=Dev {i}", f"Desk {i}"]))
+            if r.random() < .2:
+                self.host(r.choice([name, f"{name}b"]), f"198.51.100.{i + 1}", mac, "")
+        if r.random() < .2:
+            self.hosts[0]["hwaddr"] += "," + self.clients[1]["mac"]
+
+    def host(self, host, ip, mac, descr):
+        self.hosts.append({"uuid": f"h{len(self.hosts)}", "host": host, "domain": "", "ip": ip, "hwaddr": mac, "client_id": "",
+                           "descr": descr, "aliases": "", "cnames": ""})
+
+    @staticmethod
+    def domain(h):
+        return h["domain"] or "lan.test"
+
+    def sync(self, refuses=lambda: False):
+        """One run with --apply; returns its changes and notes."""
+        plan = s.Plan()
+        two = s.plan_renames(plan, self.hosts, {c["mac"]: c for c in self.clients}, self.cfg, self.domain)
+        plan.add(s.plan_names_to_unifi(two.hosts, self.clients, [], self.cfg, earlier=plan, two=two))
+        rows = {row.get("uuid") or row["_id"]: row for row in [*self.hosts, *self.clients]}
+        for a in plan.actions:
+            self.assertIn(a.op, ("update",))
+            if a.opn:
+                self.assertEqual(a.was, s.host_state(rows[a.ref]))
+                self.assertLessEqual(set(a.payload), {"host", "aliases", "descr"})
+            a.made = all(n.made for n in a.needs) and not refuses()
+            if a.made:
+                rows[a.ref].update(a.payload)
+        return plan.actions, plan.notes
+
+    def settle(self):
+        for _ in range(4):
+            if not self.sync()[0]:
+                return
+        self.fail(f"never settles: {self.hosts} {self.clients}")
+
+    def dns(self):
+        """Each DNS name and the devices it leads to."""
+        names = {}
+        for h in self.hosts:
+            for name in s.dns_names(h, self.domain):
+                names.setdefault(name, set()).add(h["hwaddr"])
+        return names
+
+    @given(st.randoms(use_true_random=False))
+    def test_a_rename_in_unifi(self, r):
+        self.start(r)
+        self.settle()
+        before, c = self.dns(), r.choice(self.clients)
+        old, c["name"] = c["name"], r.choice(self.NAMES)
+        new, notes = c["name"], []
+        for _ in range(2):
+            notes += self.sync(lambda: r.random() < .4)[1]
+        self.settle()
+        now = self.dns()
+        for name, devices in before.items():
+            self.assertLessEqual(devices, now.get(name, set()), f"{name} stopped working")
+        for name, devices in now.items():
+            # On several entries only when they are of one device.
+            its = [set(macs.split(",")) for macs in devices]
+            self.assertTrue(devices <= before.get(name, set()) or all(a & b for a in its for b in its), f"{name} leads to {devices}")
+        if "#" in new:                                  # OPNsense can't have it: left, not renamed back
+            self.assertEqual(c["name"], new)
+        elif new != old and old and not notes:
+            self.assertEqual(c["name"], new)
+            self.assertIn(new, [s.entry_name(h, self.cfg["name_from"]) for h in self.hosts if c["mac"] in h["hwaddr"]])
+
+    @given(st.randoms(use_true_random=False))
+    def test_any_edits_settle(self, r):
+        self.start(r)
+        for _ in range(r.randint(1, 5)):
+            r.choice(self.clients)["name"] = r.choice([*self.NAMES, ""])
+            if r.random() < .5:
+                r.choice(self.hosts).update(host=r.choice(["tv", "lamp", "nas_1", "new"]), descr=r.choice(["", "#name=New one"]))
+            if r.random() < .2:
+                r.choice(self.clients)["note"] = ""
+            if r.random() < .6:
+                self.sync(lambda: r.random() < .4)
+        self.settle()
 
 
 if __name__ == "__main__":

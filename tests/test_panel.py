@@ -90,7 +90,9 @@ class Keys(unittest.TestCase):
                 ("vlans.parents", "igb1, igb1", ["igb1"]),          # a card twice is one: it is the default network's
                 ("unifi.unifi_os", "auto", "auto"), ("opnsense.verify_tls", "false", False),
                 ("opnsense.verify_tls", "/config/ca.pem", "/config/ca.pem"),
-                ("wifi.networks", "Haus = Büro\nHaus = Gäste\nA = B = C", {"Haus": ["Büro", "Gäste"], "A = B": "C"})):
+                ("wifi.networks", "Haus = Büro\nHaus = Gäste\nA = B = C", {"Haus": ["Büro", "Gäste"], "A = B": "C"}),
+                ("names.new_addresses", "198.51.100.0/24 = 198.51.100.20-198.51.100.29\n198.51.100.0/24 = 198.51.100.40-198.51.100.49",
+                 {"198.51.100.0/24": ["198.51.100.20-198.51.100.29", "198.51.100.40-198.51.100.49"]})):
             with self.subTest(key=key, given=given):
                 self.assertEqual(panel.from_text(key, given), want)
                 self.assertEqual(tomllib.loads(f"x = {panel.toml_value(want)}"), {"x": want})
@@ -222,7 +224,8 @@ class Log(unittest.TestCase):
 class Values(unittest.TestCase):
     def test_a_refusal_says_why_and_quotes_only_the_start_of_a_long_row(self):
         cut = "\u201c" + "x" * 60 + "\u201d isn't \u201cWi-Fi name = network\u201d."
-        for key, given, want in (("vlans.rename", "yes", "On or off."), ("wifi.networks", "x" * 200, cut)):
+        for key, given, want in (("vlans.rename", "yes", "On or off."), ("wifi.networks", "x" * 200, cut),
+                                 ("names.new_addresses", "x", "\u201cx\u201d isn't \u201cnetwork = first-last address\u201d.")):
             with self.assertRaises(panel.Bad) as bad:
                 panel.from_text(key, given)
             self.assertEqual(str(bad.exception), want)
@@ -1317,7 +1320,7 @@ parents = ["igb1"]
 
 [names]
 enabled = false
-direction = "both"           # not built yet, but the job is off
+direction = "sideways"       # no such one, but the job is off
 """
 ENV = "OPN_KEY=k\nOPN_SECRET=s\nUNIFI_API_KEY=key\n"
 
@@ -3713,7 +3716,8 @@ class PanelTest(test_sync.FakeServers):
                   "vlans.dhcp_guard": "172.16.{vlan}.2", "vlans.default_name": "warn", "vlans.default_card": "igb1",
                   "vlans.delete_unused": True, "names.enabled": True, "names.direction": "unifi_to_opnsense",
                   "names.name_from": "description", "names.create_missing": False, "names.clear_names": True,
-                  "names.list_unreserved": True, "names.networks": "172.16.0.0/16", "names.domain": "example.com",
+                  "names.list_unreserved": True, "names.networks": "172.16.0.0/16",
+                  "names.new_addresses": "198.51.100.0/24 = 198.51.100.20-198.51.100.29", "names.domain": "example.com",
                   "names.reserve_ip": False, "names.require_tag": "#x", "names.prune": False, "aliases.enabled": True,
                   "aliases.prefix": "uni_", "aliases.ignore_tag": "#no", "aliases.groups": "Büro\nWerkstatt, oben",
                   "joins.enabled": True, "joins.exclude_networks": "Gäste", "wifi.enabled": True,
