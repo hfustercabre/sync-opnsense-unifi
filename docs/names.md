@@ -58,8 +58,8 @@ After a rename in UniFi:
 
 - **Links to the old name keep working:** it stays in the entry's aliases, alone and with the domain. Delete them when you no
   longer need them. (A rename in OPNsense keeps no old name.)
-- The host name is the UniFi name if that is a valid host name, else the name in letters, digits and hyphens. Then the
-  exact name goes after `#name=` in the description: `Meeting room TV` becomes `meeting-room-tv` with
+- The host name is the UniFi name if OPNsense takes it and it doesn't end in a hyphen, else the name in letters, digits and
+  hyphens. Then the exact name goes after `#name=` in the description: `Meeting room TV` becomes `meeting-room-tv` with
   `#name=Meeting room TV`.
 - With `name_from = "description"`, the new name replaces the description, which is left empty if the host name already is
   that name. In an entry with `#name=`, only that part changes.

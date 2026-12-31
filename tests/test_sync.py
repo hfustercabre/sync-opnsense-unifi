@@ -396,7 +396,8 @@ class PlanNamesToUnifi(unittest.TestCase):
                     self.assertEqual(p.actions, [])
                     entries, them = ("1 Hosts entry", "it") if n == 1 else (f"{n} Hosts entries", "them")
                     note = (f'names: {entries} made by names.direction = "unifi_to_opnsense" skipped '
-                            f"(to use {them}, write #name= and the device's name in place of unifi-sync:… in the description)")
+                            f"(to use {them}, write #name= and the device's name in place of unifi-sync:… in the description, "
+                            "and add the MAC address if the entry has none)")
                     self.assertEqual(p.notes, [note])
 
     def test_multi_mac_and_conflicts(self):
