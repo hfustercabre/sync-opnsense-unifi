@@ -15,8 +15,9 @@ versions: [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
-- When OPNsense refuses a change because of "System: Deny config write", the run now names that privilege. With `aliases`
-  on, it still makes the other changes. It ends with an error, as before.
+- When OPNsense refuses a change because of "System: Deny config write", the run now names that privilege. It still makes
+  the other changes, except with the old names direction, and ends with an error, as before.
+- The note about Hosts entries made by the old direction now says how to use them, not to delete them.
 
 ## [0.7.2] - 2026-12-30
 

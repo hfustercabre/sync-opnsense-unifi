@@ -2815,7 +2815,7 @@ def plan_names_to_unifi(hosts: list[dict], clients: list[dict], groups: list[dic
     if old:
         entries, them = ("1 Hosts entry", "it") if old == 1 else (f"{old} Hosts entries", "them")
         plan.notes.append(f'names: {entries} made by names.direction = "unifi_to_opnsense" skipped '
-                          f"(delete {them} if that direction is no longer used)")
+                          f"(to use {them}, write #name= and the device's name in place of {HOST_MARK}… in the description)")
 
     # 2. Compare with UniFi's client list.
     by_mac: dict[str, dict] = {}
