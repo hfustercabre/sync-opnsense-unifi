@@ -1729,7 +1729,7 @@ class FakeOPNsense(Quiet):
             return self._rows(st["vlans"], params)
         if path == "dnsmasq/leases/search":
             return self._rows(st["leases"], params, interfaces={"opt2": "Displays"})
-        if path == "dnsmasq/settings/get":
+        if path == "dnsmasq/settings/get":                             # state["settings"]: other keys; {} = an answer of []
             return self._send({"dnsmasq": {"dhcp": {"domain": "", "%domain": "beispiel.test"}, "hosts": {},
                                            "dhcp_ranges": {uuid_for(f"range{i}"): row for i, row in enumerate(st.get("ranges", []))}
                                            or [], **st.get("settings", {})}} if "settings" not in st or st["settings"] else [])
@@ -3015,7 +3015,7 @@ class EndToEnd(FakeServers):
                 self.assertEqual(len(emptied), 0 if rc_wanted else n)
 
     def test_direction_not_read_when_names_is_off(self):
-        self.cfg["names"] = {"enabled": False, "direction": "both", "name_from": "nick"}
+        self.cfg["names"] = {"enabled": False, "direction": "sideways", "name_from": "nick"}
         rc, out = self.run_sync(apply=False)
         self.assertEqual(rc, 0, out)
 
@@ -7490,7 +7490,7 @@ class ConfigKeys(FakeServers):
                  if all(isinstance(a, ast.Constant) for a in n.args[1:])]
         self.assertGreater(len(named), 20)
         self.assertEqual([k for k in named if k not in s.CONFIG_KEYS], [])
-        # What both directions' runs, --check and the alerts read (the config checks walk the table): the
+        # What each direction's run, --check and the alerts read (the config checks walk the table): the
         # table's keys, each read.
         seen = set()
         FakeUniFi.state["users"][-1]["note"] = "#reserve"           # names.new_addresses is read once a device asks
@@ -10204,11 +10204,11 @@ class TwoWayNames(Shapes):
     def rename(self, name, mac=A):
         self.user(mac)["name"] = name
 
-    def settled(self, out="Everything is in sync."):
-        self.assertIn(out, self.go("--apply"))
+    def settled(self):
+        self.assertIn("Everything is in sync.", self.go("--apply"))
 
     def writes(self):
-        return [path.rpartition("/")[2] if "add_host" in path else path.split("/")[-2] if "set_host" in path else "reload"
+        return ["reload" if (op := path.split("/")[2]) == "reconfigure" else op
                 for method, path in FakeOPNsense.calls if method == "POST" and re.search("set_host|add_host|del_host|reconf", path)]
 
     def fields(self, key="a"):
@@ -10235,7 +10235,6 @@ class TwoWayNames(Shapes):
         self.assertEqual(self.user()["note"], s.HOST_MARK + s.name_code("theke"))
         self.assertNotIn("note:", out)
         self.assertNotIn(("GET", "dnsmasq/leases/search"), FakeOPNsense.calls)
-        self.assertNotIn(("POST", "dnsmasq/leases/search"), FakeOPNsense.calls)
         self.rename(" theke ")
         self.assertNotIn("note:", self.go("--apply"))
 
@@ -10301,7 +10300,7 @@ class TwoWayNames(Shapes):
 
     def test_a_cleared_name_comes_back(self):
         self.rename("")
-        self.go("--apply")
+        self.assertNotIn("both sides", self.go("--apply"))
         self.assertEqual((self.user()["name"], self.writes()), ("kasse", []))
 
     def test_a_name_opnsense_cannot_have(self):
@@ -10321,9 +10320,17 @@ class TwoWayNames(Shapes):
                 out = self.go("--apply")
                 self.assertIn(f"Hosts entry 'kasse': now '{name}', but its DNS name stays: {why}", out)
                 self.assertNotIn("still works", out)
+                self.assertNotIn("; DNS name", out)
                 self.assertEqual(self.fields(), ("kasse", "", f"am Eingang #name={name}"))
                 self.settled()
         self.assertEqual(self.fields("b"), ("drucker", "medien.beispiel.test,Presse", ""))
+
+    def test_the_limits_of_a_host_name(self):
+        for name, host in (("_tv", "tv"), ("tv-", "tv"), ("x" * 64, "x" * 63), ("x" * 63, "x" * 63)):
+            self.rename(name)
+            self.go("--apply")
+            self.assertEqual((self.entry()["host"], self.entry()["descr"]),
+                             (host, "am Eingang" + (f" #name={name}" if name != host else "")))
 
     def test_its_own_cname_and_names_without_a_mac_are_in_use_too(self):
         self.entry()["cnames"] = "theke.beispiel.test"
@@ -10341,7 +10348,7 @@ class TwoWayNames(Shapes):
             self.assertEqual(self.fields()[:2], ("kasse", ""))
             self.settled()
 
-    def test_an_entry_without_a_host_name_gets_one(self):
+    def test_an_entry_without_a_host_name_gets_one_if_free(self):
         self.entry("b")["aliases"] = "lager.beispiel.test"
         for ip in ("172.18.5.9", ""):
             for name, host in (("lager", ""), ("theke", "theke")):
@@ -10355,6 +10362,25 @@ class TwoWayNames(Shapes):
                 self.assertEqual((self.fields(), "still works" in out), ((host, "", "" if host else "#name=lager"), False))
                 self.settled()
 
+    def test_names_that_no_device_may_take(self):
+        self.assertEqual(s.kept_names({"opnsense": {"url": "https://Wall.beispiel.test:8443"}, "unifi": {"url": "https://192.0.2.4"}}),
+                         {"localhost", "wpad", "isatap", "wall.beispiel.test", "192.0.2.4"})
+        self.rename("WPAD")
+        self.assertIn("its DNS name stays: no device may take 'WPAD'", self.go("--apply"))
+        self.assertEqual(self.fields(), ("kasse", "", "am Eingang #name=WPAD"))
+        with mock.patch.object(s, "kept_names", lambda cfg: {"wall.beispiel.test"}):
+            self.rename("wall")
+            self.assertIn("no device may take 'wall'", self.go("--apply"))
+            self.entry()["aliases"] = "wall.beispiel.test"      # given in OPNsense: it is its own
+            self.rename("theke")
+            self.go("--apply")
+            self.rename("wall")
+            self.go("--apply")
+        self.assertEqual(self.entry()["host"], "wall")
+        self.newcomer(name="wpad")
+        self.go("--apply")
+        self.assertEqual((self.added()[0]["host"], self.added()[0]["descr"]), ("wpad-0109", "#name=wpad"))
+
     def test_the_host_for_every_name_stays(self):
         self.entry().update(host="*", descr="#name=Alt")
         self.go("--apply")
@@ -10366,7 +10392,7 @@ class TwoWayNames(Shapes):
         self.entry("b")["host"] = "KASSE"
         self.go("--apply")
         self.rename("theke")
-        self.go("--apply")
+        self.assertIn("; DNS name theke\n", self.go("--apply"))
         self.assertEqual(self.fields()[:2], ("theke", ""))
 
     def test_two_devices_swap_names(self):
@@ -10415,8 +10441,13 @@ class TwoWayNames(Shapes):
                 self.rename("theke")
                 self.go("--apply")
                 self.assertEqual(self.entry()["aliases"], f"kasse,kasse.{domain}")
+        self.cfg["names"]["networks"] = ["172.18.0.0/16"]
+        FakeOPNsense.state["ranges"] = [range_("172.18.6.100", "172.18.6.199", "interface", "weit.test")]
+        self.rename("tresen")
+        self.go("--apply")
+        self.assertIn("theke.weit.test", self.entry()["aliases"])
 
-    def test_the_general_domain(self):
+    def test_the_general_domain_and_bad_answers(self):
         for settings, aliases in (({"dhcp": {"domain": "eigen.test", "%domain": "system.test"}}, "kasse,kasse.eigen.test"),
                                   ({"dhcp": {"domain": "", "%domain": ""}, "dhcp_ranges": {"x": "?"}}, "kasse"), ({"dhcp": {}}, "kasse")):
             FakeOPNsense.state["settings"] = settings
@@ -10425,8 +10456,8 @@ class TwoWayNames(Shapes):
             self.rename("theke")
             self.go("--apply")
             self.assertEqual(self.entry()["aliases"], aliases)
-        FakeOPNsense.state.update(settings={}, ranges=[{"start_addr": "172.18.5.0", "end_addr": "172.18.5.99", "domain": "r.test"}])
         del FakeOPNsense.state["settings"]
+        FakeOPNsense.state["ranges"] = [{"start_addr": "172.18.5.0", "end_addr": "172.18.5.99", "domain": "r.test"}]
         self.entry().update(host="kasse", aliases="", ip="fd00::5")     # no range tells an IPv6 address's
         self.go("--apply")
         self.rename("laden")
@@ -10475,6 +10506,50 @@ class TwoWayNames(Shapes):
         self.assertEqual(self.user()["name"], "kasse-wlan")
         self.settled()
 
+    def test_renamed_where_nothing_tells_which_name_is_its(self):
+        FakeOPNsense.state["hosts"].append(opn_host("a2", "kasse-wlan", "172.19.6.9", self.A))
+        for name in ("theke", "tresen"):
+            self.user().update(name=name, last_ip="10.9.9.9")
+            self.go("--apply")
+            self.assertEqual([self.entry(k)["host"] for k in ("a", "a2")], [name, "kasse-wlan"])
+        self.rename(" Laden ")                          # UniFi may keep the spaces
+        self.assertIn("and tresen still works", self.go("--apply"))
+        self.assertEqual(self.user()["name"], " Laden ")
+        self.rename("bar")
+        self.assertIn("and Laden still works", self.go("--apply"))
+        self.user()["last_ip"] = "172.18.5.9"
+        self.settled()
+
+    def test_a_shared_entry_where_nothing_tells_which_name_is_its(self):
+        FakeOPNsense.state["hosts"] = [opn_host("a", "kasse", "172.18.5.9", f"{self.A},{self.B}")]
+        self.go("--apply")
+        FakeOPNsense.state["hosts"].append(opn_host("a2", "kasse-wlan", "172.19.6.9", self.A))
+        self.user()["last_ip"] = "10.9.9.9"
+        note, before = f"{self.A}: several OPNsense Hosts entries with different names", self.user()["note"]
+        self.rename("eins")
+        self.rename("zwei", self.B)
+        self.assertIn(note, self.go("--apply"))         # two new names: neither is taken
+        self.assertEqual(self.user()["note"], before)
+        self.rename("kasse")
+        self.rename("zwei", self.B)
+        self.assertIn(note, self.go("--apply"))         # only the other device was renamed
+        self.assertEqual((self.entry()["host"], self.user()["name"], self.user()["note"]), ("zwei", "kasse", before))
+
+    def test_two_records_of_one_device(self):
+        self.client("z", self.A, name="alt")
+        self.rename("theke")
+        self.go("--apply")
+        self.assertEqual(self.entry()["host"], "theke")
+        self.newcomer()
+        self.client("y", self.NEW, name="alt", note="#reserve")
+        self.go("--apply")
+        self.assertEqual(self.added()[0]["host"], "neue-kamera")
+
+    def test_a_note_for_two_entries_once(self):
+        FakeOPNsense.state["hosts"].append(opn_host("a2", "kasse", "172.19.6.9", self.A))
+        self.rename("10m")
+        self.assertEqual(self.go().count("its DNS name stays"), 1)
+
     def test_an_entry_for_two_devices(self):
         FakeOPNsense.state["hosts"] = [opn_host("a", "kasse", "172.18.5.9", f"{self.A},{self.B}")]
         self.go("--apply")
@@ -10514,15 +10589,30 @@ class TwoWayNames(Shapes):
         self.assertEqual(self.writes(), ["set_host"])
 
     def test_one_of_two_entries_refused(self):
-        FakeOPNsense.state["hosts"].append(opn_host("a2", "kasse", "172.19.6.9", self.A))
+        for refused in ("a", "a2"):
+            with self.subTest(refused=refused):
+                FakeOPNsense.state["hosts"][:] = [opn_host("a", "kasse", "172.18.5.9", self.A), opn_host("a2", "kasse", "172.19.6.9", self.A)]
+                self.user().update(name="theke", note=s.HOST_MARK + s.name_code("kasse"))
+                FakeOPNsense.calls.clear()
+                FakeOPNsense.fail_paths = {f"dnsmasq/settings/set_host/{uuid_for(refused)}"}
+                self.go("--apply", rc=1)
+                self.assertEqual(self.writes(), ["set_host", "set_host", "reload"])
+                self.assertEqual(self.user()["note"], s.HOST_MARK + s.name_code("kasse"))
+                FakeOPNsense.fail_paths = set()
+                self.go("--apply")
+                self.assertEqual([self.entry(k)["host"] for k in ("a", "a2")], ["theke", "theke"])
+                self.settled()
+
+    def test_refused_for_an_entry_with_a_device_unifi_does_not_know(self):
+        other = "02:00:00:00:01:07"
+        self.entry()["hwaddr"] += "," + other
         self.rename("theke")
-        FakeOPNsense.fail_paths = {f"dnsmasq/settings/set_host/{uuid_for('a2')}"}
+        FakeOPNsense.fail_paths = {f"dnsmasq/settings/set_host/{uuid_for('a')}"}
         self.go("--apply", rc=1)
-        self.assertEqual(self.user()["note"], s.HOST_MARK + s.name_code("kasse"))
+        self.assertNotIn(other, [u["mac"] for u in FakeUniFi.state["users"]])
         FakeOPNsense.fail_paths = set()
         self.go("--apply")
-        self.assertEqual([self.entry(k)["host"] for k in ("a", "a2")], ["theke", "theke"])
-        self.settled()
+        self.assertEqual(self.user(other)["name"], "theke")
 
     def test_changed_or_gone_since_it_was_read(self):
         real = s.OPNsense.set_host
@@ -10548,10 +10638,12 @@ class TwoWayNames(Shapes):
 
     def test_deny_config_write(self):
         self.rename("theke")
+        self.entry("b")["host"] = "plotter"
         FakeOPNsense.locked = {f"dnsmasq/settings/set_host/{uuid_for('a')}"}
         out = self.go("--apply", rc=1)
         self.assertIn('the API user has "System: Deny config write", so nothing can be saved', out)
-        self.assertEqual((self.writes(), self.user()["name"]), (["set_host"], "theke"))
+        self.assertEqual((self.writes(), self.user()["note"]), (["set_host"], s.HOST_MARK + s.name_code("kasse")))
+        self.assertEqual(self.user(self.B)["name"], "plotter")      # the rest goes on
 
     def test_unifi_refuses_its_part(self):
         self.rename("theke")
@@ -10611,6 +10703,7 @@ class TwoWayNames(Shapes):
         out = self.go("--apply")
         self.assertEqual(self.made(), [True, True])
         self.assertIn(f"OPNsense: add a Hosts entry for 'Neue Kamera' ({self.NEW}): 172.18.5.8, DNS name neue-kamera", out)
+        self.assertIn(f"UniFi: note the name 'Neue Kamera' of {self.NEW} as the agreed one (a code in its note); take #reserve off its note", out)
         entry, = self.added()
         entry.pop("uuid")
         self.assertEqual(entry, {"host": "neue-kamera", "ip": "172.18.5.8", "hwaddr": self.NEW, "descr": "#name=Neue Kamera"})
@@ -10642,6 +10735,29 @@ class TwoWayNames(Shapes):
         self.assertEqual([h["ip"] for h in self.added()], ["172.18.5.12"])
         self.assertIn("Zweite (02:00:00:00:01:0a): #reserve waits: no address of names.new_addresses is free there", out)
 
+    def test_the_first_entry_of_all(self):
+        self.cfg["names"]["clear_names"] = True
+        FakeOPNsense.state["hosts"] = []
+        self.assertIn("no names to copy", self.go("--apply"))
+        self.user()["note"], self.cfg["names"]["direction"] = "#reserve", "opnsense_to_unifi"
+        self.assertIn("no names to copy", self.go("--apply"))
+        self.user()["note"], self.cfg["names"]["direction"] = "", "both"
+        self.newcomer(leased=False)
+        self.waits("OPNsense has no DHCP lease of 172.18.5.210 for it")
+        FakeOPNsense.state["leases"].append(opn_lease("172.18.5.210", self.NEW, "x", expire=0))
+        self.go("--apply")
+        self.assertEqual((len(self.added()), self.user()["name"]), (1, "kasse"))
+
+    def test_the_lowest_address_of_several_ranges(self):
+        for ranges, ip in ((["172.18.5.20-172.18.5.21", "172.18.5.9-172.18.5.10"], "172.18.5.20"),
+                           (["172.18.5.20-172.18.5.21", "172.18.5.12-172.18.5.13"], "172.18.5.12")):
+            self.newcomer()
+            self.cfg["names"]["new_addresses"] = {"172.18.5.0/24": ranges}
+            self.go("--apply")
+            self.assertEqual(self.added()[0]["ip"], ip)
+            FakeOPNsense.state["hosts"].pop()
+            FakeUniFi.state["users"].pop()
+
     def test_its_own_address_if_it_is_free(self):
         self.newcomer(ip="172.18.5.11")
         self.cfg["names"]["new_addresses"] = {"172.18.5.0/24": ["172.18.5.7-172.18.5.8", "172.18.5.11-172.18.5.11"]}
@@ -10657,6 +10773,10 @@ class TwoWayNames(Shapes):
         self.newcomer()
         self.cfg["names"]["new_addresses"] = {"172.18.5.0/24": ["172.18.5.0-172.18.5.1", "172.18.5.254-172.18.5.255"]}
         self.waits("no address of names.new_addresses is free there")
+
+    def test_a_client_without_a_mac_address(self):
+        self.client("x", "", name="Ohne", note="#reserve")
+        self.assertEqual(self.go("--apply"), "Everything is in sync.\n")
 
     def test_what_makes_it_wait(self):
         self.newcomer()
@@ -10675,7 +10795,8 @@ class TwoWayNames(Shapes):
             with self.subTest(why=why):
                 before = dict(where)
                 where.update(change)
-                self.assertIn(f"note: {self.NEW if 'no name' in why else ''}", self.waits(why))
+                label = f"{me['name']} ({self.NEW})" if me["name"] else self.NEW
+                self.assertIn(f"note: {label}: #reserve waits: {why}", self.waits(why))
                 where.clear()
                 where.update(before)
         lease["expire"] = 4102444800
@@ -10690,7 +10811,7 @@ class TwoWayNames(Shapes):
             self.waits("UniFi doesn't tell its address")
         live["vlan"], FakeOPNsense.state["leases"][-1]["if"] = 205, "vlan0205"
         FakeOPNsense.deny = {"interfaces/vlan_settings/search_item"}
-        self.waits("UniFi doesn't tell its address")
+        self.waits("UniFi doesn't tell its address, and its VLAN can't be checked: OPNsense POST interfaces/vlan_settings/search_item: HTTP 403")
         FakeOPNsense.deny = set()
         FakeOPNsense.state["leases"].append(opn_lease("172.19.6.4", self.NEW, "x", expire=0))
         self.waits("UniFi doesn't tell its address")    # two leases
@@ -10735,9 +10856,29 @@ class TwoWayNames(Shapes):
             self.settled()
             FakeOPNsense.state["hosts"].pop()
 
+    def test_its_dns_name_when_that_is_taken_too(self):
+        self.newcomer()
+        for name, host, taken in (("lampe", "lampe-0109", {"aliases": "lampe.beispiel.test"}), ("Kasse", "", {"host": "kasse-0109"})):
+            with self.subTest(taken=taken):
+                self.entry("b").update({"host": "", "aliases": "", **taken})
+                self.user(self.NEW).update(name=name, note="#reserve")
+                self.go("--apply")
+                entry = self.added()[0]
+                self.assertEqual((entry["host"], entry["descr"]), (host, "#name=" + name))
+                FakeOPNsense.state["hosts"].remove(entry)
+
+    def test_two_new_ones_of_one_name(self):
+        self.newcomer(name="lampe")
+        self.newcomer(mac="02:00:00:00:01:0a", name="lampe", ip="172.18.5.11")
+        self.go("--apply")
+        self.assertEqual([h["host"] for h in FakeOPNsense.state["hosts"][-2:]], ["lampe", "lampe-010a"])
+
     def test_a_self_hosted_unifi(self):
         self.self_hosted()
         self.newcomer()
+        FakeUniFi.state["devices"] = [{"mac": self.NEW, "name": "sw"}]
+        self.waits("it is one of UniFi's own devices")
+        FakeUniFi.state["devices"] = []
         self.go("--apply")
         self.assertEqual(len(self.added()), 1)
 
@@ -10772,6 +10913,8 @@ class TwoWayNames(Shapes):
         with redirect_stdout(io.StringIO()):
             s.run(self.cfg, ["names"], do_apply=False, force=False, report=report)
         self.assertEqual(report["not_done"], ["names"])
+        FakeOPNsense.deny, FakeUniFi.official_deny = set(), {"devices"}
+        self.assertIn("names: no Hosts entries made for the devices with #reserve:", self.go("--apply"))
         self.assertEqual((self.added(), self.user(self.NEW)["note"]), ([], "#reserve"))
 
     def test_clear_names_waits_for_the_entry(self):
@@ -10789,6 +10932,7 @@ class TwoWayNames(Shapes):
         self.assertIn(self.NEW, FakeAlerts.got[0][2])
         self.go("--apply")                              # the code of that message goes, as for any device with an entry
         self.assertEqual(len(FakeAlerts.got), 1)
+        self.assertEqual(self.user(self.NEW)["note"], "#tv " + s.HOST_MARK + s.name_code("Neue Kamera"))
         self.settled()
 
     def test_the_tag_is_no_alias_without_the_names_job_either(self):
@@ -10802,12 +10946,15 @@ class TwoWayNames(Shapes):
 
     def test_new_addresses_checked(self):
         for bad in ({"172.18.5.0": "172.18.5.8-172.18.5.9"}, {"172.18.5.1/24": "172.18.5.8-172.18.5.9"},
-                    {"172.18.5.0/24": "172.18.5.8"}, {"172.18.5.0/24": "172.18.5.9-172.18.5.8"}, {"172.18.5.0/24": "172.18.5.8-172.18.6.9"},
+                    {"172.18.5.8": "172.18.5.8-172.18.5.8"}, {"172.18.5.0/24": "172.18.5.9-172.18.5.8"}, {"172.18.5.0/24": "172.18.5.8-172.18.6.9"},
                     {"172.18.5.0/24": "172.18.4.9-172.18.5.9"}, {"172.18.5.0/24": "a-b"}, {"172.18.5.0/24": 5}, {"172.18.5.0/24": []}, {"fd00::/64": "fd00::1-fd00::2"},
                     {"172.18.5.0/24": "172.18.5.8-172.18.5.9", "172.18.0.0/16": "172.18.6.8-172.18.6.9"}, ["x"]):
             with self.subTest(bad=bad), self.assertRaisesRegex(
                     s.ConfigError, "names.new_addresses.*(like { .198.51.100.0/24|overlap)"):
                 s.check_config(dict(self.cfg, names={"new_addresses": bad}))
+        for bad in ("172.18.5.8", "172.18.5.8-172.18.5.9-172.18.5.10", "a-b"):
+            with self.assertRaisesRegex(s.ConfigError, rf"\(172\.18\.5\.0/24 = {bad}\)$"):
+                s.check_config(dict(self.cfg, names={"new_addresses": {"172.18.5.0/24": bad}}))
         s.check_config(dict(self.cfg, names={"new_addresses": {"172.18.5.0/24": ["172.18.5.8 - 172.18.5.9", "172.18.5.20-172.18.5.20"]}}))
 
     def test_check_names_the_right_it_cannot_see(self):
@@ -10817,7 +10964,8 @@ class TwoWayNames(Shapes):
         self.assertNotIn("Deny config write", self.check("joins")[1])
         self.cfg["names"] = {}
         self.assertNotIn("Deny config write", self.check("names")[1])
-        # The old direction doesn't read name_from.
+
+    def test_the_old_direction_does_not_read_name_from(self):
         self.cfg["names"] = {"direction": "unifi_to_opnsense", "name_from": "nick"}
         self.go()
 

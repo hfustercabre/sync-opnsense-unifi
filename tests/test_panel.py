@@ -91,6 +91,8 @@ class Keys(unittest.TestCase):
                 ("unifi.unifi_os", "auto", "auto"), ("opnsense.verify_tls", "false", False),
                 ("opnsense.verify_tls", "/config/ca.pem", "/config/ca.pem"),
                 ("wifi.networks", "Haus = Büro\nHaus = Gäste\nA = B = C", {"Haus": ["Büro", "Gäste"], "A = B": "C"}),
+                ("wifi.networks", "Haus = a=b", {"Haus": "a=b"}),
+                ("names.new_addresses", "198.51.100.0/24=198.51.100.20-198.51.100.29", {"198.51.100.0/24": "198.51.100.20-198.51.100.29"}),
                 ("names.new_addresses", "198.51.100.0/24 = 198.51.100.20-198.51.100.29\n198.51.100.0/24 = 198.51.100.40-198.51.100.49",
                  {"198.51.100.0/24": ["198.51.100.20-198.51.100.29", "198.51.100.40-198.51.100.49"]})):
             with self.subTest(key=key, given=given):

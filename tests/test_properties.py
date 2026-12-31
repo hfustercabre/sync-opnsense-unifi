@@ -124,12 +124,12 @@ class TwoWay(unittest.TestCase):
 
     @staticmethod
     def domain(h):
-        return h["domain"] or "lan.test"
+        return "lan.test" if h else ""
 
     def sync(self, refuses=lambda: False):
-        """One run with --apply; returns its changes and notes."""
+        """One run with --apply; returns its changes."""
         plan = s.Plan()
-        two = s.plan_renames(plan, self.hosts, {c["mac"]: c for c in self.clients}, self.cfg, self.domain)
+        two = s.plan_renames(plan, self.hosts, {c["mac"]: c for c in self.clients}, self.cfg, self.domain, {"wpad"})
         plan.add(s.plan_names_to_unifi(two.hosts, self.clients, [], self.cfg, earlier=plan, two=two))
         rows = {row.get("uuid") or row["_id"]: row for row in [*self.hosts, *self.clients]}
         for a in plan.actions:
@@ -140,11 +140,11 @@ class TwoWay(unittest.TestCase):
             a.made = all(n.made for n in a.needs) and not refuses()
             if a.made:
                 rows[a.ref].update(a.payload)
-        return plan.actions, plan.notes
+        return plan.actions
 
     def settle(self):
-        for _ in range(4):
-            if not self.sync()[0]:
+        for _ in range(3):
+            if not self.sync():
                 return
         self.fail(f"never settles: {self.hosts} {self.clients}")
 
@@ -162,9 +162,9 @@ class TwoWay(unittest.TestCase):
         self.settle()
         before, c = self.dns(), r.choice(self.clients)
         old, c["name"] = c["name"], r.choice(self.NAMES)
-        new, notes = c["name"], []
+        new = c["name"]
         for _ in range(2):
-            notes += self.sync(lambda: r.random() < .4)[1]
+            self.sync(lambda: r.random() < .4)
         self.settle()
         now = self.dns()
         for name, devices in before.items():
@@ -175,13 +175,14 @@ class TwoWay(unittest.TestCase):
             self.assertTrue(devices <= before.get(name, set()) or all(a & b for a in its for b in its), f"{name} leads to {devices}")
         if "#" in new:                                  # OPNsense can't have it: left, not renamed back
             self.assertEqual(c["name"], new)
-        elif new != old and old and not notes:
+        elif new != old:
             self.assertEqual(c["name"], new)
             self.assertIn(new, [s.entry_name(h, self.cfg["name_from"]) for h in self.hosts if c["mac"] in h["hwaddr"]])
 
     @given(st.randoms(use_true_random=False))
     def test_any_edits_settle(self, r):
         self.start(r)
+        self.settle()
         for _ in range(r.randint(1, 5)):
             r.choice(self.clients)["name"] = r.choice([*self.NAMES, ""])
             if r.random() < .5:
@@ -189,7 +190,13 @@ class TwoWay(unittest.TestCase):
             if r.random() < .2:
                 r.choice(self.clients)["note"] = ""
             if r.random() < .6:
+                before = self.dns()
                 self.sync(lambda: r.random() < .4)
+                now = self.dns()
+                for name, devices in before.items():
+                    self.assertIn(name, now, f"{name} stopped working")
+                    if len(devices) == 1:
+                        self.assertLessEqual(devices, now[name], f"{name} moved")
         self.settle()
 
 

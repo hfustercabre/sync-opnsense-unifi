@@ -4,7 +4,7 @@
 
 With the `aliases` job on, you tag devices in UniFi and use the tags in OPNsense's firewall rules. Write `#tv #printer` in a
 client's **note** in UniFi, and the device goes into the MAC aliases `unifi_tv` and `unifi_printer`. `#nodns` and the tag in
-`ignore_tag` make no alias.
+`ignore_tag` make no alias. With [two-way names](names.md#both-ways), `#reserve` makes none either.
 
 It is off until you set `enabled = true` in `[aliases]`, and the OPNsense user then needs
 [one more privilege](requirements.md#the-api-key).

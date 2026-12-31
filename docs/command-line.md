@@ -75,7 +75,8 @@ Use `--force` to go past a safety check only after you have read the list of cha
 In these cases the other changes are made first, and then the run ends with `1`:
 
 - UniFi refuses a VLAN's network or a client's name;
-- OPNsense refuses an alias;
+- OPNsense refuses an alias or, with [two-way names](names.md#both-ways), a Hosts entry;
+- a device has `#reserve`, but the UniFi sign-in may only read (`names`);
 - UniFi lists no client at all (`names`, `aliases`, `joins`);
 - UniFi's client groups can't be read (`aliases`);
 - the `joins` or `wifi` job can't do its check.

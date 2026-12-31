@@ -112,9 +112,9 @@ In a Hosts entry's description you can write:
 Phones and laptops use a different private address for each Wi-Fi name. Their Hosts entry needs the one shown for that
 Wi-Fi name.
 
-[Device names](docs/names.md) covers devices in two networks, networks that aren't a /24 (`networks`) and clearing old
-names (`clear_names`). [Networks and Wi-Fi](docs/networks.md) covers DHCP Guarding, renumbering a VLAN and deleting unused
-networks.
+[Device names](docs/names.md) covers two-way names, devices in two networks, networks that aren't a /24 (`networks`) and
+clearing old names (`clear_names`). [Networks and Wi-Fi](docs/networks.md) covers DHCP Guarding, renumbering a VLAN and
+deleting unused networks.
 
 ## TLS
 

@@ -141,8 +141,8 @@ GROUPS: tuple[tuple[str, tuple[Field, ...]], ...] = (
     ("Names", (
         ("names.enabled", "Keep names in step", "", "bool", ()),
         ("names.direction", "Who owns the names",
-         ("Both: a device you rename in UniFi is renamed in OPNsense too. UniFi is the old direction. Both and UniFi write into "
-          "OPNsense's Dnsmasq Hosts: its API user must not have System: Deny config write."), "pick",
+         ("Both: a device you rename in UniFi is renamed in OPNsense too. UniFi is the old direction. With either, runs "
+          "write into OPNsense's Dnsmasq Hosts: its API user must not have System: Deny config write."), "pick",
          (("opnsense_to_unifi", "OPNsense"), ("both", "Both"), ("unifi_to_opnsense", "UniFi"))),
         ("names.name_from", "Name comes from", OPNSENSE_OWNS, "pick", (("host", "Host name"), ("description", "Description"))),
         ("names.create_missing", "Add devices UniFi hasn't seen", OPNSENSE_OWNS, "bool", ()),
@@ -246,7 +246,7 @@ def from_text(key: str, given: Any) -> Any:
     if kind == "map":
         nets: dict[str, list[str]] = {}
         for row in rows:
-            name, sep, net = (part.strip() for part in row.rpartition(" = "))
+            name, sep, net = (part.strip() for part in row.rpartition(" = " if key == "wifi.networks" else "="))
             if not sep:
                 form = "Wi-Fi name = network" if key == "wifi.networks" else "network = first-last address"
                 raise Bad(f"\u201c{row[:60]}\u201d isn't \u201c{form}\u201d.", key)
