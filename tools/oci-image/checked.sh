@@ -18,7 +18,7 @@ main() {
     for name in "Test, lint (Python 3.11)" "Test, lint (Python 3.15)" "Container image"; do
         printf '%s\n' "$passed" | grep -qxF "$name" ||
             die "$1 has not passed \"$name\", or longer ago than GitHub keeps checks: no image for it." \
-                "Tag the commit that went from dev into stg."
+                "Tag a commit that went into stg, or a hotfix that went into main."
     done
 }
 

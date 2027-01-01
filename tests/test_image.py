@@ -429,6 +429,55 @@ class TagsTest(unittest.TestCase):
                                  (1, [], f"tags.sh: {tag} is not vX.Y.Z, vX.Y.Z-beta.N or vX.Y.Z-rc.N."))
 
 
+class OrderTest(unittest.TestCase):
+    """ci.yml's own steps: which branch goes into stg and main, and that a hotfix brings nothing else."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+
+    def step(self, name: str, **env: str) -> tuple[int, str]:
+        lines = CI.read_text().split(f"      - name: {name}\n", 1)[1].split("\n      - ")[0]
+        body = lines.split("        run: |\n", 1)[1].split("\n\n  ")[0]
+        script = "\n".join(line[10:] for line in body.splitlines())
+        r = subprocess.run(["bash", "-eo", "pipefail", "-c", script], cwd=self.tmp, capture_output=True, text=True, check=False,
+                           env={"PATH": SYS_PATH, "GITHUB_REPOSITORY": "o/r", **env})
+        return r.returncode, (r.stdout + r.stderr).strip()
+
+    def test_from(self) -> None:
+        for into, allowed in {"stg": ("o/r:dev", "o/r:hotfix/one"), "main": ("o/r:stg", "o/r:hotfix/one")}.items():
+            for source in "o/r:dev", "o/r:stg", "o/r:hotfix/one", "o/r:fix/one", "x/r:dev", "x/r:stg", "x/r:hotfix/one":
+                with self.subTest(into=into, source=source):
+                    code, said = self.step("The branch before it, or a hotfix, of this repository", FROM=source, INTO=into)
+                    self.assertEqual((code, "::error::" in said), (0, False) if source in allowed else (1, True))
+
+    def git(self, *args: str) -> str:
+        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.org", *args], cwd=self.tmp,
+                              capture_output=True, text=True, check=True).stdout.strip()
+
+    def brings(self, into: str, commit: str) -> bool:
+        """False when the step says what else would come along."""
+        code, said = self.step("A hotfix brings nothing that waits elsewhere", INTO=into, HEAD=self.git("rev-parse", commit))
+        self.assertEqual(code == 1, "::error::" in said, said)
+        return code == 0
+
+    def test_brings(self) -> None:
+        self.git("init", "-q", "-b", "start")
+        for branch in "main", "stg", "dev":                                 # each has a commit the one before lacks
+            self.git("commit", "-q", "--allow-empty", "-m", branch)
+            self.git("update-ref", f"refs/remotes/origin/{branch}", "HEAD")
+            self.git("checkout", "-q", "-b", f"from-{branch}")
+            self.git("commit", "-q", "--allow-empty", "-m", "hotfix")
+            self.git("checkout", "-q", "start")
+        self.assertEqual([self.brings("main", f"from-{b}") for b in ("main", "stg", "dev")], [True, False, False])
+        self.assertTrue(self.brings("main", "origin/stg"))                  # what stg took whole
+        self.assertEqual([self.brings("stg", f"from-{b}") for b in ("main", "dev")], [True, False])
+        self.git("checkout", "-q", "-b", "joined", "origin/stg")            # on its way back, with what waits in stg
+        self.git("merge", "-q", "--no-ff", "-m", "joined", "from-main")
+        self.git("update-ref", "refs/remotes/origin/main", "from-main")
+        self.assertTrue(self.brings("stg", "joined"))
+
+
 class CheckedTest(unittest.TestCase):
     """checked.sh: a version is published only if its commit passed the full check. A stub gh runs its filter with the real jq."""
 
@@ -473,7 +522,7 @@ exec jq -r "$2" runs.json
     def test_refused(self) -> None:
         def said(name: str) -> str:
             return (f'checked.sh: {self.COMMIT} has not passed "{name}", or longer ago than GitHub keeps checks: no image for it. '
-                    "Tag the commit that went from dev into stg.")
+                    "Tag a commit that went into stg, or a hotfix that went into main.")
 
         for name in self.FULL:
             others = [(n, "success", "github-actions") for n in self.FULL if n != name]

@@ -4,6 +4,7 @@ name: CI
 #   into dev    a quick check: the container image is built and tested
 #   into stg    everything, once, on the pull request from dev
 #   into main   only that it comes from stg: the commit is the one checked on its way there
+#   a hotfix    from main into stg or, while stg holds more than main, straight into main: everything, too
 #   a version   nothing again, but its commit must have passed (checked.sh), and be on main, or on
 #               stg for a candidate (tags.sh)
 # stg and main are fast-forwarded. GitHub's branch rules refuse a commit without these checks.
@@ -36,29 +37,51 @@ env:
 
 jobs:
   order:
-    # main's rule asks for "From stg into main". Named by its branches, so that one from elsewhere is another check,
+    # main's rule asks for "Into main". One from elsewhere is named by its branches, so that it is another check,
     # not a failed one of this name: dev, stg and main can be at the same commit.
-    name: From ${{ github.head_ref }} into ${{ github.base_ref }}
+    name: ${{ github.base_ref == 'main' && github.event.pull_request.head.repo.full_name == github.repository && (github.head_ref == 'stg' || startsWith(github.head_ref, 'hotfix/')) && 'Into main' || format('From {0} into {1}', github.head_ref, github.base_ref) }}
     if: github.base_ref == 'stg' || github.base_ref == 'main'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    permissions: {}
     steps:
-      - name: The branch before it, of this repository
+      - name: The branch before it, or a hotfix, of this repository
         env:
           FROM: ${{ github.event.pull_request.head.repo.full_name }}:${{ github.head_ref }}
           INTO: ${{ github.base_ref }}
         run: |
           if [ "$INTO" = main ]; then before=stg; else before=dev; fi
-          if [ "$FROM" != "$GITHUB_REPOSITORY:$before" ]; then
-            echo "::error::Only $before goes into $INTO. Open the pull request into dev."
+          case "$FROM" in
+            "$GITHUB_REPOSITORY:$before" | "$GITHUB_REPOSITORY:hotfix/"*) ;;
+            *) echo "::error::Only $before or a hotfix goes into $INTO. Open the pull request into dev."; exit 1 ;;
+          esac
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: startsWith(github.head_ref, 'hotfix/')
+        with:
+          persist-credentials: false
+          fetch-depth: 0                  # the branches too, for the next step
+
+      - name: A hotfix brings nothing that waits elsewhere
+        if: startsWith(github.head_ref, 'hotfix/')
+        env:
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          INTO: ${{ github.base_ref }}
+        run: |
+          has=(^origin/main)
+          if [ "$INTO" = stg ]; then has+=(^origin/stg)
+          # Moved into stg whole: main can take it without what stg got since.
+          elif git merge-base --is-ancestor "$HEAD" origin/stg; then exit 0; fi
+          all=$(git rev-list --count "$HEAD" "${has[@]}")
+          own=$(git rev-list --count "$HEAD" ^origin/main ^origin/stg ^origin/dev)
+          if [ "$all" != "$own" ]; then
+            echo "::error::$((all - own)) of its commits wait in stg or dev. Start the hotfix from main."
             exit 1
           fi
 
   check:
     name: Test, lint (Python ${{ matrix.python }})
     needs: order
-    if: github.base_ref == 'stg'
+    if: github.base_ref == 'stg' || (github.base_ref == 'main' && startsWith(github.head_ref, 'hotfix/'))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     strategy:
