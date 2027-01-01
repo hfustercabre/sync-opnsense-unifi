@@ -10,6 +10,7 @@ UNIFISYNC_TEST_IMAGE names the image:
 """
 
 import contextlib
+import itertools
 import json
 import os
 import re
@@ -450,6 +451,26 @@ class OrderTest(unittest.TestCase):
                 with self.subTest(into=into, source=source):
                     code, said = self.step("The branch before it, or a hotfix, of this repository", FROM=source, INTO=into)
                     self.assertEqual((code, "::error::" in said), (0, False) if source in allowed else (1, True))
+
+    def test_into_main(self) -> None:
+        # main's rule asks for this check alone: GitHub counts one only from the workflow's newest run on the
+        # commit, and the pull request from stg runs none of the tests again.
+        ends = "success", "failure", "cancelled", "skipped"
+        passed = {"stg": "success skipped skipped", "hotfix/one": "success success success"}
+        for source in "stg", "hotfix/one", "dev", "fix/one":
+            for results in (" ".join(r) for r in itertools.product(ends, repeat=3)):
+                with self.subTest(source=source, results=results):
+                    code, said = self.step("From stg, or a hotfix that passed every check", FROM=source, RESULTS=results)
+                    self.assertEqual((code, "::error::" in said), (0, False) if passed.get(source) == results else (1, True))
+
+    def test_into_main_waits(self) -> None:
+        jobs = re.split(r"\n  (?=[a-z-]+:\n)", CI.read_text().split("\njobs:", 1)[1])
+        named = [job for job in jobs if "'Into main'" in job]
+        self.assertEqual([job.split(":")[0].strip() for job in named], ["into-main"])
+        self.assertIn("\n    needs: [order, check, image]\n", named[0])
+        self.assertIn("${{ needs.order.result }} ${{ needs.check.result }} ${{ needs.image.result }}", named[0])
+        self.assertIn("!cancelled()", named[0])                             # without it a failed test would skip it
+        self.assertRegex(named[0], r"\n    name: \$\{\{ .*github\.")         # skipped, it has this line as its name, not "Into main"
 
     def git(self, *args: str) -> str:
         return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.org", *args], cwd=self.tmp,
