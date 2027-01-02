@@ -10383,7 +10383,7 @@ class TwoWayNames(Shapes):
 
     def test_names_that_no_device_may_take(self):
         self.assertEqual(s.kept_names({"opnsense": {"url": "https://Wall.beispiel.test:8443"}, "unifi": {"url": "https://192.0.2.4"}}),
-                         {"localhost", "wpad", "isatap", "wall.beispiel.test", "192.0.2.4"})
+                         {"localhost", "wpad", "isatap", "unifi", "wall.beispiel.test", "192.0.2.4"})
         servers = {"opnsense": {"url": "https://wall.beispiel.test./"}, "unifi": {"url": "https://192.0.2.4"}}
         with mock.patch.dict(os.environ, {"KEPT_HC": "http://ping.beispiel.test/x"}):
             for alerts, more in (({"ntfy_url": "http://ntfy.beispiel.test:81/t", "healthchecks_url": "env:KEPT_HC"},
@@ -10391,7 +10391,7 @@ class TwoWayNames(Shapes):
                                  ({"ntfy_url": "env:KEPT_NONE", "healthchecks_url": "http://[x"}, set()),
                                  ({"ntfy_url": "ntfy/t"}, set()), ({}, set()), ("x", set())):
                 self.assertEqual(s.kept_names({**servers, "alerts": alerts}),
-                                 {"localhost", "wpad", "isatap", "wall.beispiel.test", "192.0.2.4"} | more)
+                                 {"localhost", "wpad", "isatap", "unifi", "wall.beispiel.test", "192.0.2.4"} | more)
         self.rename("WPAD")
         self.assertIn("its DNS name stays: no device may take 'WPAD'", self.go("--apply"))
         self.assertEqual(self.fields(), ("kasse", "", "am Eingang #name=WPAD"))

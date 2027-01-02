@@ -73,14 +73,15 @@ After a rename in UniFi:
 
 The sync changes only the host name, aliases and description of an entry. It never changes an address or a MAC address, and
 never deletes an entry. OPNsense restarts Dnsmasq when a run changes or adds entries: a moment without DNS and DHCP.
+It also loads its firewall rules again: rules and Dnsmasq settings you saved there but haven't applied yet go live with it.
 
 Before you switch it on:
 
 - Whoever may edit clients in UniFi can then change DNS names in OPNsense and, with
-  [`new_addresses`](#new-hosts-entries-from-unifi), give a device a reserved address. No device gets the DNS name `wpad`,
-  `isatap` or `localhost`, or one in `url` under `[opnsense]` or `[unifi]` or in an alert address, unless it has it in
-  OPNsense. Besides these, only names in Hosts entries count as taken: a device can get a name that another one without an
-  entry uses over DHCP.
+  [`new_addresses`](#new-hosts-entries-from-unifi), give a device a reserved address. No device gets the DNS name `unifi`,
+  `wpad`, `isatap` or `localhost`, or one in `url` under `[opnsense]` or `[unifi]` or in an alert address, unless it has it
+  in OPNsense. Besides these, only names in Hosts entries count as taken: a device can get a name that another one without
+  an entry uses over DHCP.
 - Take **System: Deny config write** away from the [API user](requirements.md#the-api-key).
 - The first run writes a code after the note of each client with a Hosts entry, like `#tablet unifi-sync:5bed85bd`, to see
   later which side changed. Leave it there. If that run has more than `max_changes` (50) changes, allow it once (`--force`; in
