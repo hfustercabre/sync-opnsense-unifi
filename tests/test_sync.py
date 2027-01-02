@@ -10773,10 +10773,18 @@ class TwoWayNames(Shapes):
                         FakeOPNsense.state["hosts"].append(opn_host("m", "von-hand", ip, mac))
                     return rows
                 with mock.patch.object(s.OPNsense, "hosts", hosts):
-                    self.assertIn("warning: it was changed in OPNsense meanwhile", self.go("--apply"))
+                    self.assertIn("warning: the device or its address has a Hosts entry by now; left out, the next run looks again",
+                                  self.go("--apply"))
                 self.assertEqual((len(FakeOPNsense.state["hosts"]), self.writes(), self.user(self.NEW)["note"]), (3, [], "#reserve"))
                 FakeOPNsense.state["hosts"].pop()
                 FakeUniFi.state["users"].pop()
+
+    def test_the_entries_cannot_be_read_again(self):
+        self.newcomer()
+        for err in s.ApiError("HTTP 500", 500), s.Unreachable("timed out"):
+            with self.subTest(type(err).__name__), mock.patch.object(s.OPNsense, "hosts", side_effect=[FakeOPNsense.state["hosts"], err]):
+                self.assertIn(f"error: {err}", self.go("--apply", rc=1))
+                self.assertEqual((self.writes(), self.user(self.NEW)["note"]), ([], "#reserve"))    # no reload either
 
     def test_without_the_tag_a_name_is_a_label(self):
         for note in ("", "#reserved", "x#reserve", "#reserve-me", "x#reserve y"):

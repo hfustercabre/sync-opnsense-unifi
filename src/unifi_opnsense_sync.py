@@ -461,7 +461,7 @@ class Gone(NotSent):
 
 
 class Changed(NotSent):
-    """The entry isn't any more what the change was planned on."""
+    """OPNsense's entries aren't any more what the change was planned on."""
 
 
 class ReloadFailed(ApiError):
@@ -799,7 +799,7 @@ class OPNsense:
         """was: the entry's host_state when this was planned; Changed when it isn't that any more."""
         item = self._look("dnsmasq/settings/get_host", "host", "host", uuid)
         if was and host_state(item) != was:
-            raise Changed("OPNsense: the Hosts entry was changed since this run read it")
+            raise Changed("it was changed in OPNsense meanwhile")
         self._write(f"dnsmasq/settings/set_host/{path_part(uuid)}", {"host": host})
 
     def del_host(self, uuid: str) -> None:
@@ -3663,8 +3663,12 @@ class NetworkUpdates:
 def add_reserved(opn: OPNsense, host: dict[str, Any]) -> None:
     """Add a Hosts entry for #reserve, unless one added since the run read them has the device or the address: OPNsense
     takes both twice."""
-    if any(host["hwaddr"] in entry_macs(h) or host["ip"] in full_addresses(h) for h in opn.hosts()):
-        raise Changed("OPNsense: the device or its address has a Hosts entry since this run read them")
+    try:
+        hosts = opn.hosts()
+    except ApiError as err:
+        raise NotSent(str(err), err.status) from err
+    if any(host["hwaddr"] in entry_macs(h) or host["ip"] in full_addresses(h) for h in hosts):
+        raise Changed("the device or its address has a Hosts entry by now")
     opn.add_host(host)
 
 
@@ -3708,7 +3712,7 @@ def apply(plan: Plan, opn: OPNsense, classic: UniFiClassic, nets_api: Any, direc
             write(*args)
         except (Gone, Changed) as err:
             say("warning: it is gone from OPNsense; left out" if isinstance(err, Gone) else
-                "warning: it was changed in OPNsense meanwhile; left out, the next run looks again", file=sys.stderr)
+                f"warning: {err}; left out, the next run looks again", file=sys.stderr)
             touched.discard(fresh)                  # nothing saved yet: no reload
             made = False
 
