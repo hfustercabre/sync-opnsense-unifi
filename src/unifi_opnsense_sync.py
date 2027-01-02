@@ -97,7 +97,8 @@ ALIAS_MARK = "managed by unifi-sync"
 SKIP_TAG = "#nounifi"              # in an OPNsense Hosts description: don't copy this name to UniFi
 NAME_TAG_RE = re.compile(r"#name=([^#\r\n]*)", re.IGNORECASE)     # there too: the name for UniFi, up to the next #
 # In a UniFi client's note: give it a Hosts entry. With the blanks on one side, so that taking it off keeps the other lines.
-RESERVE_TAG_RE = re.compile(r"(?<![^\n])#reserve[,;.]*(?:[^\S\r\n]+(?:\r?\n)?|\r?\n)|[^\S\r\n]?(?<!\S)#reserve[,;.]*(?!\S)", re.IGNORECASE)
+RESERVE_TAG_RE = re.compile(r"(?<![^\n])[^\S\r\n]+#reserve[,;.]*[^\S\r\n]*\r?\n|(?<![^\n])#reserve[,;.]*(?:[^\S\r\n]+(?:\r?\n)?|\r?\n)"
+                            r"|[^\S\r\n]?(?<!\S)#reserve[,;.]*(?!\S)", re.IGNORECASE)
 # A host name OPNsense takes (core, Dnsmasq/FieldTypes/HostnameField.php), but one with a hyphen last, which DNS doesn't allow.
 HOST_RE = re.compile(r"(?![_-])[A-Za-z0-9_-]{1,63}(?<!-)")
 GIVEN_VLAN_RE = re.compile(r" \(vlan ([0-9]{1,4})\)$")   # what plan_vlans adds to a name another network has, as compared
@@ -2525,7 +2526,7 @@ def own_domain(h: dict, domains: tuple[str, list[dict[str, Any]]], networks: lis
 
 def named_so(h: dict, name: str, name_from: str) -> dict | None:
     """The Hosts entry with the description that gives its devices exactly this name; None: none can."""
-    # OPNsense keeps its settings in XML, which can't hold the last two.
+    # OPNsense keeps its settings in XML, which can't hold U+FFFE or U+FFFF.
     if "#" in name or CONTROL_RE.search(name) or {"\ufffe", "\uffff"} & set(name):
         return None
     descr = (h.get("descr") or "").strip()
@@ -2607,19 +2608,18 @@ def plan_renames(plan: Plan, hosts: list[dict], by_mac: dict[str, dict], cfg: di
     entries get that name. The old host name stays, as an alias of the same entry. domain: own_domain's, read once
     when a host name changes. kept: kept_names."""
     two, name_from = TwoWay(list(hosts), kept=kept), setting(cfg, "names", "name_from")
-    asks: list[dict[str, str]] = []                     # for each entry: MAC -> its new name
+    asks: list[tuple[str, set[str], dict[str, str]]] = []       # each entry's name and devices, MAC -> its new name
     for h in hosts:
-        was, asked = entry_name(h, name_from), {}
-        for mac in entry_macs(h):
+        was, macs, asked = entry_name(h, name_from), entry_macs(h), {}
+        for mac in macs:
             c = by_mac.get(mac, {})
             current, codes = (c.get("name") or "").strip(), NOTE_MARK_RE.findall(c.get("note") or "")
             if current and was and name_code(was) in codes and name_code(current) not in codes:
                 asked[mac] = current
-        asks.append(asked)
+        asks.append((was, macs, asked))
     # Those of an entry whose devices disagree get their old name back: in their other entries too.
-    split = {mac for asked in asks if len(set(asked.values())) > 1 for mac in asked}
-    for i, (h, asked) in enumerate(zip(hosts, asks)):
-        was, macs = entry_name(h, name_from), entry_macs(h)
+    split = {mac for _, _, asked in asks if len(set(asked.values())) > 1 for mac in asked}
+    for i, (h, (was, macs, asked)) in enumerate(zip(hosts, asks)):
         if len(set(asked.values())) < 2:
             asked = {mac: name for mac, name in asked.items() if mac not in split}
         if not asked:
@@ -2633,7 +2633,7 @@ def plan_renames(plan: Plan, hosts: list[dict], by_mac: dict[str, dict], cfg: di
         name, new_aliases = names[0], None
         host, why = host_name_of(name), ""
         if not host:
-            why = "the new one has no letters or digits for one"
+            why = "the new one has no letters a-z or digits for one"
         elif dnsmasq_setting(host.lower()):
             why = f"Dnsmasq takes '{host}' for a setting"
         elif host.lower() != old.lower():
@@ -2656,7 +2656,7 @@ def plan_renames(plan: Plan, hosts: list[dict], by_mac: dict[str, dict], cfg: di
         if new is None:
             two.held |= set(asked)
             plan.notes.append(f"{label}: OPNsense can't have the name UniFi has now, '{name}' (it holds a # or a control "
-                              "character): both stay as they are")
+                              "or other hidden character): both stay as they are")
             continue
         if new_aliases is not None:
             new["aliases"] = ",".join(new_aliases)
@@ -2742,7 +2742,7 @@ def plan_new_entries(plan: Plan, two: TwoWay, clients: list[dict], not_stored: l
         if not name:
             why = "it has no name in UniFi"
         elif named_so({}, name, name_from) is None:
-            why = "OPNsense can't have a name with a # or a control character"
+            why = "OPNsense can't have a name with a # or a control or other hidden character"
         elif mac in own:
             why = "it is one of UniFi's own devices"
         elif c.get("blocked"):
@@ -3279,7 +3279,7 @@ def plan_names_to_opnsense(clients: list[dict], leases: list[dict], hosts: list[
         if require_tag and require_tag not in tags:
             continue
         if mac in manual_macs:
-            plan.notes.append(f"{name} ({mac}): skipped, it already has a hand-made Dnsmasq host entry")
+            plan.notes.append(f"{name} ({mac}): skipped, it already has a Dnsmasq host entry")
             continue
         if mac in copies:
             continue

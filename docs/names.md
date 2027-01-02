@@ -77,7 +77,8 @@ After a rename in UniFi:
 - If the DNS name can't change, it stays, and the new name is written only in the description. A note says why: for example,
   another device has that name, or the entry has no address. The sync doesn't try again by itself: once the reason is gone,
   set the host name in OPNsense.
-- A UniFi name with a `#` can't be written in OPNsense. Both sides stay as they are, with a note.
+- A UniFi name with a `#`, or with a line break or other hidden control character, can't be written in OPNsense. Both sides
+  stay as they are, with a note.
 
 The sync changes only the host name, aliases and description of an entry. It never changes an address or a MAC address, and
 never deletes an entry. OPNsense restarts Dnsmasq when a run changes or adds entries: a moment without DNS and DHCP.
@@ -98,6 +99,7 @@ Before you switch it on:
 - Until a device has its code, OPNsense's name wins. Codes that `clear_names` or an earlier use of both ways wrote count, so
   then the first run can already rename entries.
 - Use it with only one OPNsense per UniFi site.
+- Without the panel, if `--apply` is already on, take it out first and look at a dry run.
 
 ### New Hosts entries from UniFi
 
@@ -125,7 +127,7 @@ free address, and takes the tag off. The device gets the address when it next as
   switches.
 - The sync never gives the first two and last two addresses of a network (`.0`, `.1`, `.254` and `.255` in a /24).
 - Its host name is made as after a rename. If that one is taken, or Dnsmasq would read it as a setting (like `10m`), it ends
-  in the last four digits of the MAC address. If that doesn't work either, or the name has no letters or digits for one, the
+  in the last four digits of the MAC address. If that doesn't work either, or the name has no letters a-z or digits for one, the
   entry has no DNS name.
 - A device that already has a Hosts entry keeps it: only the tag goes.
 - With [New devices](alerts.md#new-devices) on, a device it hasn't told of yet is still announced in the run that adds its

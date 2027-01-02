@@ -205,8 +205,7 @@ class TwoWay(unittest.TestCase):
         self.settle()
         self.assertEqual(c["name"], "Third")
         self.assertIn("third", self.dns())
-        for name in before:
-            self.assertIn(name, self.dns(), f"{name} stopped working")
+        self.assert_kept(before)
         for h in self.hosts:
             if c["mac"] in h["hwaddr"]:
                 h["descr"] = "#name=From OPN"

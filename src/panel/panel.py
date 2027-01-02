@@ -153,8 +153,9 @@ GROUPS: tuple[tuple[str, tuple[Field, ...]], ...] = (
         ("names.list_unreserved", "List devices without a Hosts entry", NOT_WHEN_UNIFI_OWNS, "bool", ()),
         ("names.networks", "Networks that aren't /24", "Like 172.16.0.0/16, with commas. " + NOT_WHEN_UNIFI_OWNS, "commas", ()),
         ("names.new_addresses", "Addresses for new devices",
-         ("Only with Both: a named, connected device with #reserve in its UniFi note and no Hosts entry yet gets one, with one "
-          "of these that is free. One range per line: network = first-last, like 198.51.100.0/24 = 198.51.100.100-198.51.100.149."), "map", ()),
+         ("Only with Both: a named, connected device with #reserve in its UniFi note and no Hosts entry yet gets one, with a "
+          "free one of these in the network it is on. One range per line: network = first-last, like 198.51.100.0/24 = "
+          "198.51.100.100-198.51.100.149."), "map", ()),
         ("names.domain", "Domain", UNIFI_OWNS, "text", ()),
         ("names.reserve_ip", "Reserve the current address", UNIFI_OWNS, "bool", ()),
         ("names.require_tag", "Only devices with this tag", UNIFI_OWNS, "text", ()),

@@ -830,7 +830,7 @@ class PlanNamesToOpnsense(unittest.TestCase):
         p = s.plan_names_to_opnsense(clients, self.leases, hosts, self.cfg)
         self.assertEqual(len(p.actions), 1)
         self.assertEqual(p.actions[0].payload["host"], "printer-aa02")
-        self.assertTrue(any("hand-made" in n for n in p.notes))
+        self.assertTrue(any("already has a Dnsmasq host entry" in n for n in p.notes))
 
     def test_require_tag_and_dns_only(self):
         clients = [{"mac": "aa:aa:aa:aa:aa:01", "name": "a", "note": "#dns"},
@@ -886,7 +886,7 @@ class PlanNamesToOpnsense(unittest.TestCase):
                 self.assertFalse([x for x in p.actions if x.ref == "h2"], p.actions)
                 self.assertEqual([(x.op, x.payload.get("hwaddr")) for x in p.actions],
                                  [("create", b)] * (len(clients) - 1))
-                self.assertEqual(p.notes, [edited, f"Workshop ({a}): skipped, it already has a hand-made Dnsmasq host entry"])
+                self.assertEqual(p.notes, [edited, f"Workshop ({a}): skipped, it already has a Dnsmasq host entry"])
 
     def test_entries_that_stay_keep_their_names(self):
         # An own entry left as it is (its device no longer named with prune off, or skipped this run)
@@ -967,7 +967,7 @@ class PlanNamesToOpnsense(unittest.TestCase):
                              "fix the mark or delete its description" for h in ("kitchen", "hall")]
                     if reserve:
                         self.assertEqual(p.actions, [])
-                        notes += [f"{n} ({m}): skipped, it already has a hand-made Dnsmasq host entry"
+                        notes += [f"{n} ({m}): skipped, it already has a Dnsmasq host entry"
                                   for n, m in (("Kitchen", a), ("Hall", b))]
                     else:                               # their names stay the user's
                         self.assertEqual([x.payload["host"] for x in p.actions], ["kitchen-4401", "hall-4402"])
@@ -10324,7 +10324,7 @@ class TwoWayNames(Shapes):
         self.entry("b").update(aliases="medien.beispiel.test,Presse", cnames="web.beispiel.test")
         for name, why in (("Drucker", "'Drucker' is in use"), ("presse", "'presse' is in use"), ("Medien", "'Medien' is in use"),
                           ("web", "'web' is in use"), ("10m", "Dnsmasq takes '10m' for a setting"), ("Ignore", "Dnsmasq takes 'Ignore' for a setting"),
-                          ("電視", "the new one has no letters or digits for one")):
+                          ("電視", "the new one has no letters a-z or digits for one")):
             with self.subTest(name=name):
                 self.rename(name)
                 out = self.go("--apply")
@@ -10360,7 +10360,6 @@ class TwoWayNames(Shapes):
     def test_a_kept_name_it_has_and_another_device_too(self):
         self.entry("b")["host"] = "wall"
         with mock.patch.object(s, "kept_names", lambda cfg: {"wall.beispiel.test"}):
-            self.go("--apply")
             self.rename("wall")
             self.assertIn("no device may take 'wall'", self.go("--apply"))
             self.entry().update(aliases="wall.beispiel.test", descr="")
@@ -10482,7 +10481,7 @@ class TwoWayNames(Shapes):
                  "i.test"),
                 ("", [range_("172.18.6.0", "172.18.6.99", "interface", "anders.test"), range_("172.18.5.0", "", "range", "offen.test")],
                  "beispiel.test")):
-            with self.subTest(domain=domain):
+            with self.subTest(domain=domain, ranges=[r["domain"] for r in ranges]):
                 FakeOPNsense.state["ranges"] = ranges
                 self.entry().update(host="kasse", aliases="", domain=own, descr="")
                 self.go("--apply")
@@ -10624,6 +10623,25 @@ class TwoWayNames(Shapes):
         self.assertNotIn("both sides", out)
         self.assertEqual([self.user(m)["name"] for m in (self.A, self.B)], ["theke", "theke"])
 
+    def test_clear_names(self):
+        self.cfg["names"]["clear_names"] = True
+        self.rename("theke")
+        self.go("--apply")
+        FakeOPNsense.state["hosts"].pop(0)
+        self.go("--apply")
+        self.assertEqual((self.user()["name"], self.user()["note"]), ("", ""))
+        FakeOPNsense.state["hosts"].pop(0)
+        FakeOPNsense.state["hosts"].append(opn_host("c", "lampe", "172.18.5.11", "02:00:00:00:01:03"))  # an empty Hosts list clears nothing
+        self.rename("Neuer", self.B)                    # newer than the one agreed on: it stays
+        self.go("--apply")
+        self.assertEqual((self.user(self.B)["name"], self.user(self.B)["note"]), ("Neuer", ""))
+
+    def test_the_default_direction_changes_nothing_in_opnsense(self):
+        self.cfg["names"] = {}
+        self.rename("theke")
+        self.assertNotIn("both sides", self.go("--apply"))
+        self.assertEqual((self.user()["name"], self.writes()), ("kasse", []))
+
     # --- what goes wrong between the two servers
 
     def test_refused_by_opnsense_then_taken(self):
@@ -10678,7 +10696,6 @@ class TwoWayNames(Shapes):
         self.go("--apply")
         self.rename("eins")
         self.rename("zwei", self.B)
-        FakeOPNsense.calls.clear()
         out = self.go("--apply")
         self.assertIn("its devices have different new names in UniFi (eins, zwei): 'kasse' stays", out)
         self.assertNotIn("UniFi gets", out)
@@ -10771,25 +10788,6 @@ class TwoWayNames(Shapes):
         self.go("--apply", rc=1)
         self.assertEqual((self.fields()[0], self.user()["name"], self.writes()), ("kasse", "theke", []))
 
-    def test_clear_names(self):
-        self.cfg["names"]["clear_names"] = True
-        self.rename("theke")
-        self.go("--apply")
-        FakeOPNsense.state["hosts"].pop(0)
-        self.go("--apply")
-        self.assertEqual((self.user()["name"], self.user()["note"]), ("", ""))
-        FakeOPNsense.state["hosts"].pop(0)
-        FakeOPNsense.state["hosts"].append(opn_host("c", "lampe", "172.18.5.11", "02:00:00:00:01:03"))
-        self.rename("Neuer", self.B)                    # newer than the one agreed on: it stays
-        self.go("--apply")
-        self.assertEqual((self.user(self.B)["name"], self.user(self.B)["note"]), ("Neuer", ""))
-
-    def test_the_default_direction_changes_nothing_in_opnsense(self):
-        self.cfg["names"] = {}
-        self.rename("theke")
-        self.go("--apply")
-        self.assertEqual((self.user()["name"], self.writes()), ("kasse", []))
-
     # --- #reserve
 
     def newcomer(self, note="#reserve", name="Neue Kamera", ip="172.18.5.210", mac=NEW, leased=True, **live):
@@ -10799,8 +10797,8 @@ class TwoWayNames(Shapes):
             FakeOPNsense.state["leases"].append(opn_lease(ip or "172.18.5.210", mac, "x", "vlan0205", "Presse", expire=0))
         self.cfg["names"]["new_addresses"] = {"172.18.5.0/24": "172.18.5.8-172.18.5.12"}
 
-    def added(self, mac=NEW):
-        return [h for h in FakeOPNsense.state["hosts"] if h.get("hwaddr") == mac]
+    def added(self):
+        return [h for h in FakeOPNsense.state["hosts"] if h.get("hwaddr") == self.NEW]
 
     def waits(self, why):
         out = self.go("--apply")
@@ -11090,12 +11088,16 @@ class TwoWayNames(Shapes):
         code = s.HOST_MARK + s.name_code("kasse")
         for note, left in (("Anna\n#reserve Regal", "Anna\nRegal"), ("Anna\r\n#reserve\r\nRegal", "Anna\r\nRegal"),
                            ("Anna #reserve Regal", "Anna Regal"), ("#Reserve; Regal", "Regal"), ("Anna #reserve\nRegal", "Anna\nRegal"),
-                           ("Anna\n#reserve \nRegal", "Anna\nRegal"), ("Anna\n#reserve\n\nRegal", "Anna\n\nRegal")):
+                           ("Anna\n#reserve \nRegal", "Anna\nRegal"), ("Anna\n#reserve\n\nRegal", "Anna\n\nRegal"),
+                           ("Anna\n #reserve\nRegal", "Anna\nRegal"), ("Anna\n\t #reserve \n\nRegal", "Anna\n\nRegal")):
             for before, after in ("", " " + code), (code + "\n", ""):
                 with self.subTest(note=note, before=before):
                     self.user()["note"] = before + note + after
                     self.go("--apply")
                     self.assertEqual(self.user()["note"], before + left + after)
+        self.user()["note"] = code + "\n#reserve"
+        self.go("--apply")
+        self.assertEqual(self.user()["note"], code)
 
     def test_the_code_of_no_name_agrees_with_nothing(self):
         self.entry().update(host="", descr="")

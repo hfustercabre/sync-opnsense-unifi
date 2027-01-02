@@ -58,7 +58,8 @@ Hosts entry is one of them.
 Before you restore one server, take `--apply` out of `SYNC_ARGS` in `sync.env` (Docker: then run
 `docker compose up -d --force-recreate`). After restoring, do a dry run before you put `--apply` back. Otherwise an older
 OPNsense's VLANs and names go to UniFi, or an older UniFi's tags and client groups go to OPNsense's aliases.
-With [two-way names](names.md#both-ways), a `#reserve` in a restored note makes its Hosts entry again.
+With [two-way names](names.md#both-ways), a `#reserve` in a restored note gives the device a Hosts entry again,
+if it has none.
 
 ## Exit codes
 
@@ -79,8 +80,8 @@ In these cases the other changes are made first, and then the run ends with `1`:
 
 - UniFi refuses a VLAN's network or a client's name;
 - OPNsense refuses an alias or, with [two-way names](names.md#both-ways), a Hosts entry;
-- with two-way names, a device has `#reserve` or a new name in UniFi, but the UniFi sign-in may only read (another change to
-  UniFi in that run is refused and still stops it);
+- with two-way names, a Hosts entry is to be added or renamed from UniFi, but the UniFi sign-in may only read (another change
+  to UniFi in that run is refused and still stops it);
 - UniFi lists no client at all (`names`, `aliases`, `joins`);
 - UniFi's client groups can't be read (`aliases`);
 - the `joins` or `wifi` job can't do its check.
