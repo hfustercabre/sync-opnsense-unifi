@@ -10386,6 +10386,8 @@ class TwoWayNames(Shapes):
     def test_names_that_no_device_may_take(self):
         self.assertEqual(s.kept_names({"opnsense": {"url": "https://Wall.beispiel.test:8443"}, "unifi": {"url": "https://192.0.2.4"}}),
                          {"localhost", "wpad", "isatap", "unifi", "wall.beispiel.test", "192.0.2.4"})
+        self.assertEqual(s.kept_names({"opnsense": {"url": "https://Café.beispiel.test"}, "unifi": {"url": "https://é..test"}}),
+                         {"localhost", "wpad", "isatap", "unifi", "café.beispiel.test", "xn--caf-dma.beispiel.test", "é..test"})
         servers = {"opnsense": {"url": "https://wall.beispiel.test./"}, "unifi": {"url": "https://192.0.2.4"}}
         with mock.patch.dict(os.environ, {"KEPT_HC": "http://ping.beispiel.test/x"}):
             for alerts, more in (({"ntfy_url": "http://ntfy.beispiel.test:81/t", "healthchecks_url": "env:KEPT_HC"},

@@ -2570,7 +2570,8 @@ def kept_names(cfg: dict) -> set[str]:
     hosts = set()
     for url in urls:
         with contextlib.suppress(ValueError):                   # no address: "http://[x"
-            hosts.add((urllib.parse.urlsplit(url).hostname or "").rstrip("."))
+            hosts.add(host := (urllib.parse.urlsplit(url).hostname or "").rstrip("."))
+            hosts.add(host.encode("idna").decode())            # the name that is asked for when it isn't ASCII
     return {"localhost", "wpad", "isatap", "unifi", *hosts} - {""}
 
 
