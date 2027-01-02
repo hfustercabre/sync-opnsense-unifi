@@ -19,8 +19,8 @@ This is from a copy of the repository. In an installed copy the script is where 
 folder.
 
 To learn whether a UniFi key may make changes, `--check` reads its admin's role and asks for a new network without any
-fields, which UniFi must refuse. The `joins` job does the same before it sends a message, and `names` before it
-writes anything from UniFi to OPNsense.
+fields, which UniFi must refuse. The `joins` job does the same before it sends a message, and `names`, with two-way
+names, before it writes anything from UniFi to OPNsense.
 
 ## Without the guided setup
 
@@ -79,8 +79,8 @@ In these cases the other changes are made first, and then the run ends with `1`:
 
 - UniFi refuses a VLAN's network or a client's name;
 - OPNsense refuses an alias or, with [two-way names](names.md#both-ways), a Hosts entry;
-- a device has `#reserve` or a new name in UniFi, but the UniFi sign-in may only read (`names`; another change to UniFi in
-  that run is refused and still stops it);
+- with two-way names, a device has `#reserve` or a new name in UniFi, but the UniFi sign-in may only read (another change to
+  UniFi in that run is refused and still stops it);
 - UniFi lists no client at all (`names`, `aliases`, `joins`);
 - UniFi's client groups can't be read (`aliases`);
 - the `joins` or `wifi` job can't do its check.

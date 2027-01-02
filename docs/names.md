@@ -33,6 +33,9 @@ says otherwise:
 networks = ["172.16.0.0/16"]
 ```
 
+With [both ways](#both-ways), set it too for a network larger than a /24 whose DHCP range has a domain for the whole
+interface: else the old name with the domain can be wrong after a rename.
+
 UniFi may know no address for a wired device. Then its DHCP lease decides, or the leases of other devices in the VLAN of
 the network UniFi saw it in. (UniFi's default network has no VLAN: there, those in the OPNsense interface of the same
 name.)
@@ -43,12 +46,14 @@ both.
 ## Both ways
 
 With `direction = "both"` in `[names]`, a device with a Hosts entry that you rename in UniFi is renamed in OPNsense too.
+Entries with `#nounifi` are left alone on both sides. UniFi's own access points and switches are not clients: renaming one in
+UniFi changes nothing in OPNsense.
 
 | Since the last run | What happens |
 |---|---|
 | Renamed in UniFi | Its Hosts entry gets the new name. |
 | Renamed in OPNsense | UniFi gets the new name. |
-| Renamed on both, differently | OPNsense's name stays, and a note tells you. |
+| Renamed on both, differently | UniFi gets OPNsense's name, and a note tells you. |
 | Name cleared in UniFi | OPNsense's name is put back. |
 
 An entry with `#name=` is named by it. To rename such a device in OPNsense, change or remove the `#name=`: changing the
@@ -106,7 +111,8 @@ Then give the device a name and write `#reserve` in its note in UniFi. The next 
 free address, and takes the tag off. The device gets the address when it next asks for one, for example when it reconnects.
 
 - The device has to be connected, with an address from OPNsense's DHCP in one of those networks. Until then the tag waits,
-  with a note that says why. A wired device whose address UniFi doesn't show works only on a VLAN.
+  with a note that says why. A wired device whose address UniFi doesn't show works only on a VLAN, and only while it has
+  a single DHCP lease running.
 - It keeps its current address if that is in the range and not taken. Else it gets the lowest free one.
 - An address counts as taken when a Hosts entry, a DHCP lease or a connected client has it. The sync sees an address set on
   the device itself only if UniFi shows it for a connected client. Leave the others out of the range: those of devices that
@@ -118,7 +124,7 @@ free address, and takes the tag off. The device gets the address when it next as
   entry has no DNS name.
 - A device that already has a Hosts entry keeps it: only the tag goes.
 - With [New devices](alerts.md#new-devices) on, a device it hasn't told of yet is still announced in the run that adds its
-  entry.
+  entry (unless no Hosts entry had a MAC address yet).
 
 ## Devices without a Hosts entry
 

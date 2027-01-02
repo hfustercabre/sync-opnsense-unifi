@@ -17,9 +17,10 @@ Independent jobs, each can be switched off in the config:
                                  address) in UniFi's client list. OPNsense owns
                                  the names. Optional: clear a name it gave once
                                  its entry is gone (names.clear_names).
-           both ways             (names.direction = "both") A device renamed in UniFi
-                                 is renamed in OPNsense too, and one tagged #reserve
-                                 there gets a Hosts entry (names.new_addresses).
+           both ways             (names.direction = "both") A device with a Hosts entry
+                                 that is renamed in UniFi is renamed in OPNsense too.
+                                 A named device tagged #reserve in UniFi gets a Hosts
+                                 entry (names.new_addresses).
            UniFi -> OPNsense     (names.direction = "unifi_to_opnsense", the old
                                  direction)
   aliases  UniFi -> OPNsense     #tags in a UniFi client's note (e.g. "#tv #printer")
@@ -95,7 +96,8 @@ SEEN_MARK_RE = re.compile(rf"(?:^|\s){SEEN_MARK}([0-9a-f]{{8}})(?![\w:])")
 ALIAS_MARK = "managed by unifi-sync"
 SKIP_TAG = "#nounifi"              # in an OPNsense Hosts description: don't copy this name to UniFi
 NAME_TAG_RE = re.compile(r"#name=([^#\r\n]*)", re.IGNORECASE)     # there too: the name for UniFi, up to the next #
-RESERVE_TAG_RE = re.compile(r"(?:^|\s)#reserve[,;.]*(?!\S)", re.IGNORECASE)    # in a UniFi client's note: give it a Hosts entry
+# In a UniFi client's note: give it a Hosts entry. With the blanks on one side, so that taking it off keeps the other lines.
+RESERVE_TAG_RE = re.compile(r"(?<![^\n])#reserve[,;.]*(?:[^\S\r\n]+|\r?\n)|[^\S\r\n]?(?<!\S)#reserve[,;.]*(?!\S)", re.IGNORECASE)
 # A host name OPNsense takes (core, Dnsmasq/FieldTypes/HostnameField.php), but one with a hyphen last, which DNS doesn't allow.
 HOST_RE = re.compile(r"(?![_-])[A-Za-z0-9_-]{1,63}(?<!-)")
 GIVEN_VLAN_RE = re.compile(r" \(vlan ([0-9]{1,4})\)$")   # what plan_vlans adds to a name another network has, as compared
@@ -2595,7 +2597,7 @@ def plan_renames(plan: Plan, hosts: list[dict], by_mac: dict[str, dict], cfg: di
         for mac in macs:
             c = by_mac.get(mac, {})
             current, codes = (c.get("name") or "").strip(), NOTE_MARK_RE.findall(c.get("note") or "")
-            if current and name_code(was) in codes and name_code(current) not in codes:
+            if current and was and name_code(was) in codes and name_code(current) not in codes:
                 asked[mac] = current
         if not asked:
             continue
@@ -5789,6 +5791,9 @@ def run(cfg: dict, jobs: list[str], *, do_apply: bool, force: bool,
                 plan_new_entries(in_opn, two, clients, not_stored, names_cfg, domain, leases,
                                  lambda: vlan_of_devices(opn_vlans(), classic_nets(), cfg.get("vlans") or {}),
                                  official.device_macs if official else classic.device_macs)
+                if not two.hosts:                       # a #reserve that only waits
+                    total.notes.append("OPNsense has no Dnsmasq Hosts entries; no names to copy")
+                    total.not_done.append("names")
             names_plan = plan_names_to_unifi(two.hosts if two else hosts, clients, usergroups() if use_groups else [],
                                              # No entries at all clear nothing: a wrong answer would look the same.
                                              names_cfg if hosts else {**names_cfg, "clear_names": False},

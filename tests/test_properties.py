@@ -118,6 +118,8 @@ class TwoWay(unittest.TestCase):
             if r.random() < .2:
                 self.host(r.choice([name, f"{name}b"]), f"198.51.100.{i + 1}", mac, "")
         if r.random() < .2:
+            if r.random() < .5:                         # the second device has the shared entry only
+                self.hosts = [h for h in self.hosts if h["hwaddr"] != self.clients[1]["mac"]]
             self.hosts[0]["hwaddr"] += "," + self.clients[1]["mac"]
 
     def host(self, host, ip, mac, descr):
@@ -144,7 +146,7 @@ class TwoWay(unittest.TestCase):
                 rows[a.ref].update(a.payload)
         self.assertNotIn("wpad", self.dns())
         for h in self.hosts:
-            self.assertFalse(s.dnsmasq_setting(h["host"].lower()), h)
+            self.assertNotEqual(h["host"].lower(), "10m", h)       # written out: the planner uses s.dnsmasq_setting
         return plan.actions
 
     def settle(self):
@@ -188,6 +190,18 @@ class TwoWay(unittest.TestCase):
             if new in ("Kitchen TV", "Printer 2"):      # no other entry has their host name at the start
                 self.assertIn(s.slug_hostname(new), now)
             self.assertIn(new, [s.entry_name(h, self.cfg["name_from"]) for h in self.hosts if c["mac"] in h["hwaddr"]])
+        if "#" in new:
+            return
+        c["name"] = "Third"                             # a second rename in UniFi is taken too
+        self.settle()
+        self.assertEqual(c["name"], "Third")
+        for h in self.hosts:
+            if c["mac"] in h["hwaddr"]:
+                h["descr"] = "#name=From OPN"
+        if r.random() < .5:
+            c["name"] = "Fourth"                        # both sides: OPNsense's wins
+        self.settle()
+        self.assertEqual(c["name"], "From OPN")
 
     @given(st.randoms(use_true_random=False))
     def test_any_edits_settle(self, r):
@@ -207,7 +221,10 @@ class TwoWay(unittest.TestCase):
                     self.assertIn(name, now, f"{name} stopped working")
                     if len(devices) == 1:
                         self.assertLessEqual(devices, now[name], f"{name} moved")
+        before = self.dns()
         self.settle()
+        for name in before:
+            self.assertIn(name, self.dns(), f"{name} stopped working")
         for c in self.clients:
             if "#" not in c["name"]:
                 self.assertIn(c["name"], [s.entry_name(h, self.cfg["name_from"]) for h in self.hosts if c["mac"] in h["hwaddr"]])
