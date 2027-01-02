@@ -10366,6 +10366,13 @@ class TwoWayNames(Shapes):
     def test_names_that_no_device_may_take(self):
         self.assertEqual(s.kept_names({"opnsense": {"url": "https://Wall.beispiel.test:8443"}, "unifi": {"url": "https://192.0.2.4"}}),
                          {"localhost", "wpad", "isatap", "wall.beispiel.test", "192.0.2.4"})
+        servers = {"opnsense": {"url": "https://wall.beispiel.test./"}, "unifi": {"url": "https://192.0.2.4"}}
+        with mock.patch.dict(os.environ, {"KEPT_HC": "http://ping.beispiel.test/x"}):
+            for alerts, more in (({"ntfy_url": "http://ntfy.beispiel.test:81/t", "healthchecks_url": "env:KEPT_HC"},
+                                  {"ntfy.beispiel.test", "ping.beispiel.test"}),
+                                 ({"ntfy_url": "env:KEPT_NONE", "healthchecks_url": "http://[x"}, set()), ({}, set()), ("x", set())):
+                self.assertEqual(s.kept_names({**servers, "alerts": alerts}),
+                                 {"localhost", "wpad", "isatap", "wall.beispiel.test", "192.0.2.4"} | more)
         self.rename("WPAD")
         self.assertIn("its DNS name stays: no device may take 'WPAD'", self.go("--apply"))
         self.assertEqual(self.fields(), ("kasse", "", "am Eingang #name=WPAD"))
@@ -10469,7 +10476,8 @@ class TwoWayNames(Shapes):
         self.rename("tresen")
         for settings in ({"dhcp": []}, {"dhcp_ranges": "x"}, {}):
             FakeOPNsense.state["settings"] = settings
-            self.assertIn("OPNsense GET dnsmasq/settings/get: unexpected answer", self.go("--apply", rc=1))
+            # The answer isn't quoted: it holds all of Dnsmasq's settings.
+            self.assertIn("OPNsense GET dnsmasq/settings/get: unexpected answer\n", self.go("--apply", rc=1))
         self.assertEqual(self.entry()["host"], "theke")
 
     def test_a_typed_alias_stays(self):
@@ -10748,6 +10756,8 @@ class TwoWayNames(Shapes):
         FakeOPNsense.state["leases"].append(opn_lease("172.18.5.210", self.NEW, "x", expire=0))
         self.go("--apply")
         self.assertEqual((len(self.added()), self.user()["name"]), (1, "kasse"))
+        # B has a code and no entry any more, as all have when OPNsense's answer is wrong: nothing is cleared.
+        self.assertEqual((self.user(self.B)["name"], self.user(self.B)["note"]), ("drucker", s.HOST_MARK + s.name_code("drucker")))
 
     def test_the_lowest_address_of_several_ranges(self):
         for ranges, ip in ((["172.18.5.20-172.18.5.21", "172.18.5.9-172.18.5.10"], "172.18.5.20"),

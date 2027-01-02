@@ -73,8 +73,10 @@ After a rename in UniFi:
 Before you switch it on:
 
 - Whoever may edit clients in UniFi can then change DNS names in OPNsense and, with
-  [`new_addresses`](#new-hosts-entries-from-unifi), give a device a reserved address. No device gets the names `wpad`,
-  `isatap` and `localhost`, or a name in `url` under `[opnsense]` or `[unifi]`, unless it has it in OPNsense.
+  [`new_addresses`](#new-hosts-entries-from-unifi), give a device a reserved address. No device gets the DNS name `wpad`,
+  `isatap` or `localhost`, or one in `url` under `[opnsense]` or `[unifi]` or in an alert address, unless it has it in
+  OPNsense. Besides these, only names in Hosts entries count as taken: a device can get a name that another one without an
+  entry uses over DHCP.
 - Take **System: Deny config write** away from the [API user](requirements.md#the-api-key).
 - The first run writes a code after the note of each client with a Hosts entry, like `#tablet unifi-sync:5bed85bd`, to see
   later which side changed. Leave it there. If that is more than `max_changes` (50) devices, run it once with `--force`.

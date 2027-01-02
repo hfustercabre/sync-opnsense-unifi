@@ -2555,8 +2555,18 @@ class TwoWay:
 
 def kept_names(cfg: dict) -> set[str]:
     """DNS names that nobody may give a device in UniFi: programs trust who answers to them. Browsers take their proxy from
-    wpad, and the sync sends its keys to the servers of its two addresses."""
-    return {"localhost", "wpad", "isatap", *(str(urllib.parse.urlsplit(cfg[its]["url"]).hostname) for its in ("opnsense", "unifi"))}
+    wpad, and the sync sends its keys to the servers of its two addresses and the alerts' token to theirs."""
+    urls, alerts = [cfg["opnsense"]["url"], cfg["unifi"]["url"]], cfg.get("alerts")
+    if isinstance(alerts, dict):
+        for key in ("ntfy_url", "healthchecks_url"):
+            with contextlib.suppress(ConfigError):              # one that can't be used is sent nothing
+                if url := alert_url(alerts, key):
+                    urls.append(url)
+    hosts = set()
+    for url in urls:
+        with contextlib.suppress(ValueError):                   # no address: "http://[x"
+            hosts.add((urllib.parse.urlsplit(url).hostname or "").rstrip("."))
+    return {"localhost", "wpad", "isatap", *hosts} - {""}
 
 
 def dns_names(h: dict, domain: Callable[[dict], str]) -> set[str]:

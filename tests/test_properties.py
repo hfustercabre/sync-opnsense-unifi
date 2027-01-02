@@ -104,7 +104,7 @@ class NormMac(unittest.TestCase):
 
 class TwoWay(unittest.TestCase):
     """names.direction = "both" on a made-up network: random names, edits on both sides, refused writes."""
-    NAMES = ("tv", "TV", "Kitchen TV", "kitchen-tv", "Printer 2", "printer-2", "Büro", "電視", "10m", "a#b", "lamp", "nas_1", "tv.lan.test")
+    NAMES = ("tv", "TV", "Kitchen TV", "kitchen-tv", "Printer 2", "printer-2", "Büro", "電視", "10m", "a#b", "lamp", "nas_1", "tv.lan.test", "wpad")
 
     def start(self, r):
         self.cfg = {"direction": "both", "name_from": r.choice(["host", "description"])}
@@ -140,6 +140,9 @@ class TwoWay(unittest.TestCase):
             a.made = all(n.made for n in a.needs) and not refuses()
             if a.made:
                 rows[a.ref].update(a.payload)
+        self.assertNotIn("wpad", self.dns())
+        for h in self.hosts:
+            self.assertFalse(s.dnsmasq_setting(h["host"].lower()), h)
         return plan.actions
 
     def settle(self):
@@ -163,6 +166,8 @@ class TwoWay(unittest.TestCase):
         before, c = self.dns(), r.choice(self.clients)
         old, c["name"] = c["name"], r.choice(self.NAMES)
         new = c["name"]
+        if r.random() < .5:
+            r.choice([o for o in self.clients if o is not c])["name"] = new     # a second one, the same name
         for _ in range(2):
             self.sync(lambda: r.random() < .4)
         self.settle()
