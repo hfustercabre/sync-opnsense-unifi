@@ -10418,6 +10418,14 @@ class TwoWayNames(Shapes):
         self.go("--apply")
         self.assertEqual((self.added()[0]["host"], self.added()[0]["descr"]), ("wpad-0109", "#name=wpad"))
 
+    def test_a_kept_name_in_the_domain_of_its_range(self):
+        FakeOPNsense.state["ranges"] = [{"start_addr": "172.18.5.1", "end_addr": "172.18.5.250", "domain": "vlan.test"}]
+        self.entry()["domain"] = "eigen.test"
+        self.rename("Wall")
+        with mock.patch.object(s, "kept_names", lambda cfg: {"wall.vlan.test"}):
+            self.assertIn("its DNS name stays: no device may take 'Wall'", self.go("--apply"))
+        self.assertEqual(self.entry()["host"], "kasse")
+
     def test_the_host_for_every_name_stays(self):
         self.entry().update(host="*", descr="#name=Alt")
         self.go("--apply")
@@ -10481,11 +10489,16 @@ class TwoWayNames(Shapes):
                 self.rename("theke")
                 self.go("--apply")
                 self.assertEqual(self.entry()["aliases"], f"kasse,kasse.{domain}")
-        self.cfg["names"]["networks"] = ["172.18.0.0/16"]
         FakeOPNsense.state["ranges"] = [range_("172.18.6.100", "172.18.6.199", "interface", "weit.test")]
-        self.rename("tresen")
-        self.go("--apply")
-        self.assertIn("theke.weit.test", self.entry()["aliases"])
+        for key, networks in ("networks", ["172.18.0.0/16"]), ("new_addresses", {"172.18.0.0/16": "172.18.7.8-172.18.7.9"}):
+            with self.subTest(key=key):
+                self.entry().update(host="theke", aliases="", descr="")
+                self.cfg["names"].update(networks=[], new_addresses={})
+                self.cfg["names"][key] = networks
+                self.go("--apply")
+                self.rename("tresen")
+                self.go("--apply")
+                self.assertEqual(self.entry()["aliases"], "theke,theke.weit.test")
 
     def test_the_general_domain_and_bad_answers(self):
         for settings, aliases in (({"dhcp": {"domain": "eigen.test", "%domain": "system.test"}}, "kasse,kasse.eigen.test"),
@@ -10834,6 +10847,13 @@ class TwoWayNames(Shapes):
                 FakeOPNsense.state["hosts"].pop()
                 FakeUniFi.state["users"].pop()
 
+    def test_its_dns_name_in_a_range_with_its_own_domain(self):
+        FakeOPNsense.state["ranges"] = [{"start_addr": "172.18.5.1", "end_addr": "172.18.5.250", "domain": "vlan.test"}]
+        self.entry("b").update(host="", aliases="lampe.vlan.test")
+        self.newcomer(name="lampe")
+        self.go("--apply")
+        self.assertEqual(self.added()[0]["host"], "lampe-0109")
+
     def test_a_new_entry_with_name_from_description(self):
         self.cfg["names"]["name_from"] = "description"
         self.newcomer()
@@ -10874,7 +10894,9 @@ class TwoWayNames(Shapes):
         FakeOPNsense.state["hosts"] = []
         self.assertIn("no names to copy", self.go("--apply"))
         self.user()["note"], self.cfg["names"]["direction"] = "#reserve", "opnsense_to_unifi"
-        self.assertIn("no names to copy", self.go("--apply"))
+        out = self.go("--apply")
+        self.assertIn("no names to copy", out)
+        self.assertNotIn("#reserve waits", out)
         self.user()["note"], self.cfg["names"]["direction"] = "", "both"
         self.newcomer(leased=False)
         self.assertIn("no names to copy", self.waits("OPNsense has no DHCP lease of 172.18.5.210 for it"))
