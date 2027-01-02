@@ -164,6 +164,14 @@ class TwoWay(unittest.TestCase):
                 names.setdefault(name, set()).add(h["hwaddr"])
         return names
 
+    def assert_kept(self, before):
+        """Every name in before still exists, and one of a single device still leads to it."""
+        now = self.dns()
+        for name, devices in before.items():
+            self.assertIn(name, now, f"{name} stopped working")
+            if len(devices) == 1:
+                self.assertLessEqual(devices, now[name], f"{name} moved")
+
     @given(st.randoms(use_true_random=False))
     def test_a_rename_in_unifi(self, r):
         """A rename in UniFi, a second one, then one in OPNsense, with or without one in UniFi too: OPNsense's wins."""
@@ -204,6 +212,8 @@ class TwoWay(unittest.TestCase):
                 h["descr"] = "#name=From OPN"
         if r.random() < .5:
             c["name"] = "Fourth"                        # both sides: OPNsense's wins
+            if r.random() < .5:
+                c["note"] = ""                          # a code deleted by hand: it still does
         self.settle()
         self.assertEqual(c["name"], "From OPN")
 
@@ -220,17 +230,10 @@ class TwoWay(unittest.TestCase):
             if r.random() < .6:
                 before = self.dns()
                 self.sync(lambda: r.random() < .4)
-                now = self.dns()
-                for name, devices in before.items():
-                    self.assertIn(name, now, f"{name} stopped working")
-                    if len(devices) == 1:
-                        self.assertLessEqual(devices, now[name], f"{name} moved")
+                self.assert_kept(before)
         before = self.dns()
         self.settle()
-        for name, devices in before.items():
-            self.assertIn(name, self.dns(), f"{name} stopped working")
-            if len(devices) == 1:
-                self.assertLessEqual(devices, self.dns()[name], f"{name} moved")
+        self.assert_kept(before)
         for c in self.clients:
             if "#" not in c["name"]:
                 self.assertIn(c["name"], [s.entry_name(h, self.cfg["name_from"]) for h in self.hosts if c["mac"] in h["hwaddr"]])

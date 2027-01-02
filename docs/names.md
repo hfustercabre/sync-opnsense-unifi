@@ -72,10 +72,11 @@ After a rename in UniFi:
   hyphens (accents go, and letters with no a-z form, like `ß` or `ø`, are left out). With
   `name_from = "host"`, the exact name then goes after `#name=` in the description: `Meeting room TV` becomes
   `meeting-room-tv` with `#name=Meeting room TV`.
-- With `name_from = "description"`, the new name replaces the description, which is left empty if the host name already is
-  that name. In an entry with `#name=` and other text, only the `#name=` part changes.
+- With `name_from = "description"`, the new name replaces the description, which is left empty if the new host name is that
+  name. In an entry with `#name=` and other text, only the `#name=` part changes.
 - If the DNS name can't change, it stays, and the new name is written only in the description. A note says why: for example,
-  another device has that name, or the entry has no address.
+  another device has that name, or the entry has no address. The sync doesn't try again by itself: once the reason is gone,
+  set the host name in OPNsense.
 - A UniFi name with a `#` can't be written in OPNsense. Both sides stay as they are, with a note.
 
 The sync changes only the host name, aliases and description of an entry. It never changes an address or a MAC address, and
@@ -121,7 +122,7 @@ free address, and takes the tag off. The device gets the address when it next as
   the device itself only if UniFi shows it for a connected client. Leave the others out of the range: those of devices that
   are switched off or not connected through UniFi, of wired ones UniFi shows no address for, and of UniFi access points and
   switches.
-- It never gives the first two and last two addresses of a network (`.0`, `.1`, `.254` and `.255` in a /24).
+- The sync never gives the first two and last two addresses of a network (`.0`, `.1`, `.254` and `.255` in a /24).
 - Its host name is made as after a rename. If that one is taken, or Dnsmasq would read it as a setting (like `10m`), it ends
   in the last four digits of the MAC address. If that doesn't work either, or the name has no letters or digits for one, the
   entry has no DNS name.

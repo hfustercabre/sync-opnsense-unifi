@@ -141,8 +141,9 @@ GROUPS: tuple[tuple[str, tuple[Field, ...]], ...] = (
     ("Names", (
         ("names.enabled", "Keep names in step", "", "bool", ()),
         ("names.direction", "Who owns the names",
-         ("Both: a device with a Hosts entry that you rename in UniFi is renamed in OPNsense too. UniFi is the old "
-          "direction. With either, runs write into OPNsense's Dnsmasq Hosts: its API user must not have System: Deny "
+         ("Both: a device with a Hosts entry that you rename in UniFi is renamed in OPNsense too. Whoever may "
+          "edit clients in UniFi can then change DNS names and, with Addresses for new devices, reserve addresses. UniFi is "
+          "the old direction. With either, runs write into OPNsense's Dnsmasq Hosts: its API user must not have System: Deny "
           "config write."), "pick",
          (("opnsense_to_unifi", "OPNsense"), ("both", "Both"), ("unifi_to_opnsense", "UniFi"))),
         ("names.name_from", "Name comes from", NOT_WHEN_UNIFI_OWNS, "pick", (("host", "Host name"), ("description", "Description"))),

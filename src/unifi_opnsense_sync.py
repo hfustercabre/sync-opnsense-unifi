@@ -97,7 +97,7 @@ ALIAS_MARK = "managed by unifi-sync"
 SKIP_TAG = "#nounifi"              # in an OPNsense Hosts description: don't copy this name to UniFi
 NAME_TAG_RE = re.compile(r"#name=([^#\r\n]*)", re.IGNORECASE)     # there too: the name for UniFi, up to the next #
 # In a UniFi client's note: give it a Hosts entry. With the blanks on one side, so that taking it off keeps the other lines.
-RESERVE_TAG_RE = re.compile(r"(?<![^\n])#reserve[,;.]*(?:[^\S\r\n]+|\r?\n)|[^\S\r\n]?(?<!\S)#reserve[,;.]*(?!\S)", re.IGNORECASE)
+RESERVE_TAG_RE = re.compile(r"(?<![^\n])#reserve[,;.]*(?:[^\S\r\n]+(?:\r?\n)?|\r?\n)|[^\S\r\n]?(?<!\S)#reserve[,;.]*(?!\S)", re.IGNORECASE)
 # A host name OPNsense takes (core, Dnsmasq/FieldTypes/HostnameField.php), but one with a hyphen last, which DNS doesn't allow.
 HOST_RE = re.compile(r"(?![_-])[A-Za-z0-9_-]{1,63}(?<!-)")
 GIVEN_VLAN_RE = re.compile(r" \(vlan ([0-9]{1,4})\)$")   # what plan_vlans adds to a name another network has, as compared
@@ -2492,7 +2492,7 @@ def host_state(h: dict) -> dict[str, Any]:
     """The fields of a Hosts entry that the two-way names go by, alike from the list and from get_host (option lists,
     an empty one with one empty option)."""
     return {**{k: str(h.get(k) or "") for k in ("host", "domain", "descr", "client_id")},
-            **{k: sorted({v for v in split_multi(h.get(k)) if v}) for k in ("ip", "hwaddr", "aliases", "cnames")}}
+            **{k: {v for v in split_multi(h.get(k)) if v} for k in ("ip", "hwaddr", "aliases", "cnames")}}
 
 
 def full_addresses(h: dict) -> list[str]:
@@ -2552,11 +2552,15 @@ class TwoWay:
     told: set[str] = field(default_factory=set)                             # renamed in UniFi, and dealt with here
     kept: set[str] = field(default_factory=set)                             # kept_names
 
-    def others(self, macs: set[str], domain: Callable[[dict], str]) -> tuple[set[str], set[str]]:
-        """The DNS names these devices can't have, lowercase: those of other devices' entries, and the kept ones they don't
-        have yet. And the names their own entries have."""
-        its, others = (set().union(*(dns_names(h, domain) for h in self.hosts if bool(entry_macs(h) & macs) == own))
-                       for own in (True, False))
+    def others(self, macs: set[str], domain: Callable[[dict], str], asked: Collection[str] = ()) -> tuple[set[str], set[str]]:
+        """The DNS names an entry of these devices can't have, lowercase: those of other devices' entries, and the kept ones
+        they don't have yet. And the names their own entries have: those with a device of asked (the renamed ones), or
+        with no device but these."""
+        its, others = set[str](), set[str]()
+        for h in self.hosts:
+            theirs = entry_macs(h)
+            own = bool(theirs) and (theirs <= macs or not theirs.isdisjoint(asked))
+            (its if own else others).update(dns_names(h, domain))
         return others | self.kept - its, its
 
 
@@ -2564,12 +2568,11 @@ def kept_names(cfg: dict) -> set[str]:
     """DNS names that nobody may give a device in UniFi: programs trust who answers to them. Browsers take their proxy from
     wpad, new UniFi devices look for their controller at unifi, and the sync sends its keys to
     the servers of its two addresses and the alerts' token to theirs."""
-    urls, alerts = [cfg["opnsense"]["url"], cfg["unifi"]["url"]], cfg.get("alerts")
-    if isinstance(alerts, dict):
-        for key in ("ntfy_url", "healthchecks_url"):
-            with contextlib.suppress(ConfigError):              # one that can't be used is sent nothing
-                if url := alert_url(alerts, key):
-                    urls.append(url)
+    urls, alerts = [cfg["opnsense"]["url"], cfg["unifi"]["url"]], cfg.get("alerts", {})
+    for key in ("ntfy_url", "healthchecks_url"):
+        with contextlib.suppress(ConfigError):                  # one that can't be used is sent nothing
+            if url := alert_url(alerts, key):
+                urls.append(url)
     hosts = set()
     for url in urls:
         with contextlib.suppress(ValueError):                   # no address: "http://[x"
@@ -2604,14 +2607,21 @@ def plan_renames(plan: Plan, hosts: list[dict], by_mac: dict[str, dict], cfg: di
     entries get that name. The old host name stays, as an alias of the same entry. domain: own_domain's, read once
     when a host name changes. kept: kept_names."""
     two, name_from = TwoWay(list(hosts), kept=kept), setting(cfg, "names", "name_from")
-    for i, h in enumerate(hosts):
-        was, macs = entry_name(h, name_from), entry_macs(h)
-        asked: dict[str, str] = {}
-        for mac in macs:
+    asks: list[dict[str, str]] = []                     # for each entry: MAC -> its new name
+    for h in hosts:
+        was, asked = entry_name(h, name_from), {}
+        for mac in entry_macs(h):
             c = by_mac.get(mac, {})
             current, codes = (c.get("name") or "").strip(), NOTE_MARK_RE.findall(c.get("note") or "")
             if current and was and name_code(was) in codes and name_code(current) not in codes:
                 asked[mac] = current
+        asks.append(asked)
+    # Those of an entry whose devices disagree get their old name back: in their other entries too.
+    split = {mac for asked in asks if len(set(asked.values())) > 1 for mac in asked}
+    for i, (h, asked) in enumerate(zip(hosts, asks)):
+        was, macs = entry_name(h, name_from), entry_macs(h)
+        if len(set(asked.values())) < 2:
+            asked = {mac: name for mac, name in asked.items() if mac not in split}
         if not asked:
             continue
         two.told |= set(asked)
@@ -2632,7 +2642,7 @@ def plan_renames(plan: Plan, hosts: list[dict], by_mac: dict[str, dict], cfg: di
             elif old and not full_addresses(h):
                 why = "without an address in the entry the old one would stop working"
             else:
-                (others, its_names), new_names = two.others(macs, domain), [n.lower() for n in with_domain(host, domain(h))]
+                (others, its_names), new_names = two.others(macs, domain, asked), [n.lower() for n in with_domain(host, domain(h))]
                 cnames = {c.lower() for e in two.hosts for c in split_multi(e.get("cnames"))}
                 if (others | cnames) & set(new_names):
                     why = f"no device may take '{host}'" if (kept - its_names) & set(new_names) else f"'{host}' is in use"
@@ -2929,6 +2939,8 @@ def plan_names_to_unifi(hosts: list[dict], clients: list[dict], groups: list[dic
         agreed = NOTE_MARK_RE.findall(c.get("note") or "")
         if two and mac not in two.told and agreed and current not in ("", name) and name_code(current) not in agreed:
             plan.notes.append(f"{mac}: renamed on both sides: OPNsense's '{name}' stays, not UniFi's '{current}'")
+        elif two and mac in two.told and mac in two.writes and current not in ("", name):
+            plan.notes.append(f"{mac}: UniFi gets '{name}', from its Hosts entry for where it is now, not '{current}'")
         fields = {}
         summary = (f"UniFi: note the name '{name}' of {mac} as the agreed one (a code in its note)" if two else
                    f"UniFi: mark the name '{name}' of {mac} as this script's (in its note)")
@@ -3663,12 +3675,12 @@ class NetworkUpdates:
 
 def add_reserved(opn: OPNsense, host: dict[str, Any]) -> None:
     """Add a Hosts entry for #reserve, unless one added since the run read them has the device or the address: OPNsense
-    takes both twice."""
+    takes the device twice, and the address too beside a DNS override."""
     try:
         hosts = opn.hosts()
     except ApiError as err:
         raise NotSent(str(err), err.status) from err
-    if any(host["hwaddr"] in entry_macs(h) or host["ip"] in full_addresses(h) for h in hosts):
+    if host["hwaddr"] in reserved_macs(hosts) or any(host["ip"] in full_addresses(h) for h in hosts):
         raise Changed("the device or its address has a Hosts entry by now")
     opn.add_host(host)
 
@@ -5793,24 +5805,21 @@ def run(cfg: dict, jobs: list[str], *, do_apply: bool, force: bool,
     if names_to_unifi(cfg, jobs):
         hosts = once("hosts", opn.hosts)
         clients, not_stored = clients_now()
-        two = None
-        asked = direction == "both" and any(RESERVE_TAG_RE.search(c.get("note") or "") for c in clients)
-        if not hosts and not asked:
+        two, in_opn = None, Plan()
+        if direction == "both":
+            def domain(h: dict) -> str:
+                return own_domain(h, once("domains", opn.domains), setting(names_cfg, "names", "networks"))
+            two = plan_renames(in_opn, hosts, first_by_mac(clients), names_cfg, domain, kept_names(cfg))
+            plan_new_entries(in_opn, two, clients, not_stored, names_cfg, domain, leases,
+                             lambda: vlan_of_devices(opn_vlans(), classic_nets(), cfg.get("vlans") or {}),
+                             official.device_macs if official else classic.device_macs)
+        empty = not (two.hosts if two else hosts)
+        if empty:
             total.notes.append("OPNsense has no Dnsmasq Hosts entries; no names to copy")
             total.not_done.append("names")
-        else:
+        total.add(in_opn)
+        if not empty:
             use_groups = setting(names_cfg, "names", "create_missing") or setting(names_cfg, "names", "clear_names")
-            in_opn = Plan()
-            if direction == "both":
-                def domain(h: dict) -> str:
-                    return own_domain(h, once("domains", opn.domains), setting(names_cfg, "names", "networks"))
-                two = plan_renames(in_opn, hosts, first_by_mac(clients), names_cfg, domain, kept_names(cfg))
-                plan_new_entries(in_opn, two, clients, not_stored, names_cfg, domain, leases,
-                                 lambda: vlan_of_devices(opn_vlans(), classic_nets(), cfg.get("vlans") or {}),
-                                 official.device_macs if official else classic.device_macs)
-                if not two.hosts:                       # a #reserve that only waits
-                    total.notes.append("OPNsense has no Dnsmasq Hosts entries; no names to copy")
-                    total.not_done.append("names")
             names_plan = plan_names_to_unifi(two.hosts if two else hosts, clients, usergroups() if use_groups else [],
                                              # No entries at all clear nothing: a wrong answer would look the same.
                                              names_cfg if hosts else {**names_cfg, "clear_names": False},
@@ -5821,7 +5830,6 @@ def run(cfg: dict, jobs: list[str], *, do_apply: bool, force: bool,
                 skip_unifi_devices(names_plan, classic, official)
             if two:
                 take_reserve_tags(names_plan, two, clients)
-            total.add(in_opn)
             total.add(names_plan)
         if setting(names_cfg, "names", "list_unreserved"):
             total.notes += unreserved_notes(two.hosts if two else hosts, clients + not_stored)

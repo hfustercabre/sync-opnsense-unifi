@@ -16,7 +16,8 @@ versions: [Semantic Versioning](https://semver.org/).
 ### Changed
 
 - When OPNsense refuses a change because of "System: Deny config write", the run now names that privilege, and makes
-  the other changes instead of stopping there (except with the old names direction). It still ends with an error.
+  the other changes instead of stopping there (except at a Hosts entry the old names direction writes). It still ends with
+  an error.
 - The note about Hosts entries made by the old direction now says how to keep using them, instead of telling you to delete
   them.
 
