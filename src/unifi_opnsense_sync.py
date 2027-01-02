@@ -691,7 +691,7 @@ class OPNsense:
         if status >= 400:
             if "user-config-readonly" in str(data):                     # core, Base/ApiMutableModelControllerBase.php save
                 raise Refused(f'OPNsense {method} {path}: the API user has "System: Deny config write", so nothing can be '
-                              "saved: take it off in System > Access > Users")
+                              "saved: take it off the user or its group in System > Access")
             raise ApiError(f"OPNsense {method} {path}: HTTP {status}: {server_text(data)}", status)
         if isinstance(data, dict) and data.get("result") == "failed":
             raise Refused(f"OPNsense {method} {path} failed: {server_text(data.get('validations') or data)}")
@@ -2425,7 +2425,8 @@ def name_where_leased(entries: list[tuple[str, list[str]]], mac: str, network: s
 
 
 def name_code(name: str) -> str:
-    """names.clear_names: what a client's note carries after a name this script gave; it fits no other name."""
+    """What a client's note carries for the name both sides last had (names.clear_names, names.direction = "both"); it fits
+    no other name."""
     return hashlib.sha256(name.encode("utf-8", "surrogatepass")).hexdigest()[:8]
 
 
@@ -2504,7 +2505,8 @@ def ipv4(text: Any) -> ipaddress.IPv4Address | None:
 
 
 def own_domain(h: dict, domains: tuple[str, list[dict[str, Any]]], networks: list[str]) -> str:
-    """The domain a Hosts entry's name is in: its own, else that of the DHCP range its address is in, else the general one.
+    """The domain a Hosts entry's name is in: its own, else that of the DHCP range its IPv4 address is in, else the
+    general one.
     networks: names.networks."""
     if h.get("domain"):
         return str(h["domain"])
@@ -2615,8 +2617,11 @@ def plan_renames(plan: Plan, hosts: list[dict], by_mac: dict[str, dict], cfg: di
                 why = "without an address in the entry the old one would stop working"
             else:
                 others, new_names = two.others(macs, domain), [n.lower() for n in with_domain(host, domain(h))]
-                if {*others, *map(str.lower, split_multi(h.get("cnames")))} & set(new_names):
-                    why = f"'{host}' is in use" if not kept & set(new_names) else f"no device may take '{host}'"
+                its = [e for e in two.hosts if entry_macs(e) & macs]
+                cnames = {c.lower() for e in its for c in split_multi(e.get("cnames"))}
+                if (others | cnames) & set(new_names):
+                    its_names = set().union(*(dns_names(e, domain) for e in its))
+                    why = f"no device may take '{host}'" if (kept - its_names) & set(new_names) else f"'{host}' is in use"
                 else:
                     new_aliases = [a for a in split_multi(h.get("aliases")) if a.lower() not in new_names]
                     there = {*others, *map(str.lower, new_aliases)}
@@ -2680,9 +2685,11 @@ def plan_new_entries(plan: Plan, two: TwoWay, clients: list[dict], not_stored: l
         plan.not_done.append("names")
         return
     ranges = address_ranges(cfg)
+    tags: dict[str, int] | ApiError | None = None       # vlan_tags, asked once
 
     def address_now(mac: str, c: dict) -> tuple[str, str]:
         """The leased address the device is at, or why there is none to go by."""
+        nonlocal tags
         its, ip = {ip: row for m, ip, row in leased if m == mac and lease_end(row) > time.time()}, c.get("ip_now")
         if not c.get("connected_now"):
             return "", "it isn't connected"
@@ -2691,11 +2698,15 @@ def plan_new_entries(plan: Plan, two: TwoWay, clients: list[dict], not_stored: l
         # A wired one, whose address UniFi may not know: its only lease, on the VLAN UniFi sees it in.
         if len(its) == 1 and c.get("vlan_now"):
             (ip, row), = its.items()
-            try:
-                if vlan_tags().get(row.get("if") or "") == c["vlan_now"]:
-                    return ip, ""
-            except ApiError as err:                     # maybe no right to them
-                return "", f"UniFi doesn't tell its address, and its VLAN can't be checked: {err}"
+            if tags is None:
+                try:
+                    tags = vlan_tags()
+                except ApiError as err:                 # maybe no right to them
+                    tags = err
+            if isinstance(tags, ApiError):
+                return "", f"UniFi doesn't tell its address, and its VLAN can't be checked: {tags}"
+            if tags.get(row.get("if") or "") == c["vlan_now"]:
+                return ip, ""
         return "", "UniFi doesn't tell its address"
 
     for mac, c in sorted(asking.items()):
@@ -2745,12 +2756,12 @@ def plan_new_entries(plan: Plan, two: TwoWay, clients: list[dict], not_stored: l
 
 def take_reserve_tags(plan: Plan, two: TwoWay, clients: list[dict]) -> None:
     """plan: what goes to UniFi. #reserve off the notes of the devices that have a Hosts entry, in the write their note gets anyway, if any."""
-    reserved, writes = reserved_macs(two.hosts), {str(a.ref): a for a in plan.actions}
+    reserved, writes = reserved_macs(two.hosts), {a.ref: a for a in plan.actions if a.ref}
     for c in clients:
         mac = norm_mac(c.get("mac"))
         if mac not in reserved or not RESERVE_TAG_RE.search(c.get("note") or ""):
             continue
-        a = writes.get(str(c.get("_id")))
+        a = writes.get(c.get("_id") or "")
         if not a:
             a = Action("names", "update", f"UniFi: take #reserve off the note of {mac} (it has a Hosts entry)",
                        ref=c.get("_id"), needs=two.writes.get(mac, []))
@@ -3647,13 +3658,14 @@ def apply(plan: Plan, opn: OPNsense, classic: UniFiClassic, nets_api: Any, direc
     touched = set()
     first: BaseException | None = None
     errors: list[str] = []
-    # Changes a server didn't take, an error once the rest is done: networks and client names, aliases.
+    # Changes a server didn't take, an error once the rest is done: networks and client names, aliases,
+    # Hosts entries (names.direction = "both").
     refused: dict[str, list[str]] = {"UniFi": [], "OPNsense": []}
     kept: set[str] = set()               # the names of networks whose rename wasn't made: still taken
     as_planned = True                    # False: a network isn't created or named as the joins job's plan took it to be
     late_term: list[int] = []            # a SIGTERM that came during the reloads, held until both ran
     held = None
-    notes_ok: bool | None = None         # may_write_notes, asked before the first Hosts entry for #reserve
+    notes_ok: bool | None = None         # may_write_notes, asked before the first change from UniFi to OPNsense
     fresh = ""                           # the job of an OPNsense write that is that job's first
     made: bool                           # False: the change at hand wasn't made, with no reason to stop
     networks = NetworkUpdates(classic, nets_api)
@@ -3688,10 +3700,10 @@ def apply(plan: Plan, opn: OPNsense, classic: UniFiClassic, nets_api: Any, direc
         for a in plan.actions:
             say(f"  applying: {printable(a.summary)}")
             made = True
-            if a.opn and a.op == "create" and notes_ok is None:
+            if a.opn and notes_ok is None:
                 notes_ok = may_write_notes(classic, nets_api if nets_api is not classic else None)
-                if not notes_ok:        # the tag would stay in the note, and an entry deleted later would come back
-                    errors.append("names: no Hosts entries for #reserve: the UniFi sign-in is read-only, so the tag can't be taken off")
+                if not notes_ok:        # with the old note, a name put back or an entry deleted in OPNsense would be undone
+                    errors.append("names: nothing from UniFi goes to OPNsense: the UniFi sign-in is read-only, so the notes can't be changed")
                     say(f"warning: {errors[-1]}", file=sys.stderr)
             if not all(n.made for n in a.needs):
                 # With UniFi's part alone, the next run would take OPNsense's old name for a new one.
@@ -3745,7 +3757,8 @@ def apply(plan: Plan, opn: OPNsense, classic: UniFiClassic, nets_api: Any, direc
                     unless_refused(a, classic.forget_client, a.payload["mac"])
                 else:                        # a cleared name is a delete too
                     unless_refused(a, classic.update_client, _ref(a), a.payload)
-            elif a.opn and a.op == "create" and notes_ok is False:
+            elif a.opn and notes_ok is False:
+                say("  not done: the UniFi sign-in is read-only")
                 made = False
             elif a.job == "names":
                 ref = _ref(a) if a.op != "create" else ""
@@ -5181,7 +5194,7 @@ def config_text(a: dict[str, Any]) -> str:
         "[names]".ljust(36) + " # device names",
         kv("enabled", a["names"]),
         kv("direction", "opnsense_to_unifi", '"opnsense_to_unifi" = OPNsense owns the names (Hosts entries -> UniFi client names)'),
-        " " * 37 + '# "both" = a new name in UniFi goes to OPNsense too (README, Day to day)',
+        " " * 37 + '# "both" = a device with a Hosts entry renamed in UniFi is renamed in OPNsense too (README, Day to day)',
         " " * 37 + '# "unifi_to_opnsense" = the old direction',
         kv("name_from", "host", '"host" (the Hosts entry\'s host name) or "description" (falls back to host)'),
         kv("create_missing", True, "add devices UniFi hasn't seen yet, so they show up already named"),
@@ -5502,8 +5515,9 @@ def check_config(cfg: dict) -> None:
         ranges = address_ranges(cfg.get("names", {}))
     except ValueError as err:
         raise ConfigError(f"config: names.new_addresses must be a table of {NEW_ADDRESSES} ({printable(err)})") from None
-    if any(a.overlaps(b) for a, b in itertools.combinations({net for net, *_ in ranges}, 2)):
-        raise ConfigError("config: names.new_addresses: two of its networks overlap")
+    for a, b in itertools.combinations(sorted({net for net, *_ in ranges}), 2):
+        if a.overlaps(b):
+            raise ConfigError(f"config: names.new_addresses: its networks {a} and {b} overlap")
     vlans = cfg.get("vlans")
     if isinstance(vlans, dict) and not all(isinstance(p, str) for p in vlans.get("parents") or []):
         raise ConfigError("config: vlans.parents must be a list of card names")

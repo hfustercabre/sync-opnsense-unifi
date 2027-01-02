@@ -19,7 +19,8 @@ This is from a copy of the repository. In an installed copy the script is where 
 folder.
 
 To learn whether a UniFi key may make changes, `--check` reads its admin's role and asks for a new network without any
-fields, which UniFi must refuse. The `joins` job does the same before it sends a message.
+fields, which UniFi must refuse. The `joins` job does the same before it sends a message, and `names` before it
+writes anything from UniFi to OPNsense.
 
 ## Without the guided setup
 
@@ -28,7 +29,8 @@ instead of using `--env-file`.
 
 ## Running the setup again
 
-`--setup` puts every setting it doesn't ask about (`groups`, `prefix`, `exclude_tags`, `dhcp_guard` …) back to its default.
+`--setup` puts every setting it doesn't ask about (`direction`, `new_addresses`, `groups`, `prefix`,
+`exclude_tags`, `dhcp_guard` …) back to its default.
 
 1. If `SYNC_ARGS` in `sync.env` has `--apply`, take it out first (Docker: then run
    `docker compose up -d --force-recreate`).
@@ -50,12 +52,13 @@ The careful way to a first `--apply`. [Back up both servers](../README.md#first-
 
 ## Restoring a backup later
 
-UniFi keeps no old names. OPNsense's own history keeps only its last saves (100 by default), and each changed alias is one
-of them.
+UniFi keeps no old names. OPNsense's own history keeps only its last saves (100 by default), and each changed alias or
+Hosts entry is one of them.
 
 Before you restore one server, take `--apply` out of `SYNC_ARGS` in `sync.env` (Docker: then run
 `docker compose up -d --force-recreate`). After restoring, do a dry run before you put `--apply` back. Otherwise an older
 OPNsense's VLANs and names go to UniFi, or an older UniFi's tags and client groups go to OPNsense's aliases.
+With [two-way names](names.md#both-ways), a `#reserve` in a restored note makes its Hosts entry again.
 
 ## Exit codes
 
@@ -76,7 +79,8 @@ In these cases the other changes are made first, and then the run ends with `1`:
 
 - UniFi refuses a VLAN's network or a client's name;
 - OPNsense refuses an alias or, with [two-way names](names.md#both-ways), a Hosts entry;
-- a device has `#reserve`, but the UniFi sign-in may only read (`names`);
+- a device has `#reserve` or a new name in UniFi, but the UniFi sign-in may only read (`names`; another change to UniFi in
+  that run is refused and still stops it);
 - UniFi lists no client at all (`names`, `aliases`, `joins`);
 - UniFi's client groups can't be read (`aliases`);
 - the `joins` or `wifi` job can't do its check.

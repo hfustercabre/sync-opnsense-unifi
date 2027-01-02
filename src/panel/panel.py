@@ -141,8 +141,9 @@ GROUPS: tuple[tuple[str, tuple[Field, ...]], ...] = (
     ("Names", (
         ("names.enabled", "Keep names in step", "", "bool", ()),
         ("names.direction", "Who owns the names",
-         ("Both: a device you rename in UniFi is renamed in OPNsense too. UniFi is the old direction. With either, runs "
-          "write into OPNsense's Dnsmasq Hosts: its API user must not have System: Deny config write."), "pick",
+         ("Both: a device with a Hosts entry that you rename in UniFi is renamed in OPNsense too. UniFi is the old "
+          "direction. With either, runs write into OPNsense's Dnsmasq Hosts: its API user must not have System: Deny "
+          "config write."), "pick",
          (("opnsense_to_unifi", "OPNsense"), ("both", "Both"), ("unifi_to_opnsense", "UniFi"))),
         ("names.name_from", "Name comes from", OPNSENSE_OWNS, "pick", (("host", "Host name"), ("description", "Description"))),
         ("names.create_missing", "Add devices UniFi hasn't seen", OPNSENSE_OWNS, "bool", ()),
@@ -244,14 +245,14 @@ def from_text(key: str, given: Any) -> Any:
     if kind == "lines":
         return rows
     if kind == "map":
-        nets: dict[str, list[str]] = {}
+        table: dict[str, list[str]] = {}
         for row in rows:
-            name, sep, net = (part.strip() for part in row.rpartition(" = " if key == "wifi.networks" else "="))
+            left, sep, right = (part.strip() for part in row.rpartition(" = " if key == "wifi.networks" else "="))
             if not sep:
                 form = "Wi-Fi name = network" if key == "wifi.networks" else "network = first-last address"
                 raise Bad(f"\u201c{row[:60]}\u201d isn't \u201c{form}\u201d.", key)
-            nets.setdefault(name, []).append(net)
-        return {name: its[0] if len(its) == 1 else its for name, its in nets.items()}
+            table.setdefault(left, []).append(right)
+        return {left: its[0] if len(its) == 1 else its for left, its in table.items()}
     if key == "unifi.site" and not text:
         raise Bad("Fill this in.", key)
     return text

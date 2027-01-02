@@ -10,7 +10,7 @@ Both kinds of alert are set in `[alerts]`:
 
 The ping's text says how the run ended: `ok`, or `ok: dry run, 3 change(s) not made`, with `(forced)` when `--force` let it
 past a limit. When a run fails, both addresses are told why. That can name the first change a server refused, for a client
-with its name and MAC address.
+with its name and MAC address, for a Hosts entry also with its address.
 
 Write an international host name in its `xn--…` form, and percent-encode any other non-ASCII character in the address.
 

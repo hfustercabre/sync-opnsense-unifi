@@ -51,24 +51,28 @@ With `direction = "both"` in `[names]`, a device with a Hosts entry that you ren
 | Renamed on both, differently | OPNsense's name stays, and a note tells you. |
 | Name cleared in UniFi | OPNsense's name is put back. |
 
-An entry with `#name=` is named by it. To rename such a device in OPNsense, change or remove the `#name=`: changing only the
-host name changes its DNS name.
+An entry with `#name=` is named by it. To rename such a device in OPNsense, change or remove the `#name=`: changing the
+host name alone changes only the DNS name, not the name in UniFi.
+
+An entry with several MAC addresses has one name: rename one of the devices and the others get it too. Give them different
+new names, and OPNsense's name is put back, with a note. If a device has two Hosts entries, those that had the old name get
+the new one.
 
 After a rename in UniFi:
 
 - **Links to the old name keep working:** it stays in the entry's aliases, alone and with the domain. Delete them when you no
   longer need them. (A rename in OPNsense keeps no old name.)
 - The host name is the UniFi name if OPNsense takes it and it doesn't end in a hyphen, else the name in letters, digits and
-  hyphens. Then the exact name goes after `#name=` in the description: `Meeting room TV` becomes `meeting-room-tv` with
-  `#name=Meeting room TV`.
+  hyphens. With `name_from = "host"`, the exact name then goes after `#name=` in the description: `Meeting room TV` becomes
+  `meeting-room-tv` with `#name=Meeting room TV`.
 - With `name_from = "description"`, the new name replaces the description, which is left empty if the host name already is
   that name. In an entry with `#name=`, only that part changes.
-- If the DNS name can't change, it stays, and only the name shown changes. A note says why: for example, another device has
-  that name, or the entry has no address.
+- If the DNS name can't change, it stays, and the new name is written only in the description. A note says why: for example,
+  another device has that name, or the entry has no address.
 - A UniFi name with a `#` can't be written in OPNsense. Both sides stay as they are, with a note.
-- OPNsense restarts Dnsmasq when a run changes or adds entries: a moment without DNS and DHCP.
-- The sync changes only the host name, aliases and description of an entry. It never changes an address or a MAC address,
-  and never deletes an entry.
+
+The sync changes only the host name, aliases and description of an entry. It never changes an address or a MAC address, and
+never deletes an entry. OPNsense restarts Dnsmasq when a run changes or adds entries: a moment without DNS and DHCP.
 
 Before you switch it on:
 
@@ -79,7 +83,8 @@ Before you switch it on:
   entry uses over DHCP.
 - Take **System: Deny config write** away from the [API user](requirements.md#the-api-key).
 - The first run writes a code after the note of each client with a Hosts entry, like `#tablet unifi-sync:5bed85bd`, to see
-  later which side changed. Leave it there. If that is more than `max_changes` (50) devices, run it once with `--force`.
+  later which side changed. Leave it there. If that run has more than `max_changes` (50) changes, allow it once (`--force`; in
+  the panel, **Allow this once**).
 - Until a device has its code, OPNsense's name wins. Codes that `clear_names` or an earlier use of both ways wrote count, so
   then the first run can already rename entries.
 - Use it with only one OPNsense per UniFi site.
@@ -101,13 +106,18 @@ free address, and takes the tag off. The device gets the address when it next as
 
 - The device has to be connected, with an address from OPNsense's DHCP in one of those networks. Until then the tag waits,
   with a note that says why. A wired device whose address UniFi doesn't show works only on a VLAN.
-- It keeps its current address if that is in the range and no other Hosts entry has it. Else it gets the lowest free one.
-- An address counts as taken when a Hosts entry, a DHCP lease or a connected client has it. The sync can't see a device with
-  a fixed address of its own that is switched off, or a UniFi access point or switch with one: leave such addresses out of
-  the range.
+- It keeps its current address if that is in the range and not taken. Else it gets the lowest free one.
+- An address counts as taken when a Hosts entry, a DHCP lease or a connected client has it. The sync sees an address set on
+  the device itself only if UniFi shows it for a connected client. Leave the others out of the range: those of devices that
+  are switched off or not connected through UniFi, of wired ones UniFi shows no address for, and of UniFi access points and
+  switches.
 - It never gives the first two and last two addresses of a network (`.0`, `.1`, `.254` and `.255` in a /24).
-- If another device has the host name, the new one ends in the last four digits of its MAC address.
+- Its host name is made as after a rename. If that one is taken, or Dnsmasq would read it as a setting (like `10m`), it ends
+  in the last four digits of the MAC address. If that doesn't work either, or the name has no letters or digits for one, the
+  entry has no DNS name.
 - A device that already has a Hosts entry keeps it: only the tag goes.
+- With [New devices](alerts.md#new-devices) on, a device it hasn't told of yet is still announced in the run that adds its
+  entry.
 
 ## Devices without a Hosts entry
 
@@ -121,17 +131,19 @@ that never connected. Both count toward `max_deletes`.
 
 - An entry with `#nounifi` still counts as there.
 - To know its own names, the sync puts a code after the client's note, like `#tablet unifi-sync:5bed85bd`. Leave it there.
-- The first run writes one code per named device. If that is more than `max_changes` (50), run it once with `--force`.
-- With [both ways](#both-ways) this includes a name you typed in UniFi that went to OPNsense.
+- The first run writes one code per named device. If that run has more than `max_changes` (50) changes, allow it once
+  (`--force`; in the panel, **Allow this once**).
+- With [both ways](#both-ways), a name you typed in UniFi that went to OPNsense counts as one the sync gave: it is cleared
+  too.
 - A name changed since then is kept.
 - An empty Hosts list clears nothing.
 - Use it with only one OPNsense per UniFi site.
 
 ## The old direction
 
-An older direction only copies names from UniFi to OPNsense and reserves each device's current address. It is still in the
-code as `names.direction = "unifi_to_opnsense"`, but [both ways](#both-ways) is the better choice.
+An older direction copies names only from UniFi to OPNsense, and reserves each device's current address. It still works, with
+`names.direction = "unifi_to_opnsense"`, but [both ways](#both-ways) is the better choice.
 
 Both ways skips the entries the old direction made. To bring one over, replace `unifi-sync:…` in its description with
-`#name=` and the name the device has in UniFi, and add the MAC address if the entry has none. Don't delete the entry: that
-would end its reservation.
+`#name=` and the name the device has in UniFi, and add the MAC address if the entry has none. OPNsense can't have a name with
+a `#`: take it out of the name in UniFi first. Don't delete the entry: that would end its DNS name and any reservation.

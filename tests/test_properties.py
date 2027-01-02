@@ -1,4 +1,5 @@
-"""Property tests: the name and MAC address helpers, and the two-way names, hold their rules for any input.
+"""Property tests: the name and MAC address helpers hold their rules for any input, and the two-way names for random edits
+on a made-up network.
 
 They need Hypothesis, which uv fetches for the run, at the version CI pins:
 
@@ -103,7 +104,8 @@ class NormMac(unittest.TestCase):
 
 
 class TwoWay(unittest.TestCase):
-    """names.direction = "both" on a made-up network: random names, edits on both sides, refused writes."""
+    """Renames with names.direction = "both" on a made-up network (no #reserve): names from a short list, edits on both
+    sides, refused writes."""
     NAMES = ("tv", "TV", "Kitchen TV", "kitchen-tv", "Printer 2", "printer-2", "Büro", "電視", "10m", "a#b", "lamp", "nas_1", "tv.lan.test", "wpad")
 
     def start(self, r):
@@ -123,8 +125,8 @@ class TwoWay(unittest.TestCase):
                            "descr": descr, "aliases": "", "cnames": ""})
 
     @staticmethod
-    def domain(h):
-        return "lan.test" if h else ""
+    def domain(_h):
+        return "lan.test"
 
     def sync(self, refuses=lambda: False):
         """One run with --apply; returns its changes."""
@@ -155,7 +157,8 @@ class TwoWay(unittest.TestCase):
         """Each DNS name and the devices it leads to."""
         names = {}
         for h in self.hosts:
-            for name in s.dns_names(h, self.domain):
+            # Written out, not s.dns_names: the planner uses that.
+            for name in filter(None, f"{h['host']},{h['host']}.lan.test,{h['aliases']}".lower().split(",")):
                 names.setdefault(name, set()).add(h["hwaddr"])
         return names
 
@@ -182,6 +185,8 @@ class TwoWay(unittest.TestCase):
             self.assertEqual(c["name"], new)
         elif new != old:
             self.assertEqual(c["name"], new)
+            if new in ("Kitchen TV", "Printer 2"):      # no other entry has their host name at the start
+                self.assertIn(s.slug_hostname(new), now)
             self.assertIn(new, [s.entry_name(h, self.cfg["name_from"]) for h in self.hosts if c["mac"] in h["hwaddr"]])
 
     @given(st.randoms(use_true_random=False))
@@ -203,6 +208,9 @@ class TwoWay(unittest.TestCase):
                     if len(devices) == 1:
                         self.assertLessEqual(devices, now[name], f"{name} moved")
         self.settle()
+        for c in self.clients:
+            if "#" not in c["name"]:
+                self.assertIn(c["name"], [s.entry_name(h, self.cfg["name_from"]) for h in self.hosts if c["mac"] in h["hwaddr"]])
 
 
 if __name__ == "__main__":

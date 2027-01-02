@@ -7,17 +7,18 @@ versions: [Semantic Versioning](https://semver.org/).
 
 ### Added
 
-- Two-way names: with `names.direction = "both"`, a device you rename in UniFi is renamed in OPNsense too, and its old DNS
-  name keeps working. Off by default. See [Both ways](docs/names.md#both-ways).
+- Two-way names: with `names.direction = "both"`, a device with a Hosts entry that you rename in UniFi is renamed in
+  OPNsense too, and its old DNS name keeps working. Off by default. See [Both ways](docs/names.md#both-ways).
 - With it, `#reserve` in a named client's note in UniFi gives the device a Hosts entry, with a free address from
   `names.new_addresses`. The tag then makes no alias.
 - In the panel: Both under "Who owns the names", and "Addresses for new devices".
 
 ### Changed
 
-- When OPNsense refuses a change because of "System: Deny config write", the run now names that privilege. It still makes
-  the other changes, except with the old names direction, and ends with an error, as before.
-- The note about Hosts entries made by the old direction now says how to use them, not to delete them.
+- When OPNsense refuses a change because of "System: Deny config write", the run now names that privilege, and makes
+  the other changes instead of stopping there (except with the old names direction). It still ends with an error.
+- The note about Hosts entries made by the old direction now says how to keep using them, instead of telling you to delete
+  them.
 
 ## [0.7.2] - 2026-12-30
 
