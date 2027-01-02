@@ -97,7 +97,7 @@ def log(text: str) -> None:
 # value, label), tls, commas and lines (lists), map. run.*: not in config.toml but in sync.env.
 # .name: a top-level key of config.toml, in no [section].
 Field = tuple[str, str, str, str, tuple[tuple[str, str], ...]]
-UNIFI_OWNS, OPNSENSE_OWNS = "Only when UniFi owns the names.", "Not used when UniFi owns the names."
+UNIFI_OWNS, NOT_WHEN_UNIFI_OWNS = "Only when UniFi owns the names.", "Not used when UniFi owns the names."
 GROUPS: tuple[tuple[str, tuple[Field, ...]], ...] = (
     ("Runs", (
         ("run.apply", "Make changes", "Off: each run only shows what it would change.", "bool", ()),
@@ -145,15 +145,15 @@ GROUPS: tuple[tuple[str, tuple[Field, ...]], ...] = (
           "direction. With either, runs write into OPNsense's Dnsmasq Hosts: its API user must not have System: Deny "
           "config write."), "pick",
          (("opnsense_to_unifi", "OPNsense"), ("both", "Both"), ("unifi_to_opnsense", "UniFi"))),
-        ("names.name_from", "Name comes from", OPNSENSE_OWNS, "pick", (("host", "Host name"), ("description", "Description"))),
-        ("names.create_missing", "Add devices UniFi hasn't seen", OPNSENSE_OWNS, "bool", ()),
+        ("names.name_from", "Name comes from", NOT_WHEN_UNIFI_OWNS, "pick", (("host", "Host name"), ("description", "Description"))),
+        ("names.create_missing", "Add devices UniFi hasn't seen", NOT_WHEN_UNIFI_OWNS, "bool", ()),
         ("names.clear_names", "Clear names of removed Hosts entries",
-         "Also removes devices the sync added that never connected. " + OPNSENSE_OWNS, "bool", ()),
-        ("names.list_unreserved", "List devices without a Hosts entry", OPNSENSE_OWNS, "bool", ()),
-        ("names.networks", "Networks that aren't /24", "Like 172.16.0.0/16, with commas. " + OPNSENSE_OWNS, "commas", ()),
+         "Also removes devices the sync added that never connected. " + NOT_WHEN_UNIFI_OWNS, "bool", ()),
+        ("names.list_unreserved", "List devices without a Hosts entry", NOT_WHEN_UNIFI_OWNS, "bool", ()),
+        ("names.networks", "Networks that aren't /24", "Like 172.16.0.0/16, with commas. " + NOT_WHEN_UNIFI_OWNS, "commas", ()),
         ("names.new_addresses", "Addresses for new devices",
-         ("Only with Both: a named device with #reserve in its UniFi note gets a Hosts entry with a free one of these. One range per "
-          "line: network = first-last, like 198.51.100.0/24 = 198.51.100.100-198.51.100.149."), "map", ()),
+         ("Only with Both: a named, connected device with #reserve in its UniFi note and no Hosts entry yet gets one, with one "
+          "of these that is free. One range per line: network = first-last, like 198.51.100.0/24 = 198.51.100.100-198.51.100.149."), "map", ()),
         ("names.domain", "Domain", UNIFI_OWNS, "text", ()),
         ("names.reserve_ip", "Reserve the current address", UNIFI_OWNS, "bool", ()),
         ("names.require_tag", "Only devices with this tag", UNIFI_OWNS, "text", ()),

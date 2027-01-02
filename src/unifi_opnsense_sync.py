@@ -2479,7 +2479,8 @@ def entry_macs(h: dict) -> set[str]:
 
 
 def entry_name(h: dict, name_from: str) -> str:
-    """The name a Hosts entry gives its devices in UniFi; "" = none (#nounifi, one the old direction wrote)."""
+    """The name a Hosts entry gives its devices in UniFi; "" = none: #nounifi, one the old direction wrote,
+    or nothing to name it by."""
     descr = (h.get("descr") or "").strip()
     if descr.startswith(HOST_MARK) or SKIP_TAG in descr.lower():
         return ""
@@ -2550,11 +2551,12 @@ class TwoWay:
     told: set[str] = field(default_factory=set)                             # renamed in UniFi, and dealt with here
     kept: set[str] = field(default_factory=set)                             # kept_names
 
-    def others(self, macs: set[str], domain: Callable[[dict], str]) -> set[str]:
-        """The DNS names these devices can't have, lowercase: those of other devices' entries, and the kept ones they don't have yet."""
+    def others(self, macs: set[str], domain: Callable[[dict], str]) -> tuple[set[str], set[str]]:
+        """The DNS names these devices can't have, lowercase: those of other devices' entries, and the kept ones they don't
+        have yet. And the names their own entries have."""
         its, others = (set().union(*(dns_names(h, domain) for h in self.hosts if bool(entry_macs(h) & macs) == own))
                        for own in (True, False))
-        return others | self.kept - its
+        return others | self.kept - its, its
 
 
 def kept_names(cfg: dict) -> set[str]:
@@ -2584,6 +2586,15 @@ def dns_names(h: dict, domain: Callable[[dict], str]) -> set[str]:
 def with_domain(host: str, domain: str) -> list[str]:
     """A host's two names, alone and with its domain."""
     return [host, *([f"{host}.{domain}"] if domain else [])] if host else []
+
+
+def first_by_mac(clients: list[dict]) -> dict[str, dict]:
+    """The clients by MAC address, of two with one the first; none without an address."""
+    by_mac: dict[str, dict] = {}
+    for c in clients:
+        if mac := norm_mac(c.get("mac")):
+            by_mac.setdefault(mac, c)
+    return by_mac
 
 
 def plan_renames(plan: Plan, hosts: list[dict], by_mac: dict[str, dict], cfg: dict, domain: Callable[[dict], str],
@@ -2620,11 +2631,9 @@ def plan_renames(plan: Plan, hosts: list[dict], by_mac: dict[str, dict], cfg: di
             elif old and not full_addresses(h):
                 why = "without an address in the entry the old one would stop working"
             else:
-                others, new_names = two.others(macs, domain), [n.lower() for n in with_domain(host, domain(h))]
-                its = [e for e in two.hosts if entry_macs(e) & macs]
-                cnames = {c.lower() for e in its for c in split_multi(e.get("cnames"))}
+                (others, its_names), new_names = two.others(macs, domain), [n.lower() for n in with_domain(host, domain(h))]
+                cnames = {c.lower() for e in two.hosts for c in split_multi(e.get("cnames"))}
                 if (others | cnames) & set(new_names):
-                    its_names = set().union(*(dns_names(e, domain) for e in its))
                     why = f"no device may take '{host}'" if (kept - its_names) & set(new_names) else f"'{host}' is in use"
                 else:
                     new_aliases = [a for a in split_multi(h.get("aliases")) if a.lower() not in new_names]
@@ -2677,8 +2686,8 @@ def plan_new_entries(plan: Plan, two: TwoWay, clients: list[dict], not_stored: l
     treat an unknown device's address differently. The tag goes once the entry is there. vlan_tags: vlan_of_devices. The
     callables: each read when a device asks."""
     name_from, reserved = setting(cfg, "names", "name_from"), reserved_macs(two.hosts)
-    asking = {mac: c for mac, c in {norm_mac(c.get("mac")): c for c in reversed(clients)}.items()      # the first of two
-              if mac and mac not in reserved and RESERVE_TAG_RE.search(c.get("note") or "")}
+    asking = {mac: c for mac, c in first_by_mac(clients).items()
+              if mac not in reserved and RESERVE_TAG_RE.search(c.get("note") or "")}
     if not asking:
         return
     two.held |= set(asking)
@@ -2743,7 +2752,7 @@ def plan_new_entries(plan: Plan, two: TwoWay, clients: list[dict], not_stored: l
             plan.notes.append(f"{f'{name} ({mac})' if name else mac}: #reserve waits: {why}")
             continue
         entry = {"host": "", "ip": str(free), "hwaddr": mac, "descr": ""}
-        others, slug = two.others({mac}, domain), slug_hostname(name)
+        (others, _), slug = two.others({mac}, domain), slug_hostname(name)
         for host in (host_name_of(name), f"{slug[:58].rstrip('-')}-{mac.replace(':', '')[-4:]}"):
             if not dnsmasq_setting(host.lower()) and not others & {
                     n.lower() for n in with_domain(host, domain(entry))}:
@@ -2844,11 +2853,7 @@ def plan_names_to_unifi(hosts: list[dict], clients: list[dict], groups: list[dic
                           "and add the MAC address if the entry has none)")
 
     # 2. Compare with UniFi's client list.
-    by_mac: dict[str, dict] = {}
-    for client in clients:
-        mac = norm_mac(client.get("mac"))
-        if mac:
-            by_mac.setdefault(mac, client)
+    by_mac = first_by_mac(clients)
     seen = {norm_mac(c.get("mac")): c for c in not_stored or []} | by_mac
     leased: list[dict] | None = None
     unifi_nets: list[dict] = []
@@ -2908,6 +2913,7 @@ def plan_names_to_unifi(hosts: list[dict], clients: list[dict], groups: list[dic
 
     for mac, name in sorted(wanted.items()):
         c, code = by_mac.get(mac), name_code(name)
+        needs = two.writes.get(mac, []) if two else []
         if c is None:
             if not create_missing:
                 plan.notes.append(f"{name} ({mac}): UniFi has no record of it; named once it has one")
@@ -2916,8 +2922,7 @@ def plan_names_to_unifi(hosts: list[dict], clients: list[dict], groups: list[dic
                 if codes:
                     client["note"] = HOST_MARK + code
                 plan.actions.append(Action("names", "create",
-                                           f"UniFi: add client {mac} named '{name}' (UniFi has no record of it)", client,
-                                           needs=two.writes.get(mac, []) if two else []))
+                                           f"UniFi: add client {mac} named '{name}' (UniFi has no record of it)", client, needs=needs))
             continue
         current = (c.get("name") or "").strip()
         agreed = NOTE_MARK_RE.findall(c.get("note") or "")
@@ -2933,8 +2938,7 @@ def plan_names_to_unifi(hosts: list[dict], clients: list[dict], groups: list[dic
         if codes and agreed != [code]:
             fields["note"] = with_mark(c.get("note"), HOST_MARK + code)
         if fields:
-            plan.actions.append(Action("names", "update", summary, fields, ref=c.get("_id"),
-                                       needs=two.writes.get(mac, []) if two else []))
+            plan.actions.append(Action("names", "update", summary, fields, ref=c.get("_id"), needs=needs))
     if clear_names:
         waiting = two.held if two else ()               # with #reserve: they are to get an entry
         plan_name_clears(plan, hosts, {mac: c for mac, c in by_mac.items() if mac not in waiting}, groups)
@@ -3656,6 +3660,14 @@ class NetworkUpdates:
             return False
 
 
+def add_reserved(opn: OPNsense, host: dict[str, Any]) -> None:
+    """Add a Hosts entry for #reserve, unless one added since the run read them has the device or the address: OPNsense
+    takes both twice."""
+    if any(host["hwaddr"] in entry_macs(h) or host["ip"] in full_addresses(h) for h in opn.hosts()):
+        raise Changed("OPNsense: the device or its address has a Hosts entry since this run read them")
+    opn.add_host(host)
+
+
 def apply(plan: Plan, opn: OPNsense, classic: UniFiClassic, nets_api: Any, direction: str,
           ntfy: tuple[str, str | None] | None = None) -> None:
     """ntfy: the address and token of the joins job's message."""
@@ -3769,7 +3781,7 @@ def apply(plan: Plan, opn: OPNsense, classic: UniFiClassic, nets_api: Any, direc
                 fresh = "" if "dnsmasq" in touched else "dnsmasq"
                 touched.add("dnsmasq")       # before the write: OPNsense may save it and the answer be lost
                 if a.opn:
-                    if not (unless_refused(a, opn.add_host, a.payload) if a.op == "create" else
+                    if not (unless_refused(a, unless_gone, add_reserved, opn, a.payload) if a.op == "create" else
                             unless_refused(a, unless_gone, opn.set_host, ref, a.payload, a.was)):
                         touched.discard(fresh)      # nothing saved yet: no reload
                 elif a.op == "create":
@@ -5776,19 +5788,18 @@ def run(cfg: dict, jobs: list[str], *, do_apply: bool, force: bool,
     if names_to_unifi(cfg, jobs):
         hosts = once("hosts", opn.hosts)
         clients, not_stored = clients_now()
+        two = None
         asked = direction == "both" and any(RESERVE_TAG_RE.search(c.get("note") or "") for c in clients)
         if not hosts and not asked:
             total.notes.append("OPNsense has no Dnsmasq Hosts entries; no names to copy")
             total.not_done.append("names")
         else:
             use_groups = setting(names_cfg, "names", "create_missing") or setting(names_cfg, "names", "clear_names")
-            two = None
             in_opn = Plan()
             if direction == "both":
                 def domain(h: dict) -> str:
                     return own_domain(h, once("domains", opn.domains), setting(names_cfg, "names", "networks"))
-                two = plan_renames(in_opn, hosts, {norm_mac(c.get("mac")): c for c in reversed(clients)}, names_cfg, domain,
-                                   kept_names(cfg))
+                two = plan_renames(in_opn, hosts, first_by_mac(clients), names_cfg, domain, kept_names(cfg))
                 plan_new_entries(in_opn, two, clients, not_stored, names_cfg, domain, leases,
                                  lambda: vlan_of_devices(opn_vlans(), classic_nets(), cfg.get("vlans") or {}),
                                  official.device_macs if official else classic.device_macs)
@@ -5808,7 +5819,7 @@ def run(cfg: dict, jobs: list[str], *, do_apply: bool, force: bool,
             total.add(in_opn)
             total.add(names_plan)
         if setting(names_cfg, "names", "list_unreserved"):
-            total.notes += unreserved_notes(hosts, clients + not_stored)
+            total.notes += unreserved_notes(two.hosts if two else hosts, clients + not_stored)
 
     if "names" in jobs and direction == "unifi_to_opnsense":
         tmpl = opn.host_template()

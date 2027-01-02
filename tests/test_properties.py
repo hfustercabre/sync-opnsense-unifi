@@ -137,7 +137,7 @@ class TwoWay(unittest.TestCase):
         plan.add(s.plan_names_to_unifi(two.hosts, self.clients, [], self.cfg, earlier=plan, two=two))
         rows = {row.get("uuid") or row["_id"]: row for row in [*self.hosts, *self.clients]}
         for a in plan.actions:
-            self.assertIn(a.op, ("update",))
+            self.assertEqual(a.op, "update")
             if a.opn:
                 self.assertEqual(a.was, s.host_state(rows[a.ref]))
                 self.assertLessEqual(set(a.payload), {"host", "aliases", "descr"})
@@ -166,6 +166,7 @@ class TwoWay(unittest.TestCase):
 
     @given(st.randoms(use_true_random=False))
     def test_a_rename_in_unifi(self, r):
+        """A rename in UniFi, a second one, then one in OPNsense, with or without one in UniFi too: OPNsense's wins."""
         self.start(r)
         self.settle()
         before, c = self.dns(), r.choice(self.clients)
@@ -185,16 +186,19 @@ class TwoWay(unittest.TestCase):
             self.assertTrue(devices <= before.get(name, set()) or all(a & b for a in its for b in its), f"{name} leads to {devices}")
         if "#" in new:                                  # OPNsense can't have it: left, not renamed back
             self.assertEqual(c["name"], new)
-        elif new != old:
+            return
+        if new != old:
             self.assertEqual(c["name"], new)
             if new in ("Kitchen TV", "Printer 2"):      # no other entry has their host name at the start
                 self.assertIn(s.slug_hostname(new), now)
             self.assertIn(new, [s.entry_name(h, self.cfg["name_from"]) for h in self.hosts if c["mac"] in h["hwaddr"]])
-        if "#" in new:
-            return
+        before = self.dns()
         c["name"] = "Third"                             # a second rename in UniFi is taken too
         self.settle()
         self.assertEqual(c["name"], "Third")
+        self.assertIn("third", self.dns())
+        for name in before:
+            self.assertIn(name, self.dns(), f"{name} stopped working")
         for h in self.hosts:
             if c["mac"] in h["hwaddr"]:
                 h["descr"] = "#name=From OPN"
@@ -223,8 +227,10 @@ class TwoWay(unittest.TestCase):
                         self.assertLessEqual(devices, now[name], f"{name} moved")
         before = self.dns()
         self.settle()
-        for name in before:
+        for name, devices in before.items():
             self.assertIn(name, self.dns(), f"{name} stopped working")
+            if len(devices) == 1:
+                self.assertLessEqual(devices, self.dns()[name], f"{name} moved")
         for c in self.clients:
             if "#" not in c["name"]:
                 self.assertIn(c["name"], [s.entry_name(h, self.cfg["name_from"]) for h in self.hosts if c["mac"] in h["hwaddr"]])

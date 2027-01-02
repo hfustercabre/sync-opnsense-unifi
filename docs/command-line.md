@@ -46,7 +46,7 @@ The careful way to a first `--apply`. [Back up both servers](../README.md#first-
    that write rights are not known is fine too: the first `--apply` shows them.
 2. Do a dry run (no `--apply`).
 3. Set `create_missing = false` in `[names]` and run `--apply --only names`. This only renames clients UniFi already knows;
-   the other devices get a note.
+   the other devices get a note. With two-way names it can also change and add Hosts entries in OPNsense.
 4. Set `create_missing = true` and run `--apply --only names` again. This adds those devices.
 5. Run `--apply` for the rest: networks, and aliases if you switched them on.
 
