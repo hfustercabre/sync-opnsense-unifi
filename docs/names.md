@@ -91,7 +91,7 @@ Before you switch it on:
   `wpad`, `isatap` or `localhost`, or one in `url` under `[opnsense]` or `[unifi]` or in an alert address, unless it has it
   in OPNsense. Besides these, only names in Hosts entries count as taken: a device can get a name that another one without
   an entry uses over DHCP.
-- A network that isn't a /24 may need [`networks`](#one-device-in-two-networks).
+- A network that isn't a /24 may need [`networks`](#one-device-in-two-networks), also one in `new_addresses`.
 - Take **System: Deny config write** away from the [API user](requirements.md#the-api-key).
 - The first run writes a code after the note of each client with a Hosts entry, like `#tablet unifi-sync:5bed85bd`, to see
   later which side changed. Leave it there. If that run has more than `max_changes` (50) changes, allow it once (`--force`; in

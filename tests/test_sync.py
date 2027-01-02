@@ -10489,15 +10489,12 @@ class TwoWayNames(Shapes):
                 self.go("--apply")
                 self.assertEqual(self.entry()["aliases"], f"kasse,kasse.{domain}")
         FakeOPNsense.state["ranges"] = [range_("172.18.6.100", "172.18.6.199", "interface", "weit.test")]
-        for key, networks in ("networks", ["172.18.0.0/16"]), ("new_addresses", {"172.18.0.0/16": "172.18.7.8-172.18.7.9"}):
-            with self.subTest(key=key):
-                self.entry().update(host="theke", aliases="", descr="")
-                self.cfg["names"].update(networks=[], new_addresses={})
-                self.cfg["names"][key] = networks
-                self.go("--apply")
-                self.rename("tresen")
-                self.go("--apply")
-                self.assertEqual(self.entry()["aliases"], "theke,theke.weit.test")
+        self.cfg["names"].update(networks=["172.18.0.0/16"], new_addresses={"172.18.6.0/24": "172.18.6.8-172.18.6.9"})     # only part of it
+        self.entry().update(host="theke", aliases="", descr="")
+        self.go("--apply")
+        self.rename("tresen")
+        self.go("--apply")
+        self.assertEqual(self.entry()["aliases"], "theke,theke.weit.test")
 
     def test_the_general_domain_and_bad_answers(self):
         for settings, aliases in (({"dhcp": {"domain": "eigen.test", "%domain": "system.test"}}, "kasse,kasse.eigen.test"),

@@ -2511,7 +2511,7 @@ def ipv4(text: Any) -> ipaddress.IPv4Address | None:
 def own_domain(h: dict, domains: tuple[str, list[dict[str, Any]]], networks: list[str]) -> str:
     """The domain a Hosts entry's name is in: its own, else that of the DHCP range its IPv4 address is in, else the
     general one.
-    networks: names.networks and those of names.new_addresses."""
+    networks: names.networks."""
     if h.get("domain"):
         return str(h["domain"])
     ip = next(filter(None, map(ipv4, split_multi(h.get("ip")))), None)
@@ -5810,8 +5810,7 @@ def run(cfg: dict, jobs: list[str], *, do_apply: bool, force: bool,
         two, in_opn = None, Plan()
         if direction == "both":
             def domain(h: dict) -> str:
-                return own_domain(h, once("domains", opn.domains),
-                              [*setting(names_cfg, "names", "networks"), *setting(names_cfg, "names", "new_addresses")])
+                return own_domain(h, once("domains", opn.domains), setting(names_cfg, "names", "networks"))
             two = plan_renames(in_opn, hosts, first_by_mac(clients), names_cfg, domain, kept_names(cfg))
             plan_new_entries(in_opn, two, clients, not_stored, names_cfg, domain, leases,
                              lambda: vlan_of_devices(opn_vlans(), classic_nets(), cfg.get("vlans") or {}),
