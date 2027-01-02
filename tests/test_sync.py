@@ -10314,7 +10314,7 @@ class TwoWayNames(Shapes):
         self.assertEqual((self.user()["name"], self.writes()), ("kasse", []))
 
     def test_a_name_opnsense_cannot_have(self):
-        for name in ("Tisch #4", "a\u202eb"):
+        for name in ("Tisch #4", "a\u202eb", "a\ufffe", "\uffffa"):
             self.rename(name)
             for _ in range(2):
                 self.assertIn("OPNsense can't have the name UniFi has now", self.go("--apply"))

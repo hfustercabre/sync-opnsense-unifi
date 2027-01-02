@@ -33,8 +33,9 @@ says otherwise:
 networks = ["172.16.0.0/16"]
 ```
 
-With [both ways](#both-ways), set it too for a network larger than a /24 whose DHCP range has a domain for the whole
-interface: else the old name with the domain can be wrong after a rename.
+With [both ways](#both-ways), set it too for each network that isn't a /24 and whose DHCP range has a domain for the whole
+interface. Else the sync can take the wrong domain there: the old name with its domain can be wrong after a rename, and a
+device can get a DNS name that, with its domain, is one of your servers' or another entry's.
 
 UniFi may know no address for a wired device. Then its DHCP lease decides, or the leases of other devices in the VLAN of
 the network UniFi saw it in. (UniFi's default network has no VLAN: there, those in the OPNsense interface of the same

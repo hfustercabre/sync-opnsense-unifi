@@ -2525,7 +2525,8 @@ def own_domain(h: dict, domains: tuple[str, list[dict[str, Any]]], networks: lis
 
 def named_so(h: dict, name: str, name_from: str) -> dict | None:
     """The Hosts entry with the description that gives its devices exactly this name; None: none can."""
-    if "#" in name or CONTROL_RE.search(name):
+    # OPNsense keeps its settings in XML, which can't hold the last two.
+    if "#" in name or CONTROL_RE.search(name) or {"\ufffe", "\uffff"} & set(name):
         return None
     descr = (h.get("descr") or "").strip()
     tag, text = NAME_TAG_RE.search(descr), NAME_TAG_RE.sub("", descr).strip()
